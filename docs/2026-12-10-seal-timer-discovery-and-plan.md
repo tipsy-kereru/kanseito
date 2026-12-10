@@ -120,6 +120,7 @@ Chaldea: 0.11.1 (portable, `C:\Users\tiny-kereru\.claude\skills`) · 근거: `ch
   4. `--at <지금+1분>` 알람 → 발화.
   5. 창 닫은 상태에서 시나리오 3 → 토스트 발생.
   6. 승인된 명령 타이머마다 명령 전문·cwd·타임아웃·승인 시각이 목록 또는 상세 화면에 항상 보임(결정 14, F16).
+- 구현 규약(N5에서 정함): 창은 저장소를 0.5초마다 백그라운드에서 다시 읽는다(결정 15, IPC 없음). 데이터·테마 폴더는 시작 시 한 번 정하고 GIF 존재는 박자마다 확인, 없으면 상태 이름 플레이스홀더. 상태 GIF는 `phase` 우선(F17): pending→pending, running→running, retrying·paused(failed)→failed, paused(user)→idle, active는 `last`(success→success, notified→fired, failed·timedOut·lost→failed, 그 외 idle). 단발 완료(F14)는 "완료", 회차가 소비됐는데 `last`가 없으면 "완료(missed)"(F22, 이력 조회 없는 근사). 명령 전문·cwd·타임아웃·승인 시각은 목록 행에 줄임 없이 항상 표시(결정 14). 승인 대화상자는 연 시점의 명령에서 해시를 만들어 `Store::approve`에 넘기고, 그 뒤 바뀌었으면 승인 실패 안내(F12). 거부 = 확인 후 삭제(F20). 편집은 명령·cwd·타임아웃만(`Store::set_command` = editCommand, 같은 내용이어도 재승인 F9, 일시정지 해제 안내 F10, 빈 명령 불가 F11); 제목·일정 변경은 저장소 API가 없어 삭제 후 재추가. 알림: 토스트(창 숨김 중에도) + 알림 전용 발화·실패 일시정지는 GIF 팝업 창(닫기). 시작 복구(`recover_all`)로 paused(failed)가 되면 토스트·팝업(N4-R1 이월). 창 닫기 = 숨김, "종료" 버튼 = 프로세스 종료. 토스트 발신자는 notify-rust 기본(Windows PowerShell): seal-timer AUMID는 시작 메뉴 바로가기·HKCU 등록이 필요해 사용자 승인 대상(N7과 함께). `image`는 숨은 CLI `gen-gif`(`src/cli.rs`, N6 소유)가 쓰고 gpui의 기존 의존성이라 일반 의존성으로 유지.
 
 ### N6 MCP — worker standard (선행: N4)
 - `seal-timer mcp` stdio(`rmcp`): `timer_add`, `timer_list`, `timer_show`, `timer_remove`, `timer_pause`, `timer_resume`, `timer_fire_now`, `timer_runs`. approve 도구 없음. 내부는 N4처럼 저장소를 직접 사용(결정 15, IPC 없음).
