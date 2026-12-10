@@ -1,0 +1,10 @@
+name = "seal-timer-formal"
+version = "0.1.0"
+defaultTargets = ["SealTimer", "gen-traces"]
+
+[[lean_lib]]
+name = "SealTimer"
+
+[[lean_exe]]
+name = "gen-traces"
+root = "Main"
