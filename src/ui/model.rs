@@ -226,6 +226,69 @@ pub fn period(s: &Schedule) -> u64 {
     }
 }
 
+/// 표시와 실행 내용이 달라 보이게 할 수 있는 문자: Bidi 제어, 제로폭, `\n`을 뺀 C0/C1 제어문자(N5-R1-01).
+fn hidden(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200D}'
+            | '\u{2060}'
+            | '\u{FEFF}'
+    ) || (c.is_control() && c != '\n')
+}
+
+/// 화면 표시용: 숨은 문자를 `\u{XXXX}` 글자로 드러낸다. 승인 해시는 원문(`CommandSpec`)으로 만든다(F12).
+pub fn visible(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if hidden(c) {
+            out += &format!("\\u{{{:04X}}}", c as u32);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// 승인 대화상자·목록 경고 배너 문구. 숨은 문자도 여러 줄도 없으면 `None`.
+pub fn command_warning(c: &CommandSpec) -> Option<String> {
+    let cwd = c.cwd.as_deref().unwrap_or("");
+    let n = c
+        .command
+        .chars()
+        .chain(cwd.chars())
+        .filter(|ch| hidden(*ch))
+        .count();
+    let lines = c.command.split('\n').count();
+    let mut w = Vec::new();
+    if n > 0 {
+        w.push(format!(
+            "보이지 않거나 표시 순서를 바꾸는 문자 {n}개(\\u{{…}}로 표시)"
+        ));
+    }
+    if lines > 1 {
+        w.push(format!("여러 줄 명령({lines}줄) — 끝까지 스크롤해 확인"));
+    }
+    (!w.is_empty()).then(|| format!("주의: {}", w.join(" · ")))
+}
+
+/// 목록의 승인 상태 문구와 경고 여부. `approved`인데 승인 시각이 없으면 GUI 승인을 거치지 않은
+/// 저장 파일 변조로 본다(F16, N5-R1-02).
+pub fn approval(t: &Timer, now: &Zoned) -> (String, bool) {
+    match (t.state.approved.is_some(), t.approved_at) {
+        (true, Some(a)) => (format!("승인: {}", local(a, now)), false),
+        (true, None) => ("승인됨(승인 시각 없음 — 저장 파일 변조 의심)".into(), true),
+        (false, _) => (
+            "승인: 아직 안 됨 — GUI에서 승인하기 전에는 실행되지 않음".into(),
+            false,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +388,56 @@ mod tests {
         let mut bad = add(Kind::Countdown, "5m", "", "");
         bad.title = "  ";
         assert!(build_add(&bad).is_err());
+    }
+
+    #[test]
+    fn visible_reveals_hidden_chars_but_keeps_newline() {
+        assert_eq!(visible("echo hi"), "echo hi");
+        assert_eq!(visible("a\nb"), "a\nb");
+        assert_eq!(visible("a\tb\rc"), r"a\u{0009}b\u{000D}c");
+        assert_eq!(visible("x\u{202E}y"), r"x\u{202E}y");
+        for c in [
+            '\u{2066}', '\u{200B}', '\u{FEFF}', '\u{061C}', '\u{0085}', '\u{001B}',
+        ] {
+            assert!(
+                visible(&c.to_string()).starts_with(r"\u{"),
+                "{:X}",
+                c as u32
+            );
+        }
+        assert_eq!(visible("한글 é"), "한글 é");
+    }
+
+    #[test]
+    fn warning_for_hidden_chars_and_multiline() {
+        let spec = |command: &str, cwd: Option<&str>| CommandSpec {
+            command: command.into(),
+            cwd: cwd.map(Into::into),
+            timeout_secs: 5,
+        };
+        assert_eq!(command_warning(&spec("echo hi", None)), None);
+        let w = command_warning(&spec(&format!("{}calc", "\n".repeat(20)), None)).unwrap();
+        assert!(w.contains("21줄"), "{w}");
+        let w = command_warning(&spec("echo \u{202E}cba", None)).unwrap();
+        assert!(w.contains("1개"), "{w}");
+        assert!(command_warning(&spec("echo", Some("C:\\x\u{200B}"))).is_some());
+    }
+
+    #[test]
+    fn approval_flags_approved_without_time() {
+        let now = Zoned::now();
+        let mut t = timer(Schedule::Interval { secs: 60 }, true);
+        let (text, warn) = approval(&t, &now);
+        assert!(!warn && text.contains("아직 안 됨"), "{text}");
+        // F16 변조: approved = 명령 해시인데 approvedAt 없음.
+        t.state.approved = t.state.command.clone();
+        let (text, warn) = approval(&t, &now);
+        assert!(warn && text.contains("변조 의심"), "{text}");
+        t.approved_at = Some(Timestamp::now());
+        assert!(!approval(&t, &now).1);
+        // 승인이 풀린 뒤 남은 시각은 무시한다.
+        t.state.approved = None;
+        assert!(approval(&t, &now).0.contains("아직 안 됨"));
     }
 
     #[test]

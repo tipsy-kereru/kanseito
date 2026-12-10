@@ -10,12 +10,13 @@ use gpui::{
     AnyElement, App, Bounds, Context, Entity, IntoElement, ObjectFit, ParentElement, Render,
     SharedString, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, img, px, size,
 };
-use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::dialog::DialogFooter;
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::notification::Notification;
 use gpui_component::radio::{Radio, RadioGroup};
+use gpui_component::scroll::ScrollableElement;
 use gpui_component::{ActiveTheme, Root, WindowExt, h_flex, v_flex};
 use jiff::{Timestamp, Zoned};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -166,31 +167,36 @@ impl Main {
         };
         window.open_dialog(cx, move |d, _, _| {
             let (form, ctx, main) = (form.clone(), ctx.clone(), main.clone());
-            d.title(title).w(px(600.)).child(form.clone()).footer(
-                DialogFooter::new()
-                    .child(
-                        Button::new("form-cancel")
-                            .accessibility_id("form-cancel")
-                            .label("취소")
-                            .on_click(|_, w, cx| w.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("form-save")
-                            .accessibility_id("form-save")
-                            .primary()
-                            .label("저장")
-                            .on_click(move |_, w, cx| {
-                                let saved = form.update(cx, |f, cx| f.submit(&ctx.store, cx));
-                                if let Some(id) = saved {
-                                    w.close_dialog(cx);
-                                    main.update(cx, |m, cx| {
-                                        m.selected = Some(id);
-                                        m.reload(cx);
-                                    });
-                                }
-                            }),
-                    ),
-            )
+            // Enter로 저장 없이 닫혀 입력이 사라지지 않게 기본 확인은 막는다(저장은 "저장" 버튼, N5-R1-04).
+            d.title(title)
+                .w(px(600.))
+                .on_ok(|_, _, _| false)
+                .child(form.clone())
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("form-cancel")
+                                .accessibility_id("form-cancel")
+                                .label("취소")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("form-save")
+                                .accessibility_id("form-save")
+                                .primary()
+                                .label("저장")
+                                .on_click(move |_, w, cx| {
+                                    let saved = form.update(cx, |f, cx| f.submit(&ctx.store, cx));
+                                    if let Some(id) = saved {
+                                        w.close_dialog(cx);
+                                        main.update(cx, |m, cx| {
+                                            m.selected = Some(id);
+                                            m.reload(cx);
+                                        });
+                                    }
+                                }),
+                        ),
+                )
         });
     }
 
@@ -204,7 +210,13 @@ impl Main {
         // 승인 해시는 지금 화면에 그리는 바로 이 내용에서 만든다(F12).
         let shown = spec.hash();
         let (ctx, main) = (self.ctx.clone(), cx.entity());
-        window.open_dialog(cx, move |d, _, cx| {
+        // 처음 포커스는 중립 "닫기"(기본은 첫 탭 스톱인 "거부"). Enter·Space가 승인·삭제가 되지 않게(N5-R1-03).
+        let close_focus = cx.focus_handle();
+        let first_build = std::cell::Cell::new(true);
+        window.open_dialog(cx, move |d, window, cx| {
+            if first_build.replace(false) {
+                close_focus.focus(window, cx);
+            }
             let (ctx, main, id, shown) = (ctx.clone(), main.clone(), id.clone(), shown.clone());
             let reject = {
                 let (ctx, main, id) = (ctx.clone(), main.clone(), id.clone());
@@ -214,6 +226,8 @@ impl Main {
             };
             d.title("명령 승인")
                 .w(px(720.))
+                // 대화상자 기본 확인(Enter)은 아무것도 하지 않는다. 승인은 "승인" 버튼 클릭만.
+                .on_ok(|_, _, _| false)
                 .child(approve_body(&t, &spec, &ctx, cx))
                 .footer(
                     DialogFooter::new()
@@ -227,6 +241,7 @@ impl Main {
                         .child(
                             Button::new("approve-close")
                                 .accessibility_id("approve-close")
+                                .track_focus(&close_focus)
                                 .label("닫기")
                                 .on_click(|_, w, cx| w.close_dialog(cx)),
                         )
@@ -533,6 +548,7 @@ fn confirm_delete(
         a.title(format!("{id} 삭제"))
             .description(desc)
             .ok_text("삭제")
+            .ok_variant(ButtonVariant::Danger)
             .cancel_text("취소")
             .show_cancel(true)
             .on_ok(move |_, w, cx| {
@@ -563,29 +579,49 @@ fn mono(text: &str, cx: &App) -> gpui::Div {
         .child(text.to_string())
 }
 
-/// 결정 14·F16: 명령 타이머의 명령 전문·cwd·타임아웃·승인 시각. 줄이지 않는다.
+/// 결정 14·F16: 명령 타이머의 명령 전문·cwd·타임아웃·승인 시각. 줄이지 않고, 숨은 문자는 드러낸다.
 fn command_block(t: &Timer, c: &CommandSpec, ctx: &Ctx, now: &Zoned, cx: &App) -> AnyElement {
-    let approved = match t.approved_at {
-        Some(a) if t.state.approved.is_some() => format!("승인: {}", model::local(a, now)),
-        _ => "승인: 아직 안 됨 — GUI에서 승인하기 전에는 실행되지 않음".into(),
-    };
+    let (approved, tampered) = model::approval(t, now);
     v_flex()
         .gap_1()
         .p_2()
         .rounded_md()
         .bg(cx.theme().muted)
-        .child(mono(&c.command, cx))
-        .child(div().text_xs().child(format!(
-            "cwd: {} · 타임아웃: {} · {approved}",
-            cwd_text(c, ctx.store.dir()),
-            model::fmt_secs(c.timeout_secs.into()).unwrap_or_default()
-        )))
+        .children(model::command_warning(c).map(|w| warning(w, cx)))
+        .child(mono(&model::visible(&c.command), cx))
+        .child(
+            h_flex()
+                .flex_wrap()
+                .gap_1()
+                .text_xs()
+                .child(format!(
+                    "cwd: {} · 타임아웃: {} ·",
+                    cwd_text(c, ctx.store.dir()),
+                    model::fmt_secs(c.timeout_secs.into()).unwrap_or_default()
+                ))
+                .child(if tampered {
+                    warning(approved, cx).into_any_element()
+                } else {
+                    div().child(approved).into_any_element()
+                }),
+        )
         .into_any_element()
+}
+
+/// 경고 배너(경고색 배경).
+fn warning(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
+    div()
+        .px_2()
+        .rounded_md()
+        .bg(cx.theme().warning)
+        .text_color(cx.theme().warning_foreground)
+        .child(text.into())
 }
 
 fn cwd_text(c: &CommandSpec, home: &Path) -> String {
     c.cwd
-        .clone()
+        .as_deref()
+        .map(model::visible)
         .unwrap_or_else(|| format!("(데이터 폴더) {}", home.display()))
 }
 
@@ -594,20 +630,24 @@ fn approve_body(t: &Timer, c: &CommandSpec, ctx: &Ctx, cx: &App) -> impl IntoEle
     v_flex()
         .gap_2()
         .child(format!("\"{}\" — {}", t.title, model::describe(&t.schedule)))
-        .child(div().text_sm().text_color(muted).child(
-            "아래 명령을 이 내용 그대로 실행합니다. 전체를 확인하세요(긴 명령은 스크롤).",
-        ))
+        .child(div().text_sm().text_color(muted).child(format!(
+            "아래 명령을 이 내용 그대로 실행합니다. 총 {}자 · {}줄 — 스크롤해서 끝까지 확인하세요.",
+            c.command.chars().count(),
+            c.command.split('\n').count()
+        )))
+        .children(model::command_warning(c).map(|w| warning(w, cx)))
         .child(
             div()
                 .id("approve-command")
                 .max_h(px(260.))
-                .overflow_y_scroll()
                 .p_2()
                 .rounded_md()
                 .border_1()
                 .border_color(cx.theme().border)
                 .bg(cx.theme().muted)
-                .child(mono(&c.command, cx)),
+                .child(mono(&model::visible(&c.command), cx))
+                // 보이는 스크롤바: 260px 아래에 숨은 줄이 있음을 드러낸다(N5-R1-01).
+                .overflow_y_scrollbar(),
         )
         .child(format!("cwd: {}", cwd_text(c, ctx.store.dir())))
         .child(format!(
@@ -723,6 +763,7 @@ pub struct Form {
 impl Form {
     fn new(edit: Option<(String, Timer)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let t = edit.as_ref().map(|(_, t)| t);
+        let editing = t.is_some();
         let c = t.and_then(|t| t.command.as_ref());
         let title = t.map_or(String::new(), |t| t.title.clone());
         let cmd = c.map_or(String::new(), |c| c.command.clone());
@@ -738,7 +779,11 @@ impl Form {
             command: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(3, 10)
-                    .placeholder("비우면 알림 전용. 예: orca terminal send ...")
+                    .placeholder(if editing {
+                        "명령(비울 수 없음). 예: orca terminal send ..."
+                    } else {
+                        "비우면 알림 전용. 예: orca terminal send ..."
+                    })
                     .default_value(cmd)
             }),
             cwd: cx.new(|cx| {
@@ -849,8 +894,14 @@ impl Render for Form {
                             .child(Radio::new("k-countdown").label("한 번(카운트다운)"))
                             .child(Radio::new("k-interval").label("반복(간격)"))
                             .child(Radio::new("k-alarm").label("알람(시각)"))
-                            .on_click(cx.listener(|f, ix: &usize, _, cx| {
+                            .on_click(cx.listener(|f, ix: &usize, window, cx| {
                                 f.kind = [Kind::Countdown, Kind::Interval, Kind::Alarm][*ix];
+                                let hint = match f.kind {
+                                    Kind::Alarm => "예: 09:30",
+                                    _ => "예: 10m, 1h30m, 30s",
+                                };
+                                f.when
+                                    .update(cx, |s, cx| s.set_placeholder(hint, window, cx));
                                 cx.notify();
                             })),
                     ))
@@ -879,18 +930,20 @@ impl Render for Form {
                 }
             }
         }
-        body.child(field(
-            "명령(선택, GUI 승인 전에는 실행되지 않음)",
-            Textarea::new(&self.command),
-        ))
-        .child(field("작업 폴더(cwd)", Input::new(&self.cwd)))
-        .child(field("타임아웃", Input::new(&self.timeout)))
-        .children(self.error.as_ref().map(|e| {
-            div()
-                .text_sm()
-                .text_color(cx.theme().danger)
-                .child(e.clone())
-        }))
+        let command_label = if editing.is_some() {
+            "명령(필수 — 비울 수 없음, F11. 저장하면 재승인 필요)"
+        } else {
+            "명령(선택, GUI 승인 전에는 실행되지 않음)"
+        };
+        body.child(field(command_label, Textarea::new(&self.command)))
+            .child(field("작업 폴더(cwd)", Input::new(&self.cwd)))
+            .child(field("타임아웃", Input::new(&self.timeout)))
+            .children(self.error.as_ref().map(|e| {
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().danger)
+                    .child(e.clone())
+            }))
     }
 }
 
@@ -1021,6 +1074,11 @@ pub fn run(
 ) {
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
+        // Windows 기본(스크롤바 자동 숨김)은 마우스를 올려야 보인다. 승인 명령이 잘렸음을 늘 보이게(N5-R1-01).
+        gpui_component::Theme::set_scrollbar_mode(
+            gpui_component::scroll::ScrollbarMode::Always,
+            cx,
+        );
         let main_ctx = ctx.clone();
         let opening = cx.open_window(
             WindowOptions {
