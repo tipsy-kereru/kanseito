@@ -1,6 +1,6 @@
 //! 앱 스케줄러: 시작 시 `recover_all`, 이후 1초마다 `runner::due` → id마다 별도 스레드에서 `runner::fire`.
 //! 저장소를 직접 읽으므로 CLI가 만든 타이머도 다음 박자에 잡힌다(결정 7 수정, IPC 없음).
-//! 알림(`Notice`)은 호출자가 표시한다(토스트는 `ui`).
+//! 알림(`Notice`)은 호출자가 표시한다(토스트·팝업은 `ui`).
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -18,7 +18,26 @@ use crate::store::{HistoryEntry, Kind, Store};
 pub struct Notice {
     pub title: String,
     pub body: String,
+    pub kind: NoticeKind,
 }
+
+/// 알림 종류. GUI는 `Fired`·`Failed`에 GIF 팝업을 띄우고 `Missed`는 토스트만 낸다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// 알림 전용 타이머 발화.
+    Fired,
+    /// 재시도를 다 써서(또는 복구 중 유실로) `paused(failed)`.
+    Failed,
+    /// Pending·Paused 동안 단발 회차가 지나 실행 없이 완료(F22).
+    Missed,
+}
+
+pub const FIRED_BODY: &str = "시간이 되었습니다";
+pub const FAILED_BODY: &str =
+    "명령이 4번 연속 실패해 일시정지했습니다. 창에서 실행 이력을 확인한 뒤 재개하세요";
+pub const LOST_BODY: &str =
+    "앱이 꺼진 사이 실행 결과가 유실되어 재시도를 다 썼습니다. 일시정지했습니다";
+pub const MISSED_BODY: &str = "승인·재개 전에 시각이 지나 실행 없이 완료했습니다";
 
 pub type Notify = Arc<dyn Fn(Notice) + Send + Sync>;
 
@@ -27,15 +46,32 @@ pub fn spawn(store: Store, notify: Notify) {
     thread::spawn(move || {
         // 시작 전의 이력은 다시 알리지 않는다.
         let mut offset = history_len(&store);
-        if let Err(e) = runner::recover_all(&store) {
-            eprintln!("recover_all 실패: {e}");
-        }
+        recover_and_notify(&store, &notify);
         loop {
             tick(&store, &Zoned::now(), &notify);
             poll_missed(&store, &mut offset, &notify);
             thread::sleep(Duration::from_secs(1));
         }
     });
+}
+
+/// 시작 시 복구 스캔. 복구로 `paused(failed)`가 된 타이머는 알린다(조용히 멈추지 않게, N4-R1 이월).
+pub fn recover_and_notify(store: &Store, notify: &Notify) {
+    let ids = match runner::recover_all(store) {
+        Ok(ids) => ids,
+        Err(e) => return eprintln!("recover_all 실패: {e}"),
+    };
+    for id in ids {
+        if let Ok(Some(t)) = store.get(&id, jiff::Timestamp::now())
+            && t.state.phase == Phase::Paused(PauseReason::Failed)
+        {
+            notify(Notice {
+                title: t.title,
+                body: LOST_BODY.into(),
+                kind: NoticeKind::Failed,
+            });
+        }
+    }
 }
 
 /// 한 박자. 회차가 된 타이머마다 `fire` 스레드를 시작해 돌려준다(루프는 기다리지 않는다).
@@ -62,19 +98,20 @@ fn fire_and_notify(store: &Store, id: &str, notify: &Notify) {
     };
     let timer = store.get(id, jiff::Timestamp::now()).ok().flatten();
     let title = timer.as_ref().map_or(id, |t| t.title.as_str()).to_string();
-    let body = match result {
-        FireResult::Notified => "시간이 되었습니다",
+    let (body, kind) = match result {
+        FireResult::Notified => (FIRED_BODY, NoticeKind::Fired),
         // 재시도를 다 쓰고 일시정지된 경우만 알린다(결정 5).
         FireResult::Ran(_)
             if timer.is_some_and(|t| t.state.phase == Phase::Paused(PauseReason::Failed)) =>
         {
-            "명령이 계속 실패해 일시정지했습니다"
+            (FAILED_BODY, NoticeKind::Failed)
         }
         _ => return,
     };
     notify(Notice {
         title,
         body: body.into(),
+        kind,
     });
 }
 
@@ -112,7 +149,8 @@ pub fn poll_missed(store: &Store, offset: &mut u64, notify: &Notify) {
                 .map_or(e.timer.clone(), |t| t.title);
             notify(Notice {
                 title,
-                body: "자리를 비운 사이 지난 회차를 실행 없이 완료했습니다".into(),
+                body: MISSED_BODY.into(),
+                kind: NoticeKind::Missed,
             });
         }
     }

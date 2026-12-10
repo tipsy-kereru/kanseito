@@ -315,6 +315,11 @@ impl Store {
         Ok(found)
     }
 
+    /// 타이머 전체(읽기 보조, GUI 목록). `get`과 같은 로드 검증을 거친다.
+    pub fn list(&self, now: Timestamp) -> Result<Timers> {
+        self.lock()?.load(now)
+    }
+
     pub fn get(&self, id: &str, now: Timestamp) -> Result<Option<Timer>> {
         Ok(self.lock()?.load(now)?.remove(id))
     }

@@ -9,7 +9,10 @@ use jiff::{SignedDuration, Timestamp, Zoned};
 use seal_timer::instance::{acquire_at, connect_at};
 use seal_timer::model::{PauseReason, Phase};
 use seal_timer::schedule::Schedule;
-use seal_timer::scheduler::{Notice, Notify, poll_missed, tick};
+use seal_timer::scheduler::{
+    FAILED_BODY, FIRED_BODY, LOST_BODY, Notice, NoticeKind, Notify, poll_missed,
+    recover_and_notify, tick,
+};
 use seal_timer::store::{CommandSpec, Store};
 use std::io::Write;
 
@@ -33,8 +36,8 @@ fn due_notify_only_timer_fires_once_and_notifies() {
     }
     let n = rx.try_recv().unwrap();
     assert_eq!(
-        (n.title.as_str(), n.body.as_str()),
-        ("점심", "시간이 되었습니다")
+        (n.title.as_str(), n.body.as_str(), n.kind),
+        ("점심", FIRED_BODY, NoticeKind::Fired)
     );
     // 단발이라 다음 박자에는 아무것도 하지 않는다.
     assert!(tick(&store, &Zoned::now(), &notify).is_empty());
@@ -72,8 +75,51 @@ fn exhausted_retries_notify_paused_failed() {
     let t = store.get(&id, Timestamp::now()).unwrap().unwrap();
     assert_eq!(t.state.phase, Phase::Paused(PauseReason::Failed));
     let n = rx.try_recv().unwrap();
-    assert_eq!(n.body, "명령이 계속 실패해 일시정지했습니다");
+    assert_eq!((n.body.as_str(), n.kind), (FAILED_BODY, NoticeKind::Failed));
     assert!(rx.try_recv().is_err(), "일시정지 알림은 한 번");
+}
+
+/// N4-R1 이월: 시작 복구(`recover_all`)가 만든 `paused(failed)`도 알린다. 복구만 하고 실패 횟수가 남으면 알리지 않는다.
+#[test]
+fn startup_recover_to_paused_failed_notifies() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let spec = CommandSpec {
+        command: "exit 0".into(),
+        cwd: None,
+        timeout_secs: 5,
+    };
+    let mut ids = Vec::new();
+    for (title, failures) in [("유실 소진", 3), ("유실 1회", 0)] {
+        let id = store
+            .add(
+                title,
+                Schedule::Interval { secs: 60 },
+                Some(spec.clone()),
+                Timestamp::now(),
+            )
+            .unwrap();
+        store.approve(&id, &spec.hash(), &Zoned::now()).unwrap();
+        // 러너가 exit 없이 죽은 상태: Running인데 run 락은 비어 있음(F18).
+        let l = store.lock().unwrap();
+        let mut timers = l.load(Timestamp::now()).unwrap();
+        let st = &mut timers.get_mut(&id).unwrap().state;
+        (st.phase, st.running, st.failures) = (Phase::Running, 1, failures);
+        assert!(st.valid());
+        l.save(&timers).unwrap();
+        drop(l);
+        ids.push(id);
+    }
+    let (notify, rx) = notifier();
+    recover_and_notify(&store, &notify);
+    let n = rx.try_recv().unwrap();
+    assert_eq!(
+        (n.title.as_str(), n.body.as_str(), n.kind),
+        ("유실 소진", LOST_BODY, NoticeKind::Failed)
+    );
+    assert!(rx.try_recv().is_err(), "재시도가 남은 복구는 알리지 않음");
+    let t = store.get(&ids[1], Timestamp::now()).unwrap().unwrap();
+    assert_eq!(t.state.phase, Phase::Retrying(1));
 }
 
 #[test]
@@ -91,7 +137,11 @@ fn missed_history_from_other_process_is_notified_once() {
     store.pause(&id, Timestamp::now()).unwrap();
     store.resume(&id, &Zoned::now()).unwrap(); // 단발 회차가 이미 지남 → missed(F22)
     poll_missed(&store, &mut offset, &notify);
-    assert_eq!(rx.try_recv().unwrap().title, "지난 알람");
+    let n = rx.try_recv().unwrap();
+    assert_eq!(
+        (n.title.as_str(), n.kind),
+        ("지난 알람", NoticeKind::Missed)
+    );
     poll_missed(&store, &mut offset, &notify);
     assert!(rx.try_recv().is_err());
 }
