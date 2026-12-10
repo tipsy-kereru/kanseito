@@ -142,6 +142,17 @@ impl CliError {
     }
 }
 
+impl From<crate::autostart::Error> for CliError {
+    fn from(e: crate::autostart::Error) -> Self {
+        use crate::autostart::Error as E;
+        match e {
+            E::Input(m) => CliError::Input(m),
+            E::Refused(m) => CliError::State(m),
+            E::Failed(m) => CliError::Internal(m),
+        }
+    }
+}
+
 impl From<crate::store::Error> for CliError {
     fn from(e: crate::store::Error) -> Self {
         CliError::Internal(e.to_string())
@@ -260,26 +271,34 @@ fn dispatch(cmd: Cmd) -> Res {
 
 fn autostart(cmd: AutostartCmd) -> Res {
     let exe = std::env::current_exe().map_err(|e| CliError::Internal(e.to_string()))?;
-    let ap = crate::autostart::command_for;
     match cmd {
         AutostartCmd::On => {
-            crate::autostart::on(&exe).map_err(CliError::Internal)?;
-            println!("자동 시작 등록: {}", ap(&exe));
+            let arg = crate::autostart::exe_arg(&exe)?;
+            if let Some(w) = crate::autostart::location_warning(&arg, &std::env::temp_dir()) {
+                eprintln!("경고: {w}");
+            }
+            crate::autostart::on(&exe)?;
+            println!("자동 시작 등록: {}", crate::autostart::command_for(&arg));
             if std::env::var_os("SEAL_TIMER_HOME").is_some() {
+                let home = if cfg!(windows) {
+                    r"%USERPROFILE%\.seal-timer"
+                } else {
+                    "~/.seal-timer"
+                };
                 eprintln!(
-                    "경고: SEAL_TIMER_HOME은 등록에 포함되지 않습니다. 로그인 시 실행은 기본 데이터 폴더(%USERPROFILE%\\.seal-timer)를 씁니다."
+                    "경고: SEAL_TIMER_HOME은 등록에 포함되지 않습니다. 로그인 시 실행은 기본 데이터 폴더({home})를 씁니다."
                 );
             }
         }
         AutostartCmd::Off => {
-            if crate::autostart::off().map_err(CliError::Internal)? {
+            if crate::autostart::off()? {
                 println!("자동 시작 해제");
             } else {
                 println!("등록 없음(변경 없음)");
             }
         }
         AutostartCmd::Status { json } => {
-            let s = crate::autostart::status(&exe).map_err(CliError::Internal)?;
+            let s = crate::autostart::status(&exe)?;
             if json {
                 print_json(&s)?;
             } else {
@@ -289,7 +308,7 @@ fn autostart(cmd: AutostartCmd) -> Res {
                 }
                 if s.registered && !s.matches_current {
                     println!(
-                        "주의: 등록된 실행 파일이 지금 실행 파일과 다릅니다. `autostart on`으로 다시 등록하세요."
+                        "주의: 등록된 값이 지금 실행 파일과 다르거나 seal-timer 값이 아닙니다. `autostart on`은 seal-timer 값만 바꿉니다."
                     );
                 }
             }

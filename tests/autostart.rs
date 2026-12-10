@@ -1,11 +1,13 @@
-//! 실제 레지스트리/LaunchAgent를 쓰는 왕복 테스트. 사용자 설정을 건드리므로 `#[ignore]`다.
-//! 실행: `cargo test --test autostart -- --ignored --test-threads=1` (E2E 스크립트에서만).
+//! 실제 레지스트리/LaunchAgent를 쓰는 왕복 테스트. 사용자 설정을 건드리므로 `#[ignore]`이고,
+//! `SEAL_TIMER_TEST_REAL_AUTOSTART=1`이 없으면 아무것도 하지 않고 건너뛴다.
+//! 시작 시 `seal-timer` 값이 이미 있으면 건드리지 않고 실패한다(사용자 값 보존).
+//! 실행: `SEAL_TIMER_TEST_REAL_AUTOSTART=1 cargo test --test autostart -- --ignored --test-threads=1`
 
 use std::path::Path;
 
 use seal_timer::autostart;
 
-/// 테스트가 어떻게 끝나든(패닉 포함) 등록을 제거한다.
+/// 이 테스트가 만든 값을 제거한다(시작 시점에 값이 없었음을 확인한 뒤에만 만든다).
 struct Cleanup;
 
 impl Drop for Cleanup {
@@ -17,11 +19,18 @@ impl Drop for Cleanup {
 #[test]
 #[ignore = "실제 HKCU Run / LaunchAgent를 쓴다"]
 fn on_status_off_roundtrip() {
-    let _guard = Cleanup;
+    if std::env::var("SEAL_TIMER_TEST_REAL_AUTOSTART").as_deref() != Ok("1") {
+        eprintln!("건너뜀: SEAL_TIMER_TEST_REAL_AUTOSTART=1 이 필요");
+        return;
+    }
     let exe = Path::new(r"C:\seal test dir\seal-timer.exe");
-    assert!(autostart::off().is_ok());
-    assert!(!autostart::status(exe).unwrap().registered);
+    let before = autostart::status(exe).expect("읽기 실패");
+    assert!(
+        !before.registered,
+        "seal-timer 값이 이미 있음: 건드리지 않고 중단 {before:?}"
+    );
 
+    let _guard = Cleanup;
     autostart::on(exe).unwrap();
     let s = autostart::status(exe).unwrap();
     assert!(s.registered && s.matches_current, "{s:?}");
