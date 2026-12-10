@@ -27,16 +27,18 @@ Chaldea: 0.11.1 (portable, `C:\Users\tiny-kereru\.claude\skills`) · 근거: `ch
 ### Decisions (모두 사용자 승인)
 1. MVP = 에이전트 주기 훅 시나리오. 이유: 기존 스케줄러 대비 차별점이 여기에 있음.
 2. 훅 = 실행 가능한 임의 명령/스크립트 옵션. exit code·소요시간·stdout/stderr 끝 4KB를 이력에 기록. 이유: 하네스 무관.
-3. 명령 달린 타이머는 CLI/MCP로 만들면 `pending`, **GUI에서만** 명령 전문 확인 후 승인. 명령 변경 시 재승인. CLI/MCP엔 approve 없음. 알림 전용은 즉시 활성. 이유: 에이전트도 같은 CLI를 쓰므로 생성 경로로 사람/에이전트 구분 불가; 프롬프트 인젝션 시 영구 백도어 방지.
+3. 명령 달린 타이머는 CLI/MCP로 만들면 `pending`, **GUI에서만** 명령 전문 확인 후 승인. 명령 변경 시 재승인. CLI/MCP엔 approve 없음. 알림 전용은 즉시 활성. 이유: 에이전트도 같은 CLI를 쓰므로 생성 경로로 사람/에이전트 구분 불가; 프롬프트 인젝션 시 영구 백도어 방지. 보호 범위(결정 14, F16): 공식 CLI/MCP 경로로는 GUI 승인 없이 명령이 활성화되지 않는다. 같은 사용자 권한 프로세스의 저장 파일 직접 변조는 OS 권한 경계 밖이며(DPAPI+HMAC도 같은 사용자 프로세스는 못 막음), GUI가 승인된 모든 명령의 전문·cwd·타임아웃·승인 시각을 항상 보여 변조를 드러낸다.
 4. 타입: countdown, interval(N분), alarm(시각 + 선택 요일).
 5. 실패/타임아웃(기본 = 주기, 최대 10분) → 지수 백오프 30s/60s/120s 최대 3회 → 모두 실패 시 타이머 `paused(failed)` + 알림. 놓친 회차 건너뜀. 중첩 금지(진행 중이면 이번 회차 `skipped(overlap)`).
 6. GIF: `~/.seal-timer/theme/{idle,running,fired,success,failed,pending}.gif` 로컬 폴더에서 읽음. 없으면 플레이스홀더. 저장소에 GIF 미포함(보물이 저작권).
 7. Rust 단일 바이너리: GUI(gpui + gpui-component) + 스케줄러 + 로컬 IPC. CLI 서브커맨드, `seal-timer mcp`(stdio). 앱 미실행 시 CLI가 자동 실행. 저장 JSON 원자적 쓰기.
-8. 러너는 상태 없는 진입점 `seal-timer fire <id>` + 타이머별 파일락. 앱 스케줄러도 이걸 호출. 이유: "지금 실행" 겸용, 나중에 launchd/작업 스케줄러에 `fire <id>`만 등록하면 durable 확장 가능(명령 원문을 OS에 두면 승인 게이트 우회).
+8. 러너는 상태 없는 진입점 `seal-timer fire <id>` + 타이머별 파일락(store 락과의 2단계 락 규약은 N2). 앱 스케줄러도 이걸 호출. 이유: "지금 실행" 겸용, 나중에 launchd/작업 스케줄러에 `fire <id>`만 등록하면 durable 확장 가능(명령 원문을 OS에 두면 승인 게이트 우회).
 9. 알림: OS 토스트 + GIF 창, 알람 소리 = 시스템 알림음.
 10. Windows 먼저 검증. macOS는 코드 분기만, 실기 검증 전까지 BLOCKED.
 11. 상태 머신은 D022에 따라 구현 전 Lean 4 모델로 불변식 증명.
 12. 역할: 워커 Claude(chal-harness 정책), 리뷰어 agy `gemini-4-neon-high`. AGENTS.md에 저장됨.
+13. (2026-12-10 추가) Lean → Rust 연결은 방식 A: Lean 증명 + Lean이 생성한 시나리오 파일을 Rust conformance 테스트가 재생. 이유: 새 도구 없이 Windows에서 동작, Lean 없이도 `cargo test` 실행, Rust가 명세에서 벗어나면 테스트 실패. 기각: Aeneas/hax 직접 증명(지원 Rust 부분집합·설치·Windows 불확실, 1인 타이머엔 과함), Lean↔Rust FFI(Lean은 windows-gnu, Rust는 MSVC). 선택 확장: 무작위 비교 테스트는 DoD 밖 선택 검사.
+14. (2026-12-10 추가, N1b 사용자 결정) `formal/FINDINGS.md` F1~F15·F17은 모델 해석대로 확정. F16은 한계 문서화 + GUI 노출: 보호 범위는 공식 CLI/MCP 경로, 저장 파일 직접 변조는 범위 밖, GUI가 승인된 모든 명령의 전문·cwd·타임아웃·승인 시각을 항상 표시(N5 DoD), `fire`의 해시 재확인 유지. 근거: `reports\N1a\user-decisions.md`. F18~F21(N1b r1에서 추가)은 결정 대기.
 
 ### Rejected approaches
 - 데몬 + GUI 분리: 1인 로컬엔 바이너리·자동시작 등록 증가 대비 이득 작음.
@@ -74,19 +76,29 @@ Chaldea: 0.11.1 (portable, `C:\Users\tiny-kereru\.claude\skills`) · 근거: `ch
 - DoD: `cargo build` 0; `git -C D:\development\seal-timer log --oneline` 1커밋; `git worktree list --porcelain`와 `worktrees\` 폴더 대조 일치; Orca 목록에 repo 확인.
 - Lean: not applicable — 스캐폴딩.
 
-### N1 Lean 상태 모델 — worker hard (선행: N0)
-- 경로: `formal/` (lake 프로젝트).
-- 모델: 상태 `Pending | Active | Running | Retrying n | Paused`, 이벤트 `approve h | editCommand h | due | start | exit ok/fail/timeout | retryDue | pause | resume`.
-- 증명할 불변식: I1 `start`는 `approved_hash = command_hash`일 때만; I2 타이머당 Running 최대 1(중첩 금지, due 시 Running이면 skipped); I3 연속 실패 재시도 ≤ 3 후 Paused; I4 `editCommand`는 항상 Pending으로.
-- DoD: `lake build` 0, `sorry` 경고 0; 비공허성 증거 = I1 가드를 제거한 mutant에서 증명 실패 로그를 `reports\N1\`에 보존.
+### N1a Lean 명세 + 시나리오 생성 — worker hard (선행: N0)
+- 경로: `formal/` (lake 프로젝트), `.gitattributes`(`* text=auto eol=lf`, Windows autocrlf로 fixture 바이트가 바뀌는 것 방지).
+- 모델: 상태 `Pending | Active | Running | Retrying n | Paused`, 이벤트 `approve h | editCommand h | fire | exit ok/fail/timeout | recover | retryDue | pause | resume`(N1b r1에서 `due`·`start`를 `fire <id>`와 1:1인 `fire`로 통합, 크래시 복구 `recover` 추가). `step : State → Event → State`는 실행 가능한 total 함수. 허용되지 않은 이벤트는 상태를 바꾸지 않는다.
+- 증명할 불변식: I1 실행(`fire`)은 `approved_hash = command_hash`일 때만; I2 타이머당 Running 최대 1(중첩 금지, fire 시 실행 중이면 skipped); I3 연속 실패 재시도 ≤ 3 후 Paused; I4 `editCommand`는 항상 Pending으로.
+- 시나리오: `lake exe gen-traces`가 `formal/fixtures/traces.json`을 결정적으로 생성(각 단계 이벤트와 기대 상태). Rust 쪽 conformance 테스트의 정답지. 깊이 k 전수 열거(깊이 6이면 약 600만 trace, 5MB 초과) 대신 상태로 몫을 취한 BFS로 모든 도달 가능 (상태, 이벤트) 쌍을 덮는다: N1b r1 수정 기준 도달 가능 상태 254개 × 이벤트 12개 = trace 3,048개(최단 경로 최대 14), 이름 있는 시나리오 15개, 로드 검사 16개, 약 3.6MB. 근거는 `formal/README.md`.
+- 형식화 중 문장 명세에 없던 결정이 필요하면 임의로 정하지 말고 `formal/FINDINGS.md`에 F-번호로 기록(모델이 택한 해석 + 대안).
+- DoD: `lake build` 0, `sorry` 경고 0; `#print axioms`가 표준 공리(`propext`, `Quot.sound`, `Classical.choice`)만; 비공허성 = 성공 경로 `example` + 불변식마다 가드를 하나 깨뜨린 mutant가 증명 실패(로그 `reports\N1a\`); `gen-traces` 두 번 실행 결과 바이트 동일.
 
-### N2 코어 — worker hard (선행: N1)
-- 파일: `src/model.rs`, `src/store.rs`(임시파일 쓰기 → rename), `src/schedule.rs`(`next_due(timer, now)` 순수 함수, 놓친 회차 건너뜀, 로컬 시각·요일), `src/runner.rs`(`fire(id)`: 로드 → 승인 해시 확인 → `std::fs::File::try_lock` 타이머별 락 → `cmd /C`(Windows) / `sh -c`(mac) → 타임아웃 kill → 기록 → 백오프/일시정지). 전이는 Lean 모델과 1:1인 `transition()` 하나.
+### N1b 명세 검수 + 사용자 결정 — reviewer, 사용자 (선행: N1a)
+- 검수 관점: 정리(theorem) 문장이 I1~I4 문장 의도와 일치하는지, 모델 이벤트가 코드 동작(시간, kill, 재시작)을 빠짐없이 덮는지, 모델의 한 단계가 Rust에서 한 잠금 구간 안의 원자적 동작으로 구현 가능한지, mutant가 실제로 의미 있는지. N0 계약 문서(`AGENTS.md`, 이 계획)도 함께 검토.
+- `FINDINGS.md`의 각 항목은 사용자가 결정. 결정 전 N2 착수 금지.
+- 통과: 리뷰 최종 PASS + 사용자 결정 기록 → 원본 `main` 로컬 merge.
+
+### N2 코어 — worker hard (선행: N1a·N1b)
+- 파일: `src/model.rs`, `src/store.rs`(임시파일 쓰기 → rename), `src/schedule.rs`(`next_due(timer, now)` 순수 함수, 놓친 회차 건너뜀, 로컬 시각·요일), `src/runner.rs`(`fire(id)`, 아래 2단계 락 규약, `cmd /C`(Windows) / `sh -c`(mac), 타임아웃 kill). 전이는 Lean 모델과 1:1인 `transition()` 하나. 로드할 때마다 `Inv` 검사(`valid`), 위반이면 Pending(명령)/Active(알림 전용)로 강등하고 `running := 0`, 이력에 기록(`formal/README.md`).
+- 2단계 락(N1b r1, `formal/README.md`·FINDINGS F21): 짧은 store 락이 모든 `load → transition → atomic save`를 직렬화한다(Lean `step` 1회 = store 락 1구간). 긴 타이머별 run 락(`std::fs::File::try_lock`)은 프로세스 생존 기간만 쥔다. `fire` 순서: `lock(store)` → 로드·정규화(`running > 0`인데 run 락을 잡을 수 있으면 `recover`) → run 락 `try_lock`(실패하면 `transition(fire)`가 `skippedOverlap` 기록, 저장 후 끝) → `transition(fire)`(승인 해시 검증) → `(cmd, cwd, timeout)` 스냅샷 → 저장 → `unlock(store)` → 스냅샷으로 spawn(재로드 금지; spawn 실패는 `exit fail`) → 종료·타임아웃 후 `lock(store)` → 재로드 → `transition(exit)` → 저장 → run 락 해제 → `unlock(store)`. 리뷰가 제안한 순서와 달리 run 락 획득·해제를 store 락 구간 안에 둔다(F21, 사용자 결정 대기).
 - 의존성 후보: `serde`/`serde_json`, `jiff`(로컬 시각·요일). 그 외 추가는 근거 기록.
-- DoD: 공통 DoD + 테스트 필수 목록: interval/alarm 요일/countdown의 next_due(가짜 시계), 놓친 회차 건너뜀, pending 명령 `fire` 거부, 명령 변경 후 재승인 필요, 동시 `fire` 두 번 → 하나 skipped(overlap), `exit 1` 명령 → 30/60/120s 백오프 3회 후 paused(시간 주입), 타임아웃 kill, 출력 4KB 절단.
-- Lean: N1 불변식의 구현 대응을 테스트 이름에 I1~I4로 표기.
+- DoD: 공통 DoD + 테스트 필수 목록: interval/alarm 요일/countdown의 next_due(가짜 시계), 놓친 회차 건너뜀, pending 명령 `fire` 거부, 명령 변경 후 재승인 필요, 동시 `fire` 두 번 → 하나 skipped(overlap), run 락이 빈 `running > 0` → `recover`(lost, 실패로 셈), 손상된 저장 상태 로드 → 강등, `exit 1` 명령 → 30/60/120s 백오프 3회 후 paused(시간 주입), 타임아웃 kill, 출력 4KB 절단.
+- Lean: N1a 불변식의 구현 대응을 테스트 이름에 I1~I4로 표기. `transition()`의 상태·이벤트 이름은 Lean `step`과 1:1.
+- Conformance: `tests/conformance.rs`가 `formal/fixtures/traces.json`을 재생해 모든 단계 상태가 Lean 기대값과 같아야 통과(Lean 없이 `cargo test`로 실행). Rust 가드 하나(I1~I4 중)를 일부러 깨뜨리면 conformance가 실패함을 보인 로그를 `reports\N2\`에 보존.
+- 완료 후: `create-formal-verification-skill` 방식으로 프로젝트 로컬 스킬 `verify-seal-formal`(대상 파일, 실행 명령, sync commit) 생성. `formal/` 또는 `transition()` 변경 시 fixture 재생성·재검사 필수.
 
-### N3 GPUI 스파이크 — worker standard (선행: N0, N1·N2와 병렬)
+### N3 GPUI 스파이크 — worker standard (선행: N0, N1a·N1b·N2와 병렬)
 - 목표: GO/NO-GO 판정. `gpui-component 0.13` + 해당 gpui 버전으로 Windows에서 (a) 테마 폴더 GIF를 `img().id()`로 재생, (b) 창 닫기 후 프로세스 상주·재호출 시 창 복귀, (c) OS 토스트(notify-rust Windows 확인, 불가 시 대체).
 - DoD: `cargo build --release` 0; 실제 실행 증거: GIF 재생 스크린샷/녹화, 창 닫은 뒤 `Get-Process seal-timer` 존재, 토스트 스크린샷 → `reports\N3\`. 어느 하나 실패면 NO-GO 사유와 대안을 보고하고 N5 착수 전 사용자 결정.
 - Lean: not applicable — UI 가능성 확인.
@@ -96,13 +108,14 @@ Chaldea: 0.11.1 (portable, `C:\Users\tiny-kereru\.claude\skills`) · 근거: `ch
 - DoD: 공통 DoD + 통합 테스트(임시 소켓 이름·`SEAL_TIMER_HOME`): 명령 타이머 `add` → pending 응답, pending `fire` → 비0 exit와 명확한 메시지, 알림 전용 `add` → active, `list --json` 스키마 고정.
 
 ### N5 GUI — worker hard (선행: N3 GO, N4)
-- 타이머 목록(제목·남은 시간·상태 GIF), 추가/편집 폼, 승인 대화상자(명령·cwd·타임아웃 전문 + 승인/거부), 실행 이력, 발화 팝업(GIF + 닫기). 창 닫기 = 숨김, 상주.
+- 타이머 목록(제목·남은 시간·상태 GIF), 추가/편집 폼, 승인 대화상자(명령·cwd·타임아웃 전문 + 승인/거부; 거부 동작은 FINDINGS F20), 승인된 모든 명령의 전문·cwd·타임아웃·승인 시각 상시 표시(결정 14), 실행 이력, 발화 팝업(GIF + 닫기). 창 닫기 = 숨김, 상주.
 - DoD: 공통 DoD + Windows 실제 시나리오(증거 `reports\N5\`):
   1. `seal-timer add --title "PP A팀" --every 1m --cmd "echo hi"` → GUI에 pending + pending GIF → GUI 승인 → 1분 내 실행, 이력 exit 0, success GIF.
   2. `--cmd "exit 1"` → 백오프 3회 → paused + 토스트 + failed GIF.
   3. `--in 10s` 알림 전용 → 토스트 + fired GIF.
   4. `--at <지금+1분>` 알람 → 발화.
   5. 창 닫은 상태에서 시나리오 3 → 토스트 발생.
+  6. 승인된 명령 타이머마다 명령 전문·cwd·타임아웃·승인 시각이 목록 또는 상세 화면에 항상 보임(결정 14, F16).
 
 ### N6 MCP — worker standard (선행: N4)
 - `seal-timer mcp` stdio(`rmcp`): `timer_add`, `timer_list`, `timer_show`, `timer_remove`, `timer_pause`, `timer_resume`, `timer_fire_now`, `timer_runs`. approve 도구 없음. 내부는 N4 IPC 재사용.
@@ -121,21 +134,21 @@ Chaldea: 0.11.1 (portable, `C:\Users\tiny-kereru\.claude\skills`) · 근거: `ch
 
 ### 의존성
 ```
-N0 ─┬─ N1 ── N2 ── N4 ─┬─ N5 ── N7
-    │                  └─ N6
-    └─ N3 ─────────────────┘(N5 선행)
+N0 ─┬─ N1a ── N1b ── N2 ── N4 ─┬─ N5 ── N7
+    │                          └─ N6
+    └─ N3 ─────────────────────────┘(N5 선행)
 N8 BLOCKED · N9 out of scope
 ```
-병렬: N3는 N1·N2와 동시 진행 가능(파일 겹침 없음: N3는 `src/ui/`만). 통합 소유자: 코디네이터(`Cargo.toml`, `src/main.rs` 충돌 직렬화).
+병렬: N3는 N1a·N1b·N2와 동시 진행 가능(N3는 `src/ui/`, `Cargo.toml` UI 의존성만). 통합 소유자: 코디네이터(`Cargo.toml`, `src/main.rs` 충돌 직렬화).
 
 ## 4. Testing / Risk / How to revert
 
 - Testing: 노드별 DoD 명령을 해당 worktree head에서 실행, exit code·출력은 `reports\<node>\`. 미검증 범위: macOS 전체(N8), 트레이, 장시간(수일) 상주 안정성.
-- Risk: 최대 신뢰 경계는 명령 실행(N2)과 IPC/MCP 진입(N4/N6). 로컬 소켓은 같은 사용자의 모든 프로세스가 접근 가능하므로 실제 통제는 GUI 승인 게이트 + 승인 해시. 승인 해시 우회 테스트는 security review 필수 항목. 사용자 승인 필요: 로컬 merge 외 외부 반영 없음, MCP 하네스 등록, 자동시작 on.
+- Risk: 최대 신뢰 경계는 명령 실행(N2)과 IPC/MCP 진입(N4/N6). 로컬 소켓은 같은 사용자의 모든 프로세스가 접근 가능하므로 실제 통제는 GUI 승인 게이트 + 승인 해시. 이 통제의 보호 범위는 공식 CLI/MCP 경로다. 같은 사용자 권한 프로세스는 저장 JSON을 직접 고쳐 승인을 위조할 수 있고 이는 OS 권한 경계 밖으로 수용한다(결정 14, F16). 완화는 GUI의 승인 내용 상시 표시와 로드 시 `Inv` 검증. 승인 해시 우회 테스트는 security review 필수 항목. 사용자 승인 필요: 로컬 merge 외 외부 반영 없음, MCP 하네스 등록, 자동시작 on.
 - How to revert: 원본 `main`에서 해당 노드 merge 커밋 `git revert -m 1 <sha>`(코디네이터, 리뷰 FAIL·회귀 발견 시), `cargo test` 재실행으로 확인. 사용자 데이터 `~/.seal-timer`는 revert 영향 없음. 자동시작은 `seal-timer autostart off`.
 - Performance: not applicable — 성능 요구 없음. GIF 리페인트 CPU는 N5에서 관찰만.
 
 ## context_end
-- 결과: discovery 결정 12개, 노드 N0~N9, harness 정책 저장(`AGENTS.md`).
+- 결과: discovery 결정 13개, 노드 N0~N9(N1→N1a·N1b 분할), harness 정책 저장(`AGENTS.md`).
 - 미해결: N3 GO/NO-GO, macOS 수단.
-- 다음 행동: N0 실행(승인됨).
+- 다음 행동: N0 완료(a085ffc). N1a·N3 병렬 dispatch.
