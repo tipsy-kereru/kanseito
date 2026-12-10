@@ -70,9 +70,27 @@ pub enum Cmd {
     },
     /// stdio MCP 서버(하네스가 spawn). 승인·명령 편집 도구는 없다.
     Mcp,
+    /// 로그인 자동 시작 등록(Windows: HKCU Run, macOS: LaunchAgent). 사용자가 직접 실행할 때만 바뀐다.
+    Autostart {
+        #[command(subcommand)]
+        cmd: AutostartCmd,
+    },
     /// 테스트용 GIF를 테마 폴더에 생성(N3 스파이크).
     #[command(hide = true)]
     GenGif,
+}
+
+#[derive(Subcommand)]
+pub enum AutostartCmd {
+    /// 로그인 시 `--hidden`으로 실행하도록 등록(현재 exe 경로, 이미 있으면 덮어씀).
+    On,
+    /// 등록 제거(없으면 변경 없이 성공).
+    Off,
+    /// 등록 여부·등록된 명령·현재 exe와 일치 여부.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args, Default)]
@@ -149,6 +167,11 @@ pub fn run(cmd: Cmd) -> i32 {
 }
 
 fn dispatch(cmd: Cmd) -> Res {
+    // 자동 시작은 저장소를 열지 않는다(데이터 폴더와 무관).
+    let cmd = match cmd {
+        Cmd::Autostart { cmd } => return autostart(cmd),
+        other => other,
+    };
     if let Cmd::Mcp = cmd {
         std::process::exit(crate::mcp::run());
     }
@@ -230,7 +253,47 @@ fn dispatch(cmd: Cmd) -> Res {
                 }
             }
         }
-        Cmd::Mcp | Cmd::GenGif => unreachable!("위에서 처리"),
+        Cmd::Mcp | Cmd::GenGif | Cmd::Autostart { .. } => unreachable!("위에서 처리"),
+    }
+    Ok(())
+}
+
+fn autostart(cmd: AutostartCmd) -> Res {
+    let exe = std::env::current_exe().map_err(|e| CliError::Internal(e.to_string()))?;
+    let ap = crate::autostart::command_for;
+    match cmd {
+        AutostartCmd::On => {
+            crate::autostart::on(&exe).map_err(CliError::Internal)?;
+            println!("자동 시작 등록: {}", ap(&exe));
+            if std::env::var_os("SEAL_TIMER_HOME").is_some() {
+                eprintln!(
+                    "경고: SEAL_TIMER_HOME은 등록에 포함되지 않습니다. 로그인 시 실행은 기본 데이터 폴더(%USERPROFILE%\\.seal-timer)를 씁니다."
+                );
+            }
+        }
+        AutostartCmd::Off => {
+            if crate::autostart::off().map_err(CliError::Internal)? {
+                println!("자동 시작 해제");
+            } else {
+                println!("등록 없음(변경 없음)");
+            }
+        }
+        AutostartCmd::Status { json } => {
+            let s = crate::autostart::status(&exe).map_err(CliError::Internal)?;
+            if json {
+                print_json(&s)?;
+            } else {
+                match &s.command {
+                    None => println!("자동 시작: 미등록"),
+                    Some(c) => println!("자동 시작: 등록됨 ({c})"),
+                }
+                if s.registered && !s.matches_current {
+                    println!(
+                        "주의: 등록된 실행 파일이 지금 실행 파일과 다릅니다. `autostart on`으로 다시 등록하세요."
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }

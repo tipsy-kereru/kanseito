@@ -64,3 +64,15 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
 테스트는 항상 임시 `SEAL_TIMER_HOME`과 `SEAL_TIMER_NO_LAUNCH=1`을 쓴다. 상태 머신 변경은 `formal/`(Lean)을 먼저 본다.
+
+## 로그인 자동 시작 (Windows / macOS)
+
+```
+seal-timer autostart on      # 현재 실행 파일을 로그인 시 --hidden으로 실행하도록 등록
+seal-timer autostart status [--json]
+seal-timer autostart off    # 등록 제거(없으면 변경 없음)
+```
+
+- Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`의 `seal-timer` 값. macOS: `~/Library/LaunchAgents/com.seal-timer.plist`(코드만, 실기 검증 BLOCKED).
+- 등록 명령에는 `SEAL_TIMER_HOME`이 들어가지 않는다. 로그인 시 실행은 기본 데이터 폴더를 쓴다.
+- 앱 실행 파일을 옮기면 `status`가 "다름"을 알리므로 `on`을 다시 실행한다.
