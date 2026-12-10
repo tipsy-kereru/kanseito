@@ -8,10 +8,10 @@ use jiff::civil::Time;
 use jiff::{Timestamp, Zoned};
 use serde::Serialize;
 
-use crate::model::{Outcome, PauseReason, Phase};
+use crate::model::{Event, Outcome, PauseReason, Phase};
 use crate::runner::{self, FireResult};
-use crate::schedule::{Schedule, next_due};
-use crate::store::{CommandSpec, HistoryEntry, MAX_TIMEOUT_SECS, Store, Timer};
+use crate::schedule::{Schedule, next_due, rearm};
+use crate::store::{CommandSpec, HistoryEntry, Kind, MAX_TIMEOUT_SECS, Store, Timer};
 
 /// CLI가 받는 기간 상한(1년). 코어의 상한(100년)보다 엄격하다.
 const MAX_CLI_SECS: u64 = 365 * 86_400;
@@ -268,46 +268,55 @@ pub fn svc_remove(store: &Store, id: &str, now: &Zoned) -> Res {
     }
 }
 
-/// 전이는 `Store::pause`(락 한 구간) 하나이고, 허용 여부는 그 구간이 돌려준 상태로 판정한다.
-/// 모델은 허용되지 않는 단계에서 이벤트를 무시하므로(no-op) 사전 조회와 변경 사이에 다른 프로세스가
-/// 끼어도 잘못 성공으로 보고하지 않는다.
+/// 일시정지. 조회·상태 검사·전이·저장이 store 락 한 구간이다(동시 pause 중 하나는 상태 거부).
 pub fn svc_pause(store: &Store, id: &str, now: &Zoned) -> Res<Timer> {
-    let before = find(store, id)?;
+    let ts = now.timestamp();
+    let l = store.lock()?;
+    let mut timers = l.load(ts)?;
+    let t = timers
+        .get_mut(id)
+        .ok_or_else(|| input(format!("타이머 없음: {id}")))?;
     if !matches!(
-        before.state.phase,
+        t.state.phase,
         Phase::Active | Phase::Running | Phase::Retrying(_)
     ) {
-        return Err(refuse_pause(id, &before.state.phase));
+        return Err(CliError::State(format!(
+            "{id}는 {} 상태라 일시정지할 수 없음",
+            phase_ko(&t.state.phase)
+        )));
     }
-    let t = store.pause(id, now.timestamp())?;
-    if t.state.phase != Phase::Paused(PauseReason::User) {
-        return Err(refuse_pause(id, &t.state.phase));
-    }
+    t.apply(&Event::Pause, ts);
+    let t = t.clone();
+    l.save(&timers)?;
     Ok(t)
 }
 
-fn refuse_pause(id: &str, p: &Phase) -> CliError {
-    CliError::State(format!("{id}는 {} 상태라 일시정지할 수 없음", phase_ko(p)))
-}
-
-/// `svc_pause`와 같은 방식. 재개는 일시정지 상태에서만 일어난다.
+/// 재개(즉시 실행 없음). `Store::resume`과 같은 전이(재무장·놓친 회차 이력)를 락 한 구간에서 한다.
+/// store.rs는 변경하지 않으므로 그 로직을 여기서 같은 공개 API로 되풀이한다.
 pub fn svc_resume(store: &Store, id: &str, now: &Zoned) -> Res<Timer> {
-    let before = find(store, id)?;
-    if !matches!(before.state.phase, Phase::Paused(_)) {
-        return Err(refuse_resume(id, &before.state.phase));
+    let ts = now.timestamp();
+    let l = store.lock()?;
+    let mut timers = l.load(ts)?;
+    let t = timers
+        .get_mut(id)
+        .ok_or_else(|| input(format!("타이머 없음: {id}")))?;
+    if !matches!(t.state.phase, Phase::Paused(_)) {
+        return Err(CliError::State(format!(
+            "{id}는 {} 상태라 재개할 수 없음(일시정지 상태만 재개)",
+            phase_ko(&t.state.phase)
+        )));
     }
-    let t = store.resume(id, now)?;
-    if matches!(t.state.phase, Phase::Paused(_) | Phase::Pending) {
-        return Err(refuse_resume(id, &t.state.phase));
+    t.apply(&Event::Resume, ts);
+    if t.state.phase == Phase::Active
+        && let Some(slot) = rearm(t, now)
+    {
+        let mut e = HistoryEntry::new(id, Kind::Missed, ts);
+        e.note = Some(format!("대기 중 지나간 회차 {slot}: 실행 없이 완료"));
+        l.append(&e)?;
     }
+    let t = t.clone();
+    l.save(&timers)?;
     Ok(t)
-}
-
-fn refuse_resume(id: &str, p: &Phase) -> CliError {
-    CliError::State(format!(
-        "{id}는 {} 상태라 재개할 수 없음(일시정지 상태만 재개)",
-        phase_ko(p)
-    ))
 }
 
 /// 지금 실행. 명령 타이머는 최대 타임아웃(600초)까지 돌려주지 않는다.

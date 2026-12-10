@@ -17,8 +17,8 @@ serde_json = "1"
 jiff = { version = "0.2", features = ["serde"] }
 sha2 = "0.10"
 clap = { version = "4.6.8", features = ["derive"] }
-rmcp = { version = "3.13.0", features = ["server", "transport-io"] }
-tokio = { version = "1.54.1", features = ["rt", "macros", "io-std"] }
+rmcp = { version = "3.13.0", default-features = false, features = ["server", "macros", "transport-io"] }
+tokio = { version = "1.54.1", features = ["rt", "io-std", "time"] }
 
 [dev-dependencies]
 tempfile = "3"

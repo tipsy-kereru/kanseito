@@ -239,7 +239,10 @@ impl ServerHandler for SealMcp {
 
 /// `seal-timer mcp`. stdout은 프로토콜 전용이므로 진단은 stderr로만 쓴다. 반환값은 exit code.
 pub fn run() -> i32 {
-    let rt = match tokio::runtime::Builder::new_current_thread().build() {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_time() // rmcp의 종료 flush가 timeout을 쓴다(없으면 EOF 때 패닉)
+        .build()
+    {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("런타임 시작 실패: {e}");

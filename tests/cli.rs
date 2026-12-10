@@ -241,6 +241,8 @@ fn durations_and_defaults() {
     assert_eq!(a["command"]["timeoutSecs"], 600);
     let b = add(&h, &["--title", "b", "--every", "1h", "--cmd", ECHO]);
     assert_eq!(b["command"]["timeoutSecs"], 600);
+    let e = add(&h, &["--title", "e", "--every", "30s", "--cmd", ECHO]);
+    assert_eq!(e["command"]["timeoutSecs"], 30);
     let c = add(&h, &["--title", "c", "--at", "03:00", "--cmd", ECHO]);
     assert_eq!(c["command"]["timeoutSecs"], 600);
     let d = add(&h, &["--title", "d", "--in", "1h30m"]);
@@ -483,4 +485,40 @@ fn hidden_app_cwd_is_data_dir_or_exe_dir() {
     let missing = h.path().join("없음");
     let got = seal_timer::cli::hidden_spawn_dir_for(Some(missing)).unwrap();
     assert_eq!(got, std::env::current_exe().unwrap().parent().unwrap());
+}
+
+/// N6-R1-02: 같은 타이머에 동시에 pause/resume하면 정확히 하나만 성공하고 나머지는 상태 거부(exit 2).
+#[test]
+fn concurrent_pause_and_resume_have_one_winner() {
+    let h = tempfile::tempdir().unwrap();
+    add(&h, &["--title", "p", "--every", "1m"]);
+    for (verb, want) in [("pause", "paused"), ("resume", "active")] {
+        let spawn = || {
+            Command::new(env!("CARGO_BIN_EXE_seal-timer"))
+                .args([verb, "t1"])
+                .env("SEAL_TIMER_HOME", h.path())
+                .env("SEAL_TIMER_NO_LAUNCH", "1")
+                .output()
+                .unwrap()
+                .status
+                .code()
+                .unwrap()
+        };
+        let (a, b) = std::thread::scope(|s| {
+            let (x, y) = (s.spawn(spawn), s.spawn(spawn));
+            (x.join().unwrap(), y.join().unwrap())
+        });
+        let mut codes = [a, b];
+        codes.sort_unstable();
+        assert_eq!(codes, [0, 2], "{verb}");
+        assert_eq!(seal(&h, &["show", "t1", "--json"]).json()["phase"], want);
+    }
+}
+
+/// N6-R1-02: 없는 타이머의 pause/resume은 입력 오류(exit 1)다.
+#[test]
+fn pause_resume_missing_timer_is_input_error() {
+    let h = tempfile::tempdir().unwrap();
+    assert_eq!(seal(&h, &["pause", "t9"]).code, 1);
+    assert_eq!(seal(&h, &["resume", "t9"]).code, 1);
 }

@@ -2,7 +2,7 @@
 //! 사용자 데이터 폴더는 쓰지 않고 앱 자동 실행은 `SEAL_TIMER_NO_LAUNCH=1`로 끈다.
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use serde_json::{Value, json};
@@ -10,7 +10,7 @@ use tempfile::TempDir;
 
 struct Mcp {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     out: BufReader<ChildStdout>,
     next: u64,
 }
@@ -23,10 +23,10 @@ impl Mcp {
             .env("SEAL_TIMER_NO_LAUNCH", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let stdin = child.stdin.take().unwrap();
+        let stdin = child.stdin.take();
         let out = BufReader::new(child.stdout.take().unwrap());
         let mut m = Mcp {
             child,
@@ -48,8 +48,9 @@ impl Mcp {
     }
 
     fn send(&mut self, v: &Value) {
-        writeln!(self.stdin, "{v}").unwrap();
-        self.stdin.flush().unwrap();
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{v}").unwrap();
+        stdin.flush().unwrap();
     }
 
     fn request(&mut self, method: &str, params: Value) -> Value {
@@ -255,4 +256,23 @@ fn approved_fire_now_runs_the_command() {
     assert!(e["stdout"].as_str().unwrap().contains("hello-n6"));
     let runs = m.call("timer_runs", json!({"id": "t1"})).1;
     assert_eq!(runs, json!([e]));
+}
+
+/// N6-R1-01: 클라이언트가 stdin을 닫으면 패닉 없이 exit 0으로 끝난다(`kill`이 아니라 정상 종료 경로).
+#[test]
+fn stdin_eof_exits_cleanly() {
+    let h = tempfile::tempdir().unwrap();
+    let mut m = Mcp::start(&h);
+    m.call("timer_list", json!({}));
+    drop(m.stdin.take());
+    let code = m.child.wait().unwrap().code();
+    let mut err = String::new();
+    m.child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    assert_eq!(code, Some(0), "stderr: {err}");
+    assert!(!err.contains("panic"), "{err}");
 }

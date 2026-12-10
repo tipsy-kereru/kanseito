@@ -55,7 +55,7 @@ codex mcp add seal-timer -- D:\path\to\seal-timer.exe mcp
 ```
 
 일회성(등록 없이 한 세션만): `claude -p --strict-mcp-config --mcp-config seal.json ...`
-(`seal.json` = `{"mcpServers":{"seal":{"command":"D:\path\to\seal-timer.exe","args":["mcp"]}}}`).
+(`seal.json` = `{"mcpServers":{"seal":{"command":"D:/path/to/seal-timer.exe","args":["mcp"]}}}`).
 
 ## 개발
 
