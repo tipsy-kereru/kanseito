@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use jiff::{Timestamp, Zoned};
 
-use crate::model::{Event, ExitKind, Outcome, Phase};
+use crate::model::{Event, ExitKind, Outcome, Phase, fire_record};
 use crate::schedule::next_due;
 use crate::store::{CommandSpec, HistoryEntry, Kind, Locked, Result, Store, Timer};
 
@@ -82,7 +82,8 @@ pub fn recover_all(store: &Store) -> Result<Vec<String>> {
     Ok(ids)
 }
 
-/// 스케줄 한 박자: 백오프가 끝난 타이머에 `retryDue`를 적용하고, 회차가 된 타이머의 회차를 소비한다.
+/// 스케줄 한 박자: 백오프가 끝난 타이머에 `retryDue`를 적용하고, 회차가 된 Active·Running·Retrying
+/// 타이머의 회차를 소비한다.
 /// 돌려준 id마다 호출자가 `fire`를 부른다(실행이 길 수 있어 store 락 밖에서).
 pub fn due(store: &Store, now: &Zoned) -> Result<Vec<String>> {
     let ts = now.timestamp();
@@ -90,6 +91,10 @@ pub fn due(store: &Store, now: &Zoned) -> Result<Vec<String>> {
     let mut timers = l.load(ts)?;
     let mut ids = Vec::new();
     for (id, t) in timers.iter_mut() {
+        // Pending·Paused는 회차를 소비하지도 돌려주지도 않는다(F13). 승인·재개 때 `schedule::rearm`.
+        if matches!(t.state.phase, Phase::Pending | Phase::Paused(_)) {
+            continue;
+        }
         let mut fire = false;
         if matches!(t.state.phase, Phase::Retrying(_)) && t.retry_at.is_none_or(|r| r <= ts) {
             t.apply(&Event::RetryDue, ts);
@@ -117,7 +122,7 @@ pub fn fire(store: &Store, id: &str) -> Result<FireResult> {
     let t = timers
         .get_mut(id)
         .ok_or_else(|| format!("타이머 없음: {id}"))?;
-    recover_one(&l, id, t, now)?;
+    let recovered = recover_one(&l, id, t, now)?;
 
     let run_lock = try_run_lock(store, id)?;
     if run_lock.is_none() && t.state.running == 0 {
@@ -126,6 +131,7 @@ pub fn fire(store: &Store, id: &str) -> Result<FireResult> {
         return Ok(FireResult::Overlap { recorded: false });
     }
     let before = t.state.clone();
+    let record = fire_record(&before);
     t.apply(&Event::Fire, now);
     let after = t.state.clone();
 
@@ -167,17 +173,19 @@ pub fn fire(store: &Store, id: &str) -> Result<FireResult> {
     }
 
     drop(run_lock);
-    let result = match after.last {
-        _ if after == before => FireResult::NoOp(after.phase),
+    let result = match record {
         Some(Outcome::Notified) => FireResult::Notified,
         Some(Outcome::SkippedOverlap) => FireResult::Overlap { recorded: true },
         Some(Outcome::SkippedRetrying) => FireResult::SkippedRetrying,
         _ => FireResult::NoOp(after.phase),
     };
-    if after != before {
+    if record.is_some() {
         let mut e = HistoryEntry::new(id, Kind::Fire, now);
-        e.outcome = after.last;
+        e.outcome = record;
         l.append(&e)?;
+    }
+    // recover로 바뀐 상태는 이번 fire가 아무것도 하지 않았어도 저장한다(다시 복구·중복 이력 방지).
+    if recovered || record.is_some() {
         l.save(&timers)?;
     }
     Ok(result)

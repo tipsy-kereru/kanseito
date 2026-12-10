@@ -197,6 +197,19 @@ impl TimerState {
     }
 }
 
+/// Lean `step s .fire`가 `last`에 남기는 결과(F2). `None`이면 기록 없이 spawn하거나(Active, 승인 해시 =
+/// 명령 해시) 그대로다(Pending·Paused·변조 상태). 러너는 상태 diff가 아닌 이 값으로 `fire` 결과를 정한다:
+/// 같은 결과가 연속되면 상태가 바뀌지 않기 때문이다.
+pub fn fire_record(s: &TimerState) -> Option<Outcome> {
+    match s.phase {
+        Phase::Pending | Phase::Paused(_) => None,
+        Phase::Retrying(_) => Some(Outcome::SkippedRetrying),
+        Phase::Active | Phase::Running if s.running != 0 => Some(Outcome::SkippedOverlap),
+        Phase::Active | Phase::Running if s.command.is_none() => Some(Outcome::Notified),
+        Phase::Active | Phase::Running => None,
+    }
+}
+
 /// Lean `step`. 허용되지 않은 이벤트는 상태를 바꾸지 않는다.
 pub fn transition(s: &TimerState, e: &Event) -> TimerState {
     match e {
@@ -219,34 +232,19 @@ pub fn transition(s: &TimerState, e: &Event) -> TimerState {
             retry_wait: 0,
             ..s.clone()
         },
-        Event::Fire => match s.phase {
-            Phase::Pending | Phase::Paused(_) => s.clone(),
-            Phase::Retrying(_) => TimerState {
-                last: Some(Outcome::SkippedRetrying),
+        Event::Fire => match fire_record(s) {
+            Some(o) => TimerState {
+                last: Some(o),
                 ..s.clone()
             },
-            Phase::Active | Phase::Running => {
-                if s.running != 0 {
-                    TimerState {
-                        last: Some(Outcome::SkippedOverlap),
-                        ..s.clone()
-                    }
-                } else if s.command.is_none() {
-                    TimerState {
-                        last: Some(Outcome::Notified),
-                        ..s.clone()
-                    }
-                } else if s.phase == Phase::Active && s.approved == s.command {
-                    TimerState {
-                        phase: Phase::Running,
-                        // Lean Nat. 정규화된 상태에서 running ≤ 1이라 포화는 일어나지 않는다.
-                        running: s.running.saturating_add(1),
-                        ..s.clone()
-                    }
-                } else {
-                    s.clone()
-                }
-            }
+            // 여기서 Active면 running = 0이고 명령 타이머다(`fire_record`).
+            None if s.phase == Phase::Active && s.approved == s.command => TimerState {
+                phase: Phase::Running,
+                // Lean Nat. 정규화된 상태에서 running ≤ 1이라 포화는 일어나지 않는다.
+                running: s.running.saturating_add(1),
+                ..s.clone()
+            },
+            None => s.clone(),
         },
         Event::Exit(k) => s.finish(k.outcome(), *k == ExitKind::Ok),
         Event::Recover => s.finish(Outcome::Lost, false),

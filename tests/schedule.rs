@@ -147,3 +147,21 @@ fn schedule_validation() {
     assert!(alarm(9, 0, &[8]).validate().is_err());
     assert!(alarm(9, 0, &[7]).validate().is_ok());
 }
+
+#[test]
+fn r1_04_corrupt_schedule_no_panic() {
+    for (schedule, created) in [
+        (Schedule::Interval { secs: 0 }, Timestamp::now()),
+        (Schedule::Interval { secs: u64::MAX }, Timestamp::now()),
+        (Schedule::Countdown { secs: u64::MAX }, Timestamp::now()),
+        (Schedule::Countdown { secs: 0 }, Timestamp::now()),
+        (Schedule::Interval { secs: 60 }, Timestamp::MAX),
+        (Schedule::Countdown { secs: 60 }, Timestamp::MAX),
+    ] {
+        let mut t = timer(schedule, "2026-12-10T10:00[Asia/Seoul]");
+        t.created_at = created;
+        let _ = next_due(&t, &z("2026-12-10T10:00[Asia/Seoul]"));
+        let _ = next_due(&t, &Timestamp::MAX.to_zoned(jiff::tz::TimeZone::UTC));
+    }
+    assert!(Schedule::Interval { secs: u64::MAX }.validate().is_err());
+}

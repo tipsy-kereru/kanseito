@@ -3,6 +3,7 @@
 //! - `store.lock`: store 락. 데이터 파일이 아닌 별도 파일이라 rename과 충돌하지 않는다(N1b 참고 1)
 //! - `run/<id>.lock`: 타이머별 run 락(`runner.rs`)
 //! - `history.jsonl`: 실행 이력(한 줄 한 레코드, 추가만)
+//! - `next_id`: 다음 타이머 번호. 지운 id를 다시 쓰지 않아 run 락·이력이 섞이지 않는다
 //!
 //! 모든 `load → transition → save`는 `Store::lock`이 돌려준 `Locked` 하나 안에서 한다
 //! (Lean `step` 1회 = store 락 1구간, `formal/README.md`).
@@ -12,12 +13,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::{SignedDuration, Timestamp, Zoned};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::model::{Event, Hash, Outcome, Phase, TimerState, transition};
-use crate::schedule::Schedule;
+use crate::schedule::{Schedule, rearm};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -109,8 +110,10 @@ pub enum Kind {
     Fire,
     /// run 락이 빈 `running > 0` 복구(F18).
     Recover,
-    /// 로드 검증 실패로 강등(`normalize`).
+    /// 로드 검증 실패로 강등(`normalize`) 또는 무효 스케줄로 일시정지.
     Demote,
+    /// Pending·Paused 동안 단발 타이머의 회차가 지나 실행 없이 완료(F22).
+    Missed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,12 +225,18 @@ impl Store {
         }
         let l = self.lock()?;
         let mut timers = l.load(now)?;
+        let counter = self.dir.join("next_id");
+        let stored = fs::read_to_string(&counter)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(1);
         let n = timers
             .keys()
             .filter_map(|k| k.strip_prefix('t')?.parse::<u64>().ok())
             .max()
-            .unwrap_or(0);
-        let id = format!("t{}", n + 1);
+            .map_or(stored, |m| stored.max(m + 1));
+        let id = format!("t{n}");
+        l.write_atomic(&counter, (n + 1).to_string().as_bytes())?;
         let state = TimerState::new(command.as_ref().map(CommandSpec::hash));
         timers.insert(
             id.clone(),
@@ -257,16 +266,41 @@ impl Store {
     }
 
     /// GUI 승인. `shown`은 대화상자가 보여 준 내용의 해시. 현재 명령과 다르면 변화 없음(F12).
-    pub fn approve(&self, id: &str, shown: &Hash, now: Timestamp) -> Result<Timer> {
-        self.update(id, now, |t| t.apply(&Event::Approve(shown.clone()), now))
+    /// `now`는 로컬 시각(단발 알람의 지난 회차 판단, `schedule::rearm`).
+    pub fn approve(&self, id: &str, shown: &Hash, now: &Zoned) -> Result<Timer> {
+        self.release(id, Event::Approve(shown.clone()), now)
     }
 
     pub fn pause(&self, id: &str, now: Timestamp) -> Result<Timer> {
         self.update(id, now, |t| t.apply(&Event::Pause, now))
     }
 
-    pub fn resume(&self, id: &str, now: Timestamp) -> Result<Timer> {
-        self.update(id, now, |t| t.apply(&Event::Resume, now))
+    /// 재개(F7: 즉시 실행 없음).
+    pub fn resume(&self, id: &str, now: &Zoned) -> Result<Timer> {
+        self.release(id, Event::Resume, now)
+    }
+
+    /// 승인·재개: Pending·Paused에서 Active가 되면 스케줄을 다시 잡는다(`schedule::rearm`, F7·F22).
+    fn release(&self, id: &str, event: Event, now: &Zoned) -> Result<Timer> {
+        let ts = now.timestamp();
+        let l = self.lock()?;
+        let mut timers = l.load(ts)?;
+        let t = timers
+            .get_mut(id)
+            .ok_or_else(|| format!("타이머 없음: {id}"))?;
+        let held = matches!(t.state.phase, Phase::Pending | Phase::Paused(_));
+        t.apply(&event, ts);
+        if held
+            && t.state.phase == Phase::Active
+            && let Some(slot) = rearm(t, now)
+        {
+            let mut e = HistoryEntry::new(id, Kind::Missed, ts);
+            e.note = Some(format!("대기 중 지나간 회차 {slot}: 실행 없이 완료"));
+            l.append(&e)?;
+        }
+        let t = t.clone();
+        l.save(&timers)?;
+        Ok(t)
     }
 
     /// 삭제(F11·F20). 실행 중 프로세스는 계속 돌고 그 결과는 이력에만 남는다.
@@ -330,6 +364,17 @@ impl Locked<'_> {
                 }
                 t.state = s;
             }
+            // 손상된 스케줄은 회차를 계산할 수 없다. 돌고 있던 타이머는 일시정지로 드러낸다.
+            let live = matches!(
+                t.state.phase,
+                Phase::Active | Phase::Running | Phase::Retrying(_)
+            );
+            if live && let Err(why) = t.schedule.validate() {
+                t.apply(&Event::Pause, now);
+                let mut e = HistoryEntry::new(id, Kind::Demote, now);
+                e.note = Some(format!("무효 스케줄로 일시정지: {why}"));
+                demoted.push(e);
+            }
         }
         if !demoted.is_empty() {
             self.save(&timers)?;
@@ -340,14 +385,19 @@ impl Locked<'_> {
         Ok(timers)
     }
 
-    /// 임시 파일에 쓰고 fsync 후 rename(원자적 교체).
     pub fn save(&self, timers: &Timers) -> Result<()> {
-        let tmp = self.store.dir.join("timers.json.tmp");
+        self.write_atomic(&self.data(), &serde_json::to_vec_pretty(timers)?)
+    }
+
+    /// 임시 파일에 쓰고 fsync 후 rename(원자적 교체).
+    fn write_atomic(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
         let mut f = File::create(&tmp)?;
-        f.write_all(&serde_json::to_vec_pretty(timers)?)?;
+        f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp, self.data())?;
+        fs::rename(&tmp, path)?;
         Ok(())
     }
 

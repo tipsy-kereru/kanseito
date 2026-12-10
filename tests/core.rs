@@ -53,7 +53,7 @@ const HOURLY: Schedule = Schedule::Interval { secs: 3600 };
 fn approved(s: &Store, c: CommandSpec) -> String {
     let h = c.hash();
     let id = s.add("t", HOURLY, Some(c), now()).unwrap();
-    let t = s.approve(&id, &h, now()).unwrap();
+    let t = s.approve(&id, &h, &znow()).unwrap();
     assert_eq!(t.state.phase, Phase::Active);
     id
 }
@@ -144,10 +144,10 @@ fn i4_command_change_requires_reapproval() {
     let new = spec("exit 0", 20);
     s.set_command(&id, new.clone(), now()).unwrap();
     // 이전 명령의 승인은 무효(F12).
-    let t = s.approve(&id, &old.hash(), now()).unwrap();
+    let t = s.approve(&id, &old.hash(), &znow()).unwrap();
     assert_eq!(t.state.phase, Phase::Pending);
     assert_eq!(fire(&s, &id).unwrap(), FireResult::NoOp(Phase::Pending));
-    let t = s.approve(&id, &new.hash(), now()).unwrap();
+    let t = s.approve(&id, &new.hash(), &znow()).unwrap();
     assert_eq!(t.state.phase, Phase::Active);
     assert!(t.approved_at.is_some());
     assert_eq!(ran(fire(&s, &id).unwrap()).outcome, Some(Outcome::Success));
@@ -411,4 +411,234 @@ fn invalid_inputs_rejected() {
             .is_err()
     );
     assert!(s.run_lock_path("..\\x").is_err());
+}
+
+// ---- 리뷰 r1 회귀 (N2-R1-01..05) ----
+
+fn znow() -> jiff::Zoned {
+    jiff::Zoned::now()
+}
+
+fn utc(t: Timestamp) -> jiff::Zoned {
+    t.to_zoned(TimeZone::UTC)
+}
+
+fn secs(t: Timestamp, s: i64) -> Timestamp {
+    t + SignedDuration::from_secs(s)
+}
+
+/// 저장 상태를 직접 바꾼다(디스크 상태 재현용, 바꾼 뒤에도 valid여야 함).
+fn set_state(s: &Store, id: &str, f: impl FnOnce(&mut seal_timer::model::TimerState)) {
+    let l = s.lock().unwrap();
+    let mut timers = l.load(now()).unwrap();
+    f(&mut timers.get_mut(id).unwrap().state);
+    assert!(timers[id].state.valid(), "{:?}", timers[id].state);
+    l.save(&timers).unwrap();
+}
+
+fn count(s: &Store, kind: Kind, outcome: Option<Outcome>) -> usize {
+    s.history()
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == kind && (outcome.is_none() || e.outcome == outcome))
+        .count()
+}
+
+fn hold_run_lock(s: &Store, id: &str) -> std::fs::File {
+    let f = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(s.run_lock_path(id).unwrap())
+        .unwrap();
+    f.lock().unwrap();
+    f
+}
+
+#[test]
+fn r1_01_repeated_fire_results_each_recorded() {
+    let (_d, s) = store();
+    // 반복 알림 전용 타이머: 매번 Notified + 이력 1건.
+    let n = s.add("n", HOURLY, None, now()).unwrap();
+    for _ in 0..3 {
+        assert_eq!(fire(&s, &n).unwrap(), FireResult::Notified);
+    }
+    assert_eq!(count(&s, Kind::Fire, Some(Outcome::Notified)), 3);
+
+    // overlap 반복.
+    let o = approved(&s, spec("exit 0", 10));
+    mark_running(&s, &o);
+    let _held = hold_run_lock(&s, &o);
+    for _ in 0..2 {
+        assert_eq!(
+            fire(&s, &o).unwrap(),
+            FireResult::Overlap { recorded: true }
+        );
+    }
+    assert_eq!(count(&s, Kind::Fire, Some(Outcome::SkippedOverlap)), 2);
+
+    // 재시도 대기 중 반복.
+    let r = approved(&s, spec("exit 0", 10));
+    set_state(&s, &r, |st| {
+        st.phase = Phase::Retrying(1);
+        st.failures = 1;
+        st.retry_wait = 30;
+    });
+    for _ in 0..2 {
+        assert_eq!(fire(&s, &r).unwrap(), FireResult::SkippedRetrying);
+    }
+    assert_eq!(count(&s, Kind::Fire, Some(Outcome::SkippedRetrying)), 2);
+}
+
+#[test]
+fn r1_02_crash_at_third_failure_recovers_to_paused_failed() {
+    let (_d, s) = store();
+    let id = approved(&s, spec("exit 0", 10));
+    set_state(&s, &id, |st| {
+        st.phase = Phase::Running;
+        st.running = 1;
+        st.failures = 3;
+    });
+    let paused = FireResult::NoOp(Phase::Paused(PauseReason::Failed));
+    assert_eq!(fire(&s, &id).unwrap(), paused);
+    let t = s.get(&id, now()).unwrap().unwrap();
+    assert_eq!(t.state.phase, Phase::Paused(PauseReason::Failed));
+    assert_eq!((t.state.running, t.state.failures), (0, 4));
+    assert_eq!(fire(&s, &id).unwrap(), paused);
+    assert_eq!(count(&s, Kind::Recover, None), 1, "Recover 이력은 한 번");
+}
+
+#[test]
+fn r1_02_orphan_crash_in_pending_and_paused_saved() {
+    let (_d, s) = store();
+    let p = approved(&s, spec("exit 0", 10));
+    set_state(&s, &p, |st| {
+        st.phase = Phase::Pending;
+        st.approved = None;
+        st.running = 1;
+    });
+    let u = approved(&s, spec("exit 0", 10));
+    set_state(&s, &u, |st| {
+        st.phase = Phase::Paused(PauseReason::User);
+        st.running = 1;
+    });
+    for (id, phase) in [(&p, Phase::Pending), (&u, Phase::Paused(PauseReason::User))] {
+        assert_eq!(fire(&s, id).unwrap(), FireResult::NoOp(phase));
+        let t = s.get(id, now()).unwrap().unwrap();
+        assert_eq!((t.state.phase, t.state.running), (phase, 0));
+        assert_eq!(t.state.last, Some(Outcome::Lost));
+        fire(&s, id).unwrap();
+    }
+    assert_eq!(count(&s, Kind::Recover, None), 2, "타이머마다 한 번");
+}
+
+#[test]
+fn r1_03_due_skips_pending_and_paused_then_rearms() {
+    let (_d, s) = store();
+    let t0 = now();
+    let every = Schedule::Interval { secs: 60 };
+    let c = spec("exit 0", 10);
+    let p = s.add("p", every.clone(), Some(c.clone()), t0).unwrap();
+    let u = s.add("u", every, None, t0).unwrap();
+    s.pause(&u, t0).unwrap();
+
+    assert!(due(&s, &utc(secs(t0, 185))).unwrap().is_empty());
+    assert_eq!(
+        s.get(&p, t0).unwrap().unwrap().last_due,
+        None,
+        "회차 미소비"
+    );
+
+    // 승인·재개 시점부터 다시 센다: 즉시 실행 없음(F7), 다음 정규 회차에 발화.
+    s.approve(&p, &c.hash(), &utc(secs(t0, 185))).unwrap();
+    s.resume(&u, &utc(secs(t0, 185))).unwrap();
+    assert!(due(&s, &utc(secs(t0, 186))).unwrap().is_empty());
+    assert_eq!(due(&s, &utc(secs(t0, 240))).unwrap(), vec![p, u]);
+    assert_eq!(count(&s, Kind::Missed, None), 0);
+}
+
+#[test]
+fn r1_03_one_shot_missed_while_held_completes_without_run() {
+    let (_d, s) = store();
+    let t0 = now();
+    let c = spec("exit 0", 10);
+    let short = Schedule::Countdown { secs: 60 };
+    // Pending 동안 시각이 지남 → 승인 시 missed 기록 후 완료(F22 권장 해석).
+    let p = s.add("p", short.clone(), Some(c.clone()), t0).unwrap();
+    let t = s.approve(&p, &c.hash(), &utc(secs(t0, 120))).unwrap();
+    assert_eq!(t.state.phase, Phase::Active);
+    assert_eq!(t.last_due, Some(secs(t0, 60)));
+    // Paused 동안 시각이 지남 → 재개 시 같은 처리.
+    let u = s.add("u", short, None, t0).unwrap();
+    s.pause(&u, secs(t0, 10)).unwrap();
+    s.resume(&u, &utc(secs(t0, 120))).unwrap();
+    assert!(due(&s, &utc(secs(t0, 3600))).unwrap().is_empty());
+    assert_eq!(count(&s, Kind::Missed, None), 2);
+    assert_eq!(runs(&s), 0);
+
+    // 시각 전에 승인하면 원래 시각에 발화한다.
+    let q = s
+        .add("q", Schedule::Countdown { secs: 600 }, Some(c.clone()), t0)
+        .unwrap();
+    s.approve(&q, &c.hash(), &utc(secs(t0, 120))).unwrap();
+    assert!(due(&s, &utc(secs(t0, 599))).unwrap().is_empty());
+    assert_eq!(due(&s, &utc(secs(t0, 600))).unwrap(), vec![q]);
+    assert_eq!(count(&s, Kind::Missed, None), 2);
+}
+
+#[test]
+fn r1_04_corrupt_schedule_paused_without_panic() {
+    let (d, s) = store();
+    let a = s.add("a", HOURLY, None, now()).unwrap();
+    let b = s
+        .add("b", Schedule::Interval { secs: 7200 }, None, now())
+        .unwrap();
+    let path = d.path().join("timers.json");
+    let text = fs::read_to_string(&path).unwrap();
+    let bad = text
+        .replace("\"secs\": 3600", "\"secs\": 0")
+        .replace("\"secs\": 7200", "\"secs\": 18446744073709551615");
+    assert_ne!(bad, text);
+    fs::write(&path, bad).unwrap();
+
+    let later = utc(secs(now(), 10 * 86_400));
+    assert!(due(&s, &later).unwrap().is_empty());
+    for id in [&a, &b] {
+        let t = s.get(id, now()).unwrap().unwrap();
+        assert_eq!(t.state.phase, Phase::Paused(PauseReason::User));
+    }
+    assert_eq!(count(&s, Kind::Demote, None), 2, "한 번씩만");
+    assert!(
+        s.add("c", Schedule::Interval { secs: 0 }, None, now())
+            .is_err()
+    );
+}
+
+#[test]
+fn r1_05_removed_running_id_not_reused() {
+    let (_d, s) = store();
+    s.add("a", HOURLY, None, now()).unwrap();
+    let id = approved(&s, spec(sh::SLEEP2, 30));
+    let (dir, rid) = (s.dir().to_path_buf(), id.clone());
+    let h = thread::spawn(move || fire(&Store::open(dir).unwrap(), &rid).unwrap());
+    let start = std::time::Instant::now();
+    while s.get(&id, now()).unwrap().unwrap().state.running == 0 {
+        assert!(start.elapsed().as_secs() < 10, "실행이 시작되지 않음");
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(s.remove(&id, now()).unwrap());
+    let new = s.add("b", HOURLY, None, now()).unwrap();
+    assert_ne!(new, id);
+    assert_ne!(
+        s.run_lock_path(&new).unwrap(),
+        s.run_lock_path(&id).unwrap()
+    );
+    assert_eq!(ran(h.join().unwrap()).timer, id);
+    assert!(s.history().unwrap().iter().all(|e| e.timer != new));
+    // 다시 열어도 이어서 센다.
+    let again = Store::open(s.dir())
+        .unwrap()
+        .add("c", HOURLY, None, now())
+        .unwrap();
+    assert!(![id.as_str(), new.as_str()].contains(&again.as_str()));
 }

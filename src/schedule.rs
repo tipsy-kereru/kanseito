@@ -23,11 +23,16 @@ pub enum Schedule {
     Alarm { time: Time, days: Vec<u8> },
 }
 
+/// 간격 상한(100년). 이보다 크면 시각 연산이 넘친다.
+pub const MAX_SECS: u64 = 100 * 365 * 86_400;
+
 impl Schedule {
     pub fn validate(&self) -> Result<(), String> {
         match self {
-            Schedule::Countdown { secs } | Schedule::Interval { secs } if *secs == 0 => {
-                Err("간격은 1초 이상".into())
+            Schedule::Countdown { secs } | Schedule::Interval { secs }
+                if !(1..=MAX_SECS).contains(secs) =>
+            {
+                Err(format!("간격은 1..={MAX_SECS}초"))
             }
             Schedule::Alarm { days, .. } if days.iter().any(|d| !(1..=7).contains(d)) => {
                 Err("요일은 1(월)..7(일)".into())
@@ -35,9 +40,30 @@ impl Schedule {
             _ => Ok(()),
         }
     }
+
+    /// 한 번만 발화하는 스케줄(F14).
+    pub fn one_shot(&self) -> bool {
+        match self {
+            Schedule::Countdown { .. } => true,
+            Schedule::Alarm { days, .. } => days.is_empty(),
+            Schedule::Interval { .. } => false,
+        }
+    }
 }
 
-/// 다음에 발화할 회차. 반환값이 `now` 이하면 지금 발화할 차례다.
+/// 승인·재개로 Pending·Paused에서 Active가 될 때 부른다. 반복 타이머는 기준점을 `now`로 옮겨 즉시
+/// 발화하지 않는다(F7). 단발 타이머의 회차가 이미 지났으면 그 회차를 소비(완료)하고 돌려준다(F22: missed).
+pub fn rearm(timer: &mut Timer, now: &Zoned) -> Option<Timestamp> {
+    if !timer.schedule.one_shot() {
+        timer.last_due = Some(now.timestamp());
+        return None;
+    }
+    let slot = next_due(timer, now).filter(|s| *s <= now.timestamp())?;
+    timer.last_due = Some(slot);
+    Some(slot)
+}
+
+/// 다음에 발화할 회차. 반환값이 `now` 이하면 지금 발화할 차례다. 무효 스케줄(손상 저장)은 패닉 없이 `None`.
 pub fn next_due(timer: &Timer, now: &Zoned) -> Option<Timestamp> {
     let created = timer.created_at;
     let tz = now.time_zone();
@@ -45,7 +71,7 @@ pub fn next_due(timer: &Timer, now: &Zoned) -> Option<Timestamp> {
     match &timer.schedule {
         Schedule::Countdown { secs } => match timer.last_due {
             Some(_) => None,
-            None => created.checked_add(secs_dur(*secs)).ok(),
+            None => created.checked_add(secs_dur(*secs)?).ok(),
         },
         Schedule::Alarm { time, days } if days.is_empty() => match timer.last_due {
             Some(_) => None,
@@ -53,10 +79,15 @@ pub fn next_due(timer: &Timer, now: &Zoned) -> Option<Timestamp> {
         },
         Schedule::Interval { secs } => {
             let base = timer.last_due.unwrap_or(created);
-            let k =
-                |t: Timestamp| t.duration_since(created).as_nanos() / (*secs as i128 * 1e9 as i128);
-            let at = |k: i128| created.checked_add(secs_dur(*secs * k as u64)).ok();
-            let first = at(k(base) + 1)?;
+            let p = secs_dur(*secs)?.as_secs();
+            // base·now ≥ created에서 초 단위 버림 = 내림.
+            let k = |t: Timestamp| t.duration_since(created).as_secs().div_euclid(p);
+            let at = |k: i64| {
+                created
+                    .checked_add(SignedDuration::from_secs(p.checked_mul(k)?))
+                    .ok()
+            };
+            let first = at(k(base).checked_add(1)?)?;
             if first > now { Some(first) } else { at(k(now)) }
         }
         Schedule::Alarm { time, days } => {
@@ -71,8 +102,10 @@ pub fn next_due(timer: &Timer, now: &Zoned) -> Option<Timestamp> {
     }
 }
 
-fn secs_dur(secs: u64) -> SignedDuration {
-    SignedDuration::from_secs(secs as i64)
+fn secs_dur(secs: u64) -> Option<SignedDuration> {
+    (1..=MAX_SECS)
+        .contains(&secs)
+        .then(|| SignedDuration::from_secs(secs as i64))
 }
 
 fn matches(days: &[u8], d: Date) -> bool {
