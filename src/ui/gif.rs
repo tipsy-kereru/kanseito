@@ -4,7 +4,9 @@ use std::path::Path;
 
 /// 색이 바뀌는 4프레임짜리 테스트 GIF(자체 생성, 외부 이미지 아님).
 pub fn write_test_gif(path: &Path) -> image::ImageResult<()> {
-    std::fs::create_dir_all(path.parent().unwrap())?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let mut enc = GifEncoder::new(std::fs::File::create(path)?);
     enc.set_repeat(Repeat::Infinite)?;
     let colors = [[220, 60, 60], [60, 200, 90], [60, 110, 230], [240, 200, 50]];

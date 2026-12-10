@@ -1,5 +1,5 @@
 use futures::StreamExt;
-use futures::channel::mpsc::UnboundedReceiver;
+use futures::channel::mpsc::Receiver;
 use gpui::prelude::*;
 use gpui::{
     App, Context, IntoElement, ObjectFit, ParentElement, Render, Styled, Window, WindowOptions,
@@ -12,7 +12,10 @@ struct Spike;
 
 impl Render for Spike {
     fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let gif = super::home().join("theme").join("running.gif");
+        // shortcut: 렌더마다 env를 읽음. N5에서 시작 시 한 번 읽어 상태로 보관.
+        let gif = super::home()
+            .ok()
+            .map(|h| h.join("theme").join("running.gif"));
         div()
             .size_full()
             .flex()
@@ -20,13 +23,13 @@ impl Render for Spike {
             .items_center()
             .gap_2()
             .p_2()
-            .child(
-                img(gif)
+            .children(gif.map(|g| {
+                img(g)
                     .w(px(240.0))
                     .h(px(240.0))
                     .object_fit(ObjectFit::Contain)
-                    .id("running-gif"),
-            )
+                    .id("running-gif")
+            }))
             .child(
                 Button::new("toast")
                     .label("토스트")
@@ -49,7 +52,7 @@ pub fn toast() {
 fn set_visible(window: &Window, visible: bool) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        IsIconic, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
     };
     if let Ok(h) = HasWindowHandle::window_handle(window)
         && let RawWindowHandle::Win32(h) = h.as_raw()
@@ -57,7 +60,13 @@ fn set_visible(window: &Window, visible: bool) {
         let hwnd = HWND(h.hwnd.get() as *mut _);
         // SAFETY: 이 프로세스가 소유한 유효한 HWND.
         unsafe {
-            let _ = ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+            // 최소화된 창은 SW_SHOW로 복원되지 않는다.
+            let cmd = match (visible, IsIconic(hwnd).as_bool()) {
+                (false, _) => SW_HIDE,
+                (true, true) => SW_RESTORE,
+                (true, false) => SW_SHOW,
+            };
+            let _ = ShowWindow(hwnd, cmd);
             if visible {
                 let _ = SetForegroundWindow(hwnd);
             }
@@ -68,7 +77,7 @@ fn set_visible(window: &Window, visible: bool) {
 #[cfg(not(windows))]
 fn set_visible(_: &Window, _: bool) {}
 
-pub fn run(mut show_rx: UnboundedReceiver<()>, auto_toast: bool) {
+pub fn run(mut show_rx: Receiver<()>, auto_toast: bool) {
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
         let opening = cx.open_window(WindowOptions::default(), |window, cx| {
