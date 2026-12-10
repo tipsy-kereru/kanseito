@@ -36,10 +36,14 @@ pub fn run() {
         flag => {
             let toast = flag == Some("--toast");
             // 이미 실행 중이면 그쪽 창을 띄우고 종료한다.
-            let Some(rx) = instance::acquire() else {
-                return;
-            };
-            window::run(rx, toast);
+            match instance::acquire() {
+                Ok(Some(rx)) => window::run(rx, toast),
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            }
         }
     }
 }
