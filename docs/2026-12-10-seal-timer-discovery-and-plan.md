@@ -125,6 +125,7 @@ Chaldea: 0.11.1 (portable, `C:\Users\tiny-kereru\.claude\skills`) · 근거: `ch
 - `seal-timer mcp` stdio(`rmcp`): `timer_add`, `timer_list`, `timer_show`, `timer_remove`, `timer_pause`, `timer_resume`, `timer_fire_now`, `timer_runs`. approve 도구 없음. 내부는 N4처럼 저장소를 직접 사용(결정 15, IPC 없음).
 - DoD: 공통 DoD + 통합 테스트: 프로세스 spawn → `initialize` → `tools/list`에 approve 부재 확인 → `tools/call timer_add`(명령 포함) → pending.
 - 하네스 등록(`claude mcp add` 등)은 사용자 별도 승인 후 수동 단계로 안내만.
+- 구현(N6): `rmcp 3.13.0`(crates.io 최신 안정판, `server`+`transport-io`, stdio 서버·`#[tool]` 매크로 제공). 도구는 `cli::svc_*` 공용 동작만 호출해 입력 검증·상태 거부·`--json` 스키마를 CLI와 공유한다. 오류는 `isError` 결과 `{"error":{"kind":"input|state|internal"}}`(CLI exit 1·2·3). approve·명령 편집 도구 없음. N4 minor 5건(days=[0] underflow, rm 존재확인·삭제 한 락 구간, pause/resume 결과로 판정, 완료 라벨, 숨김 앱 cwd=데이터 폴더, 카운트다운 기본 타임아웃=최대치 — 결정 5의 "기본 = 주기"는 반복 타입에만 해당하는 것으로 해석)을 함께 수정.
 
 ### N7 자동시작 — worker light (선행: N5)
 - `seal-timer autostart on|off|status`: Windows `HKCU\...\Run` 값, macOS LaunchAgent plist(코드만). 사용자가 명령을 실행할 때만 기록.

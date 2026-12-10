@@ -236,9 +236,9 @@ fn invalid_input_exits_1_and_stores_nothing() {
 #[test]
 fn durations_and_defaults() {
     let h = tempfile::tempdir().unwrap();
-    // 기본 타임아웃 = 주기(최대 10분).
+    // 기본 타임아웃 = 주기(최대 10분). 카운트다운·알람은 주기가 없어 최대치.
     let a = add(&h, &["--title", "a", "--in", "30s", "--cmd", ECHO]);
-    assert_eq!(a["command"]["timeoutSecs"], 30);
+    assert_eq!(a["command"]["timeoutSecs"], 600);
     let b = add(&h, &["--title", "b", "--every", "1h", "--cmd", ECHO]);
     assert_eq!(b["command"]["timeoutSecs"], 600);
     let c = add(&h, &["--title", "c", "--at", "03:00", "--cmd", ECHO]);
@@ -409,4 +409,78 @@ fn empty_home_env_is_an_input_error() {
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(1));
+}
+
+// ───── N4 리뷰 minor 회귀 ─────
+
+/// (a) 손상된 알람 요일 0이 describe에서 디버그 underflow 패닉(exit 101)을 내지 않는다.
+#[test]
+fn corrupt_alarm_day_zero_does_not_panic() {
+    let h = tempfile::tempdir().unwrap();
+    add(&h, &["--title", "a", "--at", "09:30", "--days", "mon"]);
+    let f = h.path().join("timers.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+    v["t1"]["schedule"]["alarm"]["days"] = serde_json::json!([0]);
+    std::fs::write(&f, serde_json::to_vec(&v).unwrap()).unwrap();
+    for args in [&["list"][..], &["show", "t1"], &["list", "--json"]] {
+        let o = seal(&h, args);
+        assert_eq!(o.code, 0, "{args:?}: {}", o.stderr);
+    }
+}
+
+/// (b) 같은 타이머를 동시에 지우면 정확히 하나만 성공하고 나머지는 "없음"(입력 오류)이다.
+#[test]
+fn concurrent_rm_has_exactly_one_winner() {
+    let h = tempfile::tempdir().unwrap();
+    for round in 0..8 {
+        add(&h, &["--title", "r", "--in", "1h"]);
+        let id = format!("t{}", round + 1);
+        let spawn = || {
+            Command::new(env!("CARGO_BIN_EXE_seal-timer"))
+                .args(["rm", &id])
+                .env("SEAL_TIMER_HOME", h.path())
+                .env("SEAL_TIMER_NO_LAUNCH", "1")
+                .output()
+                .unwrap()
+                .status
+                .code()
+                .unwrap()
+        };
+        let (a, b) = std::thread::scope(|s| {
+            let (x, y) = (s.spawn(spawn), s.spawn(spawn));
+            (x.join().unwrap(), y.join().unwrap())
+        });
+        let mut codes = [a, b];
+        codes.sort_unstable();
+        assert_eq!(codes, [0, 1], "round {round}");
+    }
+}
+
+/// (c) F14: 회차를 소비한 단발 타이머는 목록에서 "활성"이 아니라 "완료"로 보인다.
+#[test]
+fn consumed_one_shot_is_labelled_done() {
+    let h = tempfile::tempdir().unwrap();
+    add(&h, &["--title", "한번", "--in", "1h"]);
+    assert!(seal(&h, &["list"]).stdout.contains("활성"));
+    // 스케줄러가 회차를 소비한 상태(`last_due`)를 만든다.
+    let s = Store::open(h.path()).unwrap();
+    let now = jiff::Timestamp::now();
+    let l = s.lock().unwrap();
+    let mut timers = l.load(now).unwrap();
+    timers.get_mut("t1").unwrap().last_due = Some(now);
+    l.save(&timers).unwrap();
+    drop(l);
+    let l = seal(&h, &["list"]).stdout;
+    assert!(l.contains("완료") && !l.contains("활성"), "{l}");
+}
+
+/// (d) 숨김 앱의 cwd는 호출자 폴더가 아니라 데이터 폴더(없으면 exe 폴더)다.
+#[test]
+fn hidden_app_cwd_is_data_dir_or_exe_dir() {
+    let h = tempfile::tempdir().unwrap();
+    let got = seal_timer::cli::hidden_spawn_dir_for(Some(h.path().to_path_buf()));
+    assert_eq!(got.as_deref(), Some(h.path()));
+    let missing = h.path().join("없음");
+    let got = seal_timer::cli::hidden_spawn_dir_for(Some(missing)).unwrap();
+    assert_eq!(got, std::env::current_exe().unwrap().parent().unwrap());
 }
