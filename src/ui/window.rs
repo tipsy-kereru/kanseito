@@ -33,15 +33,15 @@ impl Render for Spike {
             .child(
                 Button::new("toast")
                     .label("토스트")
-                    .on_click(|_, _, _| toast()),
+                    .on_click(|_, _, _| toast("seal-timer", "N3 스파이크 토스트")),
             )
     }
 }
 
-pub fn toast() {
+pub fn toast(summary: &str, body: &str) {
     let r = notify_rust::Notification::new()
-        .summary("seal-timer")
-        .body("N3 스파이크 토스트")
+        .summary(summary)
+        .body(body)
         .show();
     if let Err(e) = r {
         eprintln!("toast 실패: {e}");
@@ -77,21 +77,30 @@ fn set_visible(window: &Window, visible: bool) {
 #[cfg(not(windows))]
 fn set_visible(_: &Window, _: bool) {}
 
-pub fn run(mut show_rx: Receiver<()>, auto_toast: bool) {
+pub fn run(mut show_rx: Receiver<()>, auto_toast: bool, hidden: bool) {
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
-        let opening = cx.open_window(WindowOptions::default(), |window, cx| {
-            // 닫기 = 숨김. 프로세스는 유지된다.
-            window.on_window_should_close(cx, |window, _| {
-                set_visible(window, false);
-                false
-            });
-            let view = cx.new(|_| Spike);
-            cx.new(|cx| Root::new(view, window, cx))
-        });
-        cx.activate(true);
+        let opening = cx.open_window(
+            WindowOptions {
+                show: !hidden,
+                focus: !hidden,
+                ..Default::default()
+            },
+            |window, cx| {
+                // 닫기 = 숨김. 프로세스는 유지된다.
+                window.on_window_should_close(cx, |window, _| {
+                    set_visible(window, false);
+                    false
+                });
+                let view = cx.new(|_| Spike);
+                cx.new(|cx| Root::new(view, window, cx))
+            },
+        );
+        if !hidden {
+            cx.activate(true);
+        }
         if auto_toast {
-            toast();
+            toast("seal-timer", "N3 스파이크 토스트");
         }
         cx.spawn(async move |cx| {
             let handle = opening.await.expect("창 열기");

@@ -39,6 +39,7 @@ Chaldea: 0.11.1 (portable, `C:\Users\tiny-kereru\.claude\skills`) · 근거: `ch
 12. 역할: 워커 Claude(chal-harness 정책), 리뷰어 agy `gemini-4-neon-high`. AGENTS.md에 저장됨.
 13. (2026-12-10 추가) Lean → Rust 연결은 방식 A: Lean 증명 + Lean이 생성한 시나리오 파일을 Rust conformance 테스트가 재생. 이유: 새 도구 없이 Windows에서 동작, Lean 없이도 `cargo test` 실행, Rust가 명세에서 벗어나면 테스트 실패. 기각: Aeneas/hax 직접 증명(지원 Rust 부분집합·설치·Windows 불확실, 1인 타이머엔 과함), Lean↔Rust FFI(Lean은 windows-gnu, Rust는 MSVC). 선택 확장: 무작위 비교 테스트는 DoD 밖 선택 검사.
 14. (2026-12-10 추가, N1b 사용자 결정) `formal/FINDINGS.md` F1~F15·F17은 모델 해석대로 확정. F16은 한계 문서화 + GUI 노출: 보호 범위는 공식 CLI/MCP 경로, 저장 파일 직접 변조는 범위 밖, GUI가 승인된 모든 명령의 전문·cwd·타임아웃·승인 시각을 항상 표시(N5 DoD), `fire`의 해시 재확인 유지. 근거: `reports\N1a\user-decisions.md`. F18~F21(N1b r1에서 추가)과 F2 재확인도 모델 해석대로 확정(2026-12-10, 같은 파일 "추가 결정"; F21은 리뷰가 결함을 입증하면 재논의). 이로써 F1~F21 전부 사용자 확정.
+15. (2026-12-10 추가, N4 구조 결정, 사용자 확정) 결정 7 수정: CLI(이후 MCP)는 앱 IPC 서버를 거치지 않고 저장소를 직접(store 락) 읽고 쓴다. 앱은 1초 주기로 저장소를 읽어 스케줄한다. 앱 미실행 시 CLI가 앱을 숨김(`--hidden`) 상태로 자동 실행하는 것은 유지. 명령을 받는 IPC 서버는 만들지 않으며 N3 단일 인스턴스 소켓은 "창 보이기" 신호 하나만 받는다(소켓 이름 = 데이터 폴더 경로 해시, 연결 수·줄 길이·읽기 시간 제한). 근거: `reports\N1a\user-decisions.md` "N4 구조 결정". F22는 "missed 완료"로 사용자 확정(`formal/FINDINGS.md`).
 
 ### Rejected approaches
 - 데몬 + GUI 분리: 1인 로컬엔 바이너리·자동시작 등록 증가 대비 이득 작음.
@@ -104,9 +105,11 @@ Chaldea: 0.11.1 (portable, `C:\Users\tiny-kereru\.claude\skills`) · 근거: `ch
 - DoD: `cargo build --release` 0; 실제 실행 증거: GIF 재생 스크린샷/녹화, 창 닫은 뒤 `Get-Process seal-timer` 존재, 토스트 스크린샷 → `reports\N3\`. 어느 하나 실패면 NO-GO 사유와 대안을 보고하고 N5 착수 전 사용자 결정.
 - Lean: not applicable — UI 가능성 확인.
 
-### N4 IPC + CLI — worker standard (선행: N2)
-- `interprocess` 로컬 소켓(이름에 사용자명 포함) + JSON 라인 프로토콜. `clap` 서브커맨드: `add`(--title, --in/--every/--at [--days], --cmd, --cwd, --timeout), `list`, `show`, `rm`, `pause`, `resume`, `fire`, `runs`. `approve` 없음. `fire`는 앱 없이도 러너 직접 실행. 소켓 없으면 GUI 프로세스 분리 실행 후 재시도.
-- DoD: 공통 DoD + 통합 테스트(임시 소켓 이름·`SEAL_TIMER_HOME`): 명령 타이머 `add` → pending 응답, pending `fire` → 비0 exit와 명확한 메시지, 알림 전용 `add` → active, `list --json` 스키마 고정.
+### N4 CLI + 앱 스케줄러 — worker standard (선행: N2) · 결정 15로 IPC 서버 없음
+- `clap` 서브커맨드(같은 바이너리, 인자 없으면 앱): `add`(--title, --in/--every/--at [--days], --cmd [--cwd --timeout], --json), `list`, `show`, `rm`, `pause`, `resume`, `fire`, `runs`(--json, --limit). `approve`·명령 편집 없음(rm + add). CLI는 저장소를 직접(store 락) 다루고 `fire`는 앱 없이도 러너를 직접 실행. exit code: 0 성공 · 1 입력 오류 · 2 상태 때문에 거부(Pending·Paused `fire` 등) · 3 내부 오류. 입력 검증: 기간 1초..365일, `--cwd`는 존재하는 디렉터리의 절대 경로로 정규화, `--timeout` 기본 = 주기(최대 10분), 제목 200자·명령 8000자.
+- 앱: 시작 시 `runner::recover_all`, 1초마다 `runner::due` → id마다 별도 스레드 `runner::fire`. Notified·paused(failed)·missed(다른 프로세스가 남긴 이력을 오프셋으로 추적)는 토스트 1회. `--hidden`은 창 없이 상주. 쓰기 명령(add/rm/pause/resume) 뒤 앱이 안 떠 있으면(소켓 연결 probe) `--hidden`으로 분리 실행(`SEAL_TIMER_NO_LAUNCH`로 끔).
+- N3 이월 반영: 단일 인스턴스 소켓 이름 = `SEAL_TIMER_HOME` 정규화 경로의 SHA-256 앞 8바이트, 동시 연결 8개·줄 16바이트·읽기 500ms 제한. N2 이월: `Store::history`는 store 락을 쥐고 읽는다.
+- DoD: 공통 DoD + 통합 테스트(임시 `SEAL_TIMER_HOME`, `SEAL_TIMER_NO_LAUNCH=1`): 명령 타이머 `add` → pending, pending `fire` → exit 2와 "GUI에서 승인 필요", 알림 전용 `add` → active, `list --json` 스키마 고정, 잘못된 기간·cwd → exit 1, 코어 API로 승인한 뒤 CLI `fire` → `runs --json`에 exit·출력, `rm` 후 `show` → 없음, `pause`/`resume`. Windows release E2E(`reports\N4\`).
 
 ### N5 GUI — worker hard (선행: N3 GO, N4)
 - 타이머 목록(제목·남은 시간·상태 GIF), 추가/편집 폼, 승인 대화상자(명령·cwd·타임아웃 전문 + 승인/거부; 거부 동작은 FINDINGS F20), 승인된 모든 명령의 전문·cwd·타임아웃·승인 시각 상시 표시(결정 14), 실행 이력, 발화 팝업(GIF + 닫기). 창 닫기 = 숨김, 상주.
@@ -119,7 +122,7 @@ Chaldea: 0.11.1 (portable, `C:\Users\tiny-kereru\.claude\skills`) · 근거: `ch
   6. 승인된 명령 타이머마다 명령 전문·cwd·타임아웃·승인 시각이 목록 또는 상세 화면에 항상 보임(결정 14, F16).
 
 ### N6 MCP — worker standard (선행: N4)
-- `seal-timer mcp` stdio(`rmcp`): `timer_add`, `timer_list`, `timer_show`, `timer_remove`, `timer_pause`, `timer_resume`, `timer_fire_now`, `timer_runs`. approve 도구 없음. 내부는 N4 IPC 재사용.
+- `seal-timer mcp` stdio(`rmcp`): `timer_add`, `timer_list`, `timer_show`, `timer_remove`, `timer_pause`, `timer_resume`, `timer_fire_now`, `timer_runs`. approve 도구 없음. 내부는 N4처럼 저장소를 직접 사용(결정 15, IPC 없음).
 - DoD: 공통 DoD + 통합 테스트: 프로세스 spawn → `initialize` → `tools/list`에 approve 부재 확인 → `tools/call timer_add`(명령 포함) → pending.
 - 하네스 등록(`claude mcp add` 등)은 사용자 별도 승인 후 수동 단계로 안내만.
 
