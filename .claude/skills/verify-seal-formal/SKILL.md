@@ -12,7 +12,7 @@ description: "seal-timer 타이머 상태 머신의 형식 검증(Lean 증명 I1
 | 불변식 | 한 문장 | Lean 정리(`formal/SealTimer/Theorems.lean`) | Rust 가드 |
 |---|---|---|---|
 | I1 | 프로세스는 승인 해시 = 명령 해시일 때만 시작 | `i1_spawn_needs_approval`, `i1_armed_approved`, `i1_running_approved`, `i1_pending_never_starts` | `model::transition`의 `Event::Fire`·`Event::Approve` 분기, `store::Locked::load`의 명령 해시 재계산 |
-| I2 | 타이머당 실행 중 프로세스 ≤ 1, 실행 중 fire는 `skippedOverlap` | `i2_*` | `transition`의 `s.running != 0` 분기, `runner::fire`의 run 락 `try_lock` |
+| I2 | 타이머당 실행 중 프로세스 ≤ 1, 실행 중 fire는 `skippedOverlap` | `i2_*` | `model::fire_record`의 `s.running != 0` 분기, `runner::fire`의 run 락 `try_lock` |
 | I3 | 연속 실패는 30/60/120초 재시도 3번 뒤 `paused(failed)` | `i3_*` | `TimerState::finish`의 `failures < MAX_RETRIES` |
 | I4 | 명령·cwd·타임아웃 변경은 항상 Pending + 승인 해제 | `i4_*` | `transition`의 `Event::EditCommand` |
 | 로드 검증·복구 | 손상 상태는 강등, 러너가 죽은 실행은 lost(실패)로 셈 | `valid_iff_inv`, `load_normalizes`, `recover_*` | `TimerState::valid`/`normalize`, `runner::recover_all`·`fire`의 `recover_one` |
@@ -59,13 +59,14 @@ conformance 실패 메시지는 `<trace 이름> 단계 <i> 이벤트 <Event>: Ru
 3. **Lean 증명이 깨졌다**(`lake build` 실패) → 모델 변경이 불변식을 어긴 것이다. 정리를 약하게 고치지 말고 그 반례(Lean 오류 메시지의 목표 상태)를 "어떤 상태에서 어떤 이벤트가 오면 무엇이 깨지는가"로 옮겨 사용자에게 보고한다.
 4. **fixture가 커밋본과 다름**(3단계) → `formal/`이 바뀌었는데 fixture를 다시 커밋하지 않았거나 생성이 비결정적이다. 두 SHA가 다르면 비결정성 버그, 같으면 새 fixture를 커밋한다.
 5. **역직렬화 실패**(`fixture가 Rust 타입과 맞지 않음`) → 이름·JSON 표현 대응(`formal/README.md` "모델 ↔ Rust 대응표")이 어긋났다. serde `rename_all = "camelCase"` 외부 태그를 유지한다.
-6. 시나리오 `i1-tampered-store-fire-refused`는 일부러 `valid`가 아닌 init에서 시작한다. 그 기대 상태가 `valid`가 아닌 것은 정상이다(검증 대상은 trace의 기대 상태뿐).
+6. `runner::fire`의 결과(`FireResult`)와 `fire` 이력은 상태 diff가 아니라 `model::fire_record`(= `transition`의 `Event::Fire` 분기)로 정한다. 같은 결과가 연속되면 상태가 바뀌지 않으므로 conformance로는 이 부분을 잡을 수 없다 — `cargo test --test core r1_`이 담당한다.
+7. 시나리오 `i1-tampered-store-fire-refused`는 일부러 `valid`가 아닌 init에서 시작한다. 그 기대 상태가 `valid`가 아닌 것은 정상이다(검증 대상은 trace의 기대 상태뿐).
 
 I1은 이중 가드라 가드 하나만 깨뜨리면 일부 테스트만 실패한다: `Fire`의 해시 비교를 지우면 `cargo test --test core`는 통과하고(로드 검증이 변조 상태를 먼저 강등) conformance 시나리오 `i1-tampered-store-fire-refused`가 잡는다. 반대로 로드의 해시 재계산을 지우면 conformance는 통과하고 `core::i1_tampered_command_text_demoted_not_run`이 잡는다. 둘 다 돌려야 한다.
 
 ## 동기화 기록
 
-- sync commit: `63d3d47` (seal/n2-core). 이 커밋에서 위 표의 Lean 정리 30개, `formal/fixtures/traces.json`(SHA-256 `EB5CF0BE5F2D614779A962509D68D8CC66474B64E927E056353AF6B12AB83927`), `src/model.rs`, `src/store.rs`의 `Timer::apply`·`Locked::load`·`CommandSpec::hash`, `src/runner.rs`의 `fire`·`recover_one`·`recover_all`이 서로를 설명함을 `check.ps1` PASS와 mutant 6개(`reports\N2\r0\mutants\`)로 확인했다.
+- sync commit: `17b5f99` (seal/n2-core, 리뷰 r1 반영; 이전 `63d3d47`). 이 커밋에서 위 표의 Lean 정리 30개, `formal/fixtures/traces.json`(SHA-256 `EB5CF0BE5F2D614779A962509D68D8CC66474B64E927E056353AF6B12AB83927`), `src/model.rs`, `src/store.rs`의 `Timer::apply`·`Locked::load`·`CommandSpec::hash`, `src/model.rs`의 `fire_record`, `src/runner.rs`의 `fire`·`recover_one`·`recover_all`·`due`가 서로를 설명함을 `check.ps1` PASS와 mutant 12개(`reports\N2\r1fix-mutants\`: I1~I4 6개 + r1 수정 6개)로 확인했다.
 - 대상 파일이 바뀐 커밋에서 `check.ps1`을 PASS하고, 실패 해석 1~6에 걸리는 의미 변화가 없음을 확인한 뒤에만 sync commit을 그 커밋으로 옮긴다. 확인하지 않은 변경 뒤에 맞추려면 `/maintain-formal-verification-skill`을 쓴다.
 
 ## 다루지 않는 것
