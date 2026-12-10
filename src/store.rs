@@ -150,6 +150,7 @@ impl HistoryEntry {
 
 pub type Timers = BTreeMap<String, Timer>;
 
+#[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
 }
@@ -197,7 +198,9 @@ impl Store {
         Ok(self.dir.join("run").join(format!("{id}.lock")))
     }
 
+    /// 이력 전체. append가 store 락 안에서만 일어나므로 같은 락을 쥐고 읽어 쓰는 중인 줄을 보지 않는다.
     pub fn history(&self) -> Result<Vec<HistoryEntry>> {
+        let _l = self.lock()?;
         let f = match File::open(self.dir.join("history.jsonl")) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),

@@ -1,0 +1,652 @@
+//! `seal-timer <서브커맨드>`. 저장소를 직접(store 락) 다루고 앱 IPC는 거치지 않는다(결정 7 수정).
+//! 승인(approve) 수단은 일부러 없다(결정 3): 명령 타이머는 GUI에서만 승인된다.
+//!
+//! exit code: 0 성공 · 1 사용자 입력 오류 · 2 상태 때문에 거부 · 3 내부 오류.
+
+use clap::{ArgGroup, Args, Parser, Subcommand};
+use jiff::civil::Time;
+use jiff::{Timestamp, Zoned};
+use serde::Serialize;
+
+use crate::model::{Outcome, PauseReason, Phase};
+use crate::runner::{self, FireResult};
+use crate::schedule::{Schedule, next_due};
+use crate::store::{CommandSpec, HistoryEntry, MAX_TIMEOUT_SECS, Store, Timer};
+
+/// CLI가 받는 기간 상한(1년). 코어의 상한(100년)보다 엄격하다.
+const MAX_CLI_SECS: u64 = 365 * 86_400;
+const MAX_TITLE_CHARS: usize = 200;
+/// `cmd /C`의 명령줄 한계(8191)보다 작게.
+const MAX_CMD_CHARS: usize = 8000;
+
+#[derive(Parser)]
+#[command(
+    name = "seal-timer",
+    version,
+    about = "타이머·알람 + 발화 시 명령 실행"
+)]
+pub struct Cli {
+    /// 창 없이 상주로 시작(앱 실행일 때만).
+    #[arg(long)]
+    pub hidden: bool,
+    /// 시작하자마자 토스트 한 번(N3 스파이크).
+    #[arg(long, hide = true)]
+    pub toast: bool,
+    #[command(subcommand)]
+    pub cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+pub enum Cmd {
+    /// 타이머 추가. 명령이 있으면 GUI 승인 전까지 실행되지 않는다(승인 대기).
+    Add(AddArgs),
+    /// 타이머 목록.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 타이머 하나의 상세.
+    Show {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 타이머 삭제.
+    Rm { id: String },
+    /// 일시정지.
+    Pause { id: String },
+    /// 일시정지 해제(즉시 실행하지 않고 다음 회차부터).
+    Resume { id: String },
+    /// 지금 실행(앱 없이도 동작). 승인 대기·일시정지 타이머는 거부된다.
+    Fire { id: String },
+    /// 실행 이력.
+    Runs {
+        id: String,
+        #[arg(long)]
+        json: bool,
+        /// 최근 N개(오래된 것부터 출력).
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// 테스트용 GIF를 테마 폴더에 생성(N3 스파이크).
+    #[command(hide = true)]
+    GenGif,
+}
+
+#[derive(Args)]
+#[command(group(ArgGroup::new("when").required(true).args(["in_", "every", "at"])))]
+pub struct AddArgs {
+    #[arg(long)]
+    title: String,
+    /// 한 번만: 지금부터 이 시간 뒤(예: 30s, 5m, 1h30m).
+    #[arg(long = "in")]
+    in_: Option<String>,
+    /// 반복: 이 간격마다.
+    #[arg(long)]
+    every: Option<String>,
+    /// 알람: 로컬 시각 HH:MM.
+    #[arg(long)]
+    at: Option<String>,
+    /// `--at`의 요일(mon,tue,...). 없으면 다음 그 시각에 한 번.
+    #[arg(long)]
+    days: Option<String>,
+    /// 발화 시 실행할 명령. GUI 승인이 필요하다.
+    #[arg(long)]
+    cmd: Option<String>,
+    #[arg(long)]
+    cwd: Option<String>,
+    /// 명령 타임아웃(기본 = 주기, 최대 10분).
+    #[arg(long)]
+    timeout: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+pub enum CliError {
+    /// exit 1
+    Input(String),
+    /// exit 2
+    State(String),
+    /// exit 3
+    Internal(String),
+}
+
+impl CliError {
+    fn code(&self) -> i32 {
+        match self {
+            CliError::Input(_) => 1,
+            CliError::State(_) => 2,
+            CliError::Internal(_) => 3,
+        }
+    }
+}
+
+impl From<crate::store::Error> for CliError {
+    fn from(e: crate::store::Error) -> Self {
+        CliError::Internal(e.to_string())
+    }
+}
+
+type Res<T = ()> = Result<T, CliError>;
+
+fn input(m: impl Into<String>) -> CliError {
+    CliError::Input(m.into())
+}
+
+/// 서브커맨드 실행. 반환값이 프로세스 exit code다.
+pub fn run(cmd: Cmd) -> i32 {
+    match dispatch(cmd) {
+        Ok(()) => 0,
+        Err(e) => {
+            let (CliError::Input(m) | CliError::State(m) | CliError::Internal(m)) = &e;
+            eprintln!("{m}");
+            e.code()
+        }
+    }
+}
+
+fn dispatch(cmd: Cmd) -> Res {
+    if let Cmd::GenGif = cmd {
+        let out = crate::home()
+            .map(|h| h.join("theme").join("running.gif"))
+            .map_err(input)?;
+        crate::gif::write_test_gif(&out).map_err(|e| CliError::Internal(e.to_string()))?;
+        println!("{}", out.display());
+        return Ok(());
+    }
+    let store = Store::open(crate::home().map_err(input)?)?;
+    let now = Zoned::now();
+    match cmd {
+        Cmd::Add(a) => {
+            let (title, schedule, spec) = a.build()?;
+            let id = store.add(&title, schedule, spec, now.timestamp())?;
+            let t = find(&store, &id)?;
+            if a.json {
+                print_json(&view(&id, &t, &now))?;
+            } else {
+                println!("추가됨: {id} \"{}\" ({})", t.title, describe(&t.schedule));
+                if t.state.phase == Phase::Pending {
+                    println!("승인 대기: GUI에서 명령을 확인하고 승인해야 실행됩니다.");
+                }
+            }
+            ensure_app();
+        }
+        Cmd::List { json } => {
+            let l = store.lock()?;
+            let timers = l.load(now.timestamp())?;
+            drop(l);
+            if json {
+                let v: Vec<_> = timers.iter().map(|(id, t)| view(id, t, &now)).collect();
+                print_json(&v)?;
+            } else if timers.is_empty() {
+                println!("타이머 없음");
+            } else {
+                for (id, t) in &timers {
+                    println!("{}", line(id, t, &now));
+                }
+            }
+        }
+        Cmd::Show { id, json } => {
+            let t = find(&store, &id)?;
+            if json {
+                print_json(&view(&id, &t, &now))?;
+            } else {
+                print_detail(&id, &t, &now);
+            }
+        }
+        Cmd::Rm { id } => {
+            find(&store, &id)?;
+            store.remove(&id, now.timestamp())?;
+            println!("삭제됨: {id}");
+            ensure_app();
+        }
+        Cmd::Pause { id } => {
+            let t = find(&store, &id)?;
+            if !matches!(
+                t.state.phase,
+                Phase::Active | Phase::Running | Phase::Retrying(_)
+            ) {
+                return Err(CliError::State(format!(
+                    "{id}는 {} 상태라 일시정지할 수 없음",
+                    phase_ko(&t.state.phase)
+                )));
+            }
+            store.pause(&id, now.timestamp())?;
+            println!("일시정지: {id}");
+            ensure_app();
+        }
+        Cmd::Resume { id } => {
+            let t = find(&store, &id)?;
+            if !matches!(t.state.phase, Phase::Paused(_)) {
+                return Err(CliError::State(format!(
+                    "{id}는 {} 상태라 재개할 수 없음(일시정지 상태만 재개)",
+                    phase_ko(&t.state.phase)
+                )));
+            }
+            store.resume(&id, &now)?;
+            println!("재개: {id}");
+            ensure_app();
+        }
+        Cmd::Fire { id } => {
+            find(&store, &id)?;
+            fire(&store, &id)?;
+        }
+        Cmd::Runs { id, json, limit } => {
+            find(&store, &id)?;
+            let all: Vec<HistoryEntry> = store
+                .history()?
+                .into_iter()
+                .filter(|e| e.timer == id)
+                .collect();
+            let tail = &all[all.len().saturating_sub(limit)..];
+            if json {
+                print_json(&tail)?;
+            } else if tail.is_empty() {
+                println!("이력 없음");
+            } else {
+                for e in tail {
+                    print_entry(e);
+                }
+            }
+        }
+        Cmd::GenGif => unreachable!("위에서 처리"),
+    }
+    Ok(())
+}
+
+fn fire(store: &Store, id: &str) -> Res {
+    match runner::fire(store, id)? {
+        FireResult::Ran(e) => {
+            println!("실행함: {id}");
+            print_entry(&e);
+            Ok(())
+        }
+        FireResult::Notified => {
+            println!("알림 전용 타이머를 발화했습니다(이력에 기록됨).");
+            Ok(())
+        }
+        FireResult::Overlap { .. } => Err(CliError::State(
+            "이전 실행이 아직 진행 중이라 이번 회차를 건너뜀".into(),
+        )),
+        FireResult::SkippedRetrying => Err(CliError::State(
+            "재시도 대기 중이라 이번 회차를 건너뜀".into(),
+        )),
+        FireResult::NoOp(Phase::Pending) => Err(CliError::State(
+            "GUI에서 승인 필요: 명령은 GUI에서 확인·승인하기 전에는 실행되지 않습니다".into(),
+        )),
+        FireResult::NoOp(Phase::Paused(_)) => Err(CliError::State(
+            "일시정지 상태라 실행하지 않음(resume 필요)".into(),
+        )),
+        FireResult::NoOp(p) => Err(CliError::State(format!(
+            "{} 상태라 실행하지 않음",
+            phase_ko(&p)
+        ))),
+    }
+}
+
+fn find(store: &Store, id: &str) -> Res<Timer> {
+    store
+        .get(id, Timestamp::now())?
+        .ok_or_else(|| input(format!("타이머 없음: {id}")))
+}
+
+/// 쓰기 명령 뒤 앱이 안 떠 있으면 `--hidden`으로 분리 실행한다. 실패해도 명령 결과는 그대로(경고만).
+/// `SEAL_TIMER_NO_LAUNCH`가 설정되어 있으면 하지 않는다(테스트·E2E).
+fn ensure_app() {
+    if std::env::var_os("SEAL_TIMER_NO_LAUNCH").is_some() || crate::instance::is_running() {
+        return;
+    }
+    if let Err(e) = spawn_hidden() {
+        eprintln!("경고: 앱을 숨김 상태로 실행하지 못함: {e}");
+    }
+}
+
+fn spawn_hidden() -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    let mut c = Command::new(std::env::current_exe()?);
+    c.arg("--hidden")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW: 이 CLI가 끝나거나 콘솔이 닫혀도 앱은 남는다.
+        c.creation_flags(0x0000_0200 | 0x0800_0000);
+        no_inherit_std_handles();
+    }
+    c.spawn().map(|_| ())
+}
+
+// ───── 입력 검증 ─────
+
+impl AddArgs {
+    fn build(&self) -> Res<(String, Schedule, Option<CommandSpec>)> {
+        let title = self.title.trim().to_string();
+        if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS {
+            return Err(input(format!("제목은 1..={MAX_TITLE_CHARS}자")));
+        }
+        if title.chars().any(char::is_control) {
+            return Err(input("제목에 제어 문자를 쓸 수 없음"));
+        }
+        if self.days.is_some() && self.at.is_none() {
+            return Err(input("--days는 --at과 함께만"));
+        }
+        if self.cmd.is_none() && (self.cwd.is_some() || self.timeout.is_some()) {
+            return Err(input("--cwd·--timeout은 --cmd와 함께만"));
+        }
+        let (schedule, period) = match (&self.in_, &self.every, &self.at) {
+            (Some(d), None, None) => {
+                let s = parse_duration(d).map_err(|e| input(format!("--in: {e}")))?;
+                (Schedule::Countdown { secs: s }, s)
+            }
+            (None, Some(d), None) => {
+                let s = parse_duration(d).map_err(|e| input(format!("--every: {e}")))?;
+                (Schedule::Interval { secs: s }, s)
+            }
+            (None, None, Some(t)) => {
+                let time = parse_at(t).map_err(|e| input(format!("--at: {e}")))?;
+                let days = match &self.days {
+                    Some(d) => parse_days(d).map_err(|e| input(format!("--days: {e}")))?,
+                    None => Vec::new(),
+                };
+                (Schedule::Alarm { time, days }, u64::from(MAX_TIMEOUT_SECS))
+            }
+            _ => return Err(input("--in, --every, --at 중 하나만")),
+        };
+        let spec = match &self.cmd {
+            None => None,
+            Some(c) => {
+                if c.trim().is_empty() || c.chars().count() > MAX_CMD_CHARS {
+                    return Err(input(format!("명령은 1..={MAX_CMD_CHARS}자")));
+                }
+                let timeout = match &self.timeout {
+                    Some(t) => parse_duration(t).map_err(|e| input(format!("--timeout: {e}")))?,
+                    None => period.min(MAX_TIMEOUT_SECS.into()),
+                };
+                if !(1..=u64::from(MAX_TIMEOUT_SECS)).contains(&timeout) {
+                    return Err(input(format!("--timeout은 1..={MAX_TIMEOUT_SECS}초")));
+                }
+                let cwd = self
+                    .cwd
+                    .as_deref()
+                    .map(normalize_cwd)
+                    .transpose()
+                    .map_err(|e| input(format!("--cwd: {e}")))?;
+                Some(CommandSpec {
+                    command: c.clone(),
+                    cwd,
+                    timeout_secs: timeout as u32,
+                })
+            }
+        };
+        Ok((title, schedule, spec))
+    }
+}
+
+/// `30s`, `5m`, `1h30m`, `2d`. 0·음수·단위 없음·1년 초과는 오류.
+pub fn parse_duration(s: &str) -> Result<u64, String> {
+    let (mut total, mut num, mut units) = (0u64, String::new(), 0);
+    for c in s.trim().chars() {
+        if c.is_ascii_digit() {
+            num.push(c);
+            continue;
+        }
+        let mult = match c {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86_400,
+            _ => return Err(format!("기간 형식 오류: {s:?} (예: 30s, 5m, 1h30m)")),
+        };
+        let n: u64 = num
+            .parse()
+            .map_err(|_| format!("기간 형식 오류: {s:?} (예: 30s, 5m, 1h30m)"))?;
+        total = n
+            .checked_mul(mult)
+            .and_then(|v| total.checked_add(v))
+            .ok_or("기간이 너무 큼")?;
+        num.clear();
+        units += 1;
+    }
+    if units == 0 || !num.is_empty() {
+        return Err(format!(
+            "기간 형식 오류: {s:?} (단위 필요, 예: 30s, 5m, 1h30m)"
+        ));
+    }
+    if total == 0 {
+        return Err("기간은 0보다 커야 함".into());
+    }
+    if total > MAX_CLI_SECS {
+        return Err("기간은 최대 365일".into());
+    }
+    Ok(total)
+}
+
+/// `HH:MM`(24시간).
+pub fn parse_at(s: &str) -> Result<Time, String> {
+    let bad = || format!("시각 형식 오류: {s:?} (HH:MM)");
+    let (h, m) = s.trim().split_once(':').ok_or_else(bad)?;
+    let (h, m): (i8, i8) = (h.parse().map_err(|_| bad())?, m.parse().map_err(|_| bad())?);
+    Time::new(h, m, 0, 0).map_err(|_| bad())
+}
+
+/// `mon,tue,...` → ISO 요일(1=월..7=일), 중복 제거·정렬.
+pub fn parse_days(s: &str) -> Result<Vec<u8>, String> {
+    let mut v = Vec::new();
+    for d in s.split(',') {
+        let n = match d.trim().to_ascii_lowercase().as_str() {
+            "mon" => 1,
+            "tue" => 2,
+            "wed" => 3,
+            "thu" => 4,
+            "fri" => 5,
+            "sat" => 6,
+            "sun" => 7,
+            other => {
+                return Err(format!(
+                    "알 수 없는 요일: {other:?} (mon,tue,wed,thu,fri,sat,sun)"
+                ));
+            }
+        };
+        v.push(n);
+    }
+    v.sort_unstable();
+    v.dedup();
+    Ok(v)
+}
+
+/// 존재하는 디렉터리의 절대 경로. Windows의 `\\?\` 접두어는 `cmd`가 못 쓰는 경우가 있어 벗긴다.
+pub fn normalize_cwd(s: &str) -> Result<String, String> {
+    let p = std::fs::canonicalize(s).map_err(|e| format!("경로를 찾을 수 없음: {s:?} ({e})"))?;
+    if !p.is_dir() {
+        return Err(format!("디렉터리가 아님: {s:?}"));
+    }
+    let p = p.to_str().ok_or("UTF-8이 아닌 경로")?;
+    Ok(match p.strip_prefix(r"\\?\") {
+        Some(r) if !r.starts_with("UNC\\") => r.to_string(),
+        _ => p.to_string(),
+    })
+}
+
+// ───── 출력 ─────
+
+fn print_json(v: &impl Serialize) -> Res {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(v).map_err(|e| CliError::Internal(e.to_string()))?
+    );
+    Ok(())
+}
+
+/// `--json` 출력 스키마(`tests/cli.rs`가 필드를 고정한다).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TimerView<'a> {
+    id: &'a str,
+    title: &'a str,
+    schedule: &'a Schedule,
+    /// pending | active | running | retrying | paused
+    phase: &'static str,
+    /// paused일 때만: user | failed
+    pause_reason: Option<PauseReason>,
+    /// retrying일 때만: n번째 재시도 대기.
+    retry: Option<u32>,
+    command: Option<&'a CommandSpec>,
+    approved: bool,
+    approved_at: Option<Timestamp>,
+    /// 다음 회차(승인 대기·일시정지·완료된 단발은 null).
+    next_due: Option<Timestamp>,
+    last_outcome: Option<Outcome>,
+    created_at: Timestamp,
+}
+
+fn view<'a>(id: &'a str, t: &'a Timer, now: &Zoned) -> TimerView<'a> {
+    let live = !matches!(t.state.phase, Phase::Pending | Phase::Paused(_));
+    TimerView {
+        id,
+        title: &t.title,
+        schedule: &t.schedule,
+        phase: match t.state.phase {
+            Phase::Pending => "pending",
+            Phase::Active => "active",
+            Phase::Running => "running",
+            Phase::Retrying(_) => "retrying",
+            Phase::Paused(_) => "paused",
+        },
+        pause_reason: match t.state.phase {
+            Phase::Paused(r) => Some(r),
+            _ => None,
+        },
+        retry: match t.state.phase {
+            Phase::Retrying(n) => Some(n),
+            _ => None,
+        },
+        command: t.command.as_ref(),
+        approved: t.state.approved.is_some(),
+        approved_at: t.approved_at,
+        next_due: if live { next_due(t, now) } else { None },
+        last_outcome: t.state.last,
+        created_at: t.created_at,
+    }
+}
+
+fn phase_ko(p: &Phase) -> String {
+    match p {
+        Phase::Pending => "승인 대기".into(),
+        Phase::Active => "활성".into(),
+        Phase::Running => "실행 중".into(),
+        Phase::Retrying(n) => format!("재시도 대기({n}회째)"),
+        Phase::Paused(PauseReason::User) => "일시정지".into(),
+        Phase::Paused(PauseReason::Failed) => "일시정지(실패)".into(),
+    }
+}
+
+fn fmt_secs(mut s: u64) -> String {
+    let mut out = String::new();
+    for (unit, n) in [('d', 86_400), ('h', 3600), ('m', 60), ('s', 1)] {
+        if s >= n {
+            out += &format!("{}{unit}", s / n);
+            s %= n;
+        }
+    }
+    out
+}
+
+fn describe(s: &Schedule) -> String {
+    match s {
+        Schedule::Countdown { secs } => format!("{} 후 1회", fmt_secs(*secs)),
+        Schedule::Interval { secs } => format!("매 {}", fmt_secs(*secs)),
+        Schedule::Alarm { time, days } if days.is_empty() => {
+            format!("{} 알람 1회", time.strftime("%H:%M"))
+        }
+        Schedule::Alarm { time, days } => {
+            let names = ["월", "화", "수", "목", "금", "토", "일"];
+            let d: String = days
+                .iter()
+                .filter_map(|d| names.get(usize::from(*d) - 1))
+                .copied()
+                .collect();
+            format!("{} 알람 ({d})", time.strftime("%H:%M"))
+        }
+    }
+}
+
+fn local(ts: Timestamp, now: &Zoned) -> String {
+    ts.to_zoned(now.time_zone().clone())
+        .strftime("%m-%d %H:%M:%S")
+        .to_string()
+}
+
+fn line(id: &str, t: &Timer, now: &Zoned) -> String {
+    let next = view(id, t, now)
+        .next_due
+        .map_or(String::new(), |n| format!("  다음 {}", local(n, now)));
+    format!(
+        "{id}  {}  \"{}\"  {}{next}",
+        phase_ko(&t.state.phase),
+        t.title,
+        describe(&t.schedule)
+    )
+}
+
+fn print_detail(id: &str, t: &Timer, now: &Zoned) {
+    println!("{}", line(id, t, now));
+    match &t.command {
+        None => println!("  알림 전용"),
+        Some(c) => {
+            println!("  명령: {}", c.command);
+            println!("  cwd: {}", c.cwd.as_deref().unwrap_or("(데이터 폴더)"));
+            println!("  타임아웃: {}", fmt_secs(c.timeout_secs.into()));
+            match t.approved_at {
+                Some(a) if t.state.approved.is_some() => println!("  승인: {}", local(a, now)),
+                _ => println!("  승인: 아직 안 됨(GUI에서 승인 필요)"),
+            }
+        }
+    }
+    if let Some(o) = t.state.last {
+        println!("  마지막 결과: {o:?}");
+    }
+}
+
+fn print_entry(e: &HistoryEntry) {
+    let now = Zoned::now();
+    let mut head = format!("{} {:?}", local(e.at, &now), e.kind);
+    if let Some(o) = e.outcome {
+        head += &format!(" {o:?}");
+    }
+    if let Some(c) = e.exit_code {
+        head += &format!(" exit={c}");
+    }
+    if let Some(ms) = e.duration_ms {
+        head += &format!(" {ms}ms");
+    }
+    println!("{head}");
+    for (label, s) in [
+        ("stdout", &e.stdout),
+        ("stderr", &e.stderr),
+        ("메모", &e.note.clone().unwrap_or_default()),
+    ] {
+        if !s.trim().is_empty() {
+            println!("  {label}: {}", s.trim_end().replace('\n', "\n    "));
+        }
+    }
+}
+
+/// 호출자가 stdout을 파이프로 받는 중이면(PowerShell 등) 앱이 그 파이프를 상속해 CLI가 끝나도 EOF가
+/// 오지 않는다. 이 프로세스는 곧 끝나므로 표준 핸들의 상속 비트를 끈다.
+#[cfg(windows)]
+fn no_inherit_std_handles() {
+    use windows::Win32::Foundation::{HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation};
+    use windows::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: 표준 핸들 조회와 플래그 변경뿐. 실패(핸들 없음)는 무시한다.
+        unsafe {
+            if let Ok(h) = GetStdHandle(id) {
+                let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+            }
+        }
+    }
+}
