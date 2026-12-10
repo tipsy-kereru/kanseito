@@ -37,7 +37,6 @@ pub struct Status {
 }
 
 /// 등록 명령 줄. exe 경로에 공백이 있을 수 있으므로 항상 인용한다.
-#[cfg(any(windows, test))]
 pub fn command_for(exe: &str) -> String {
     format!("\"{exe}\" --hidden")
 }
@@ -189,15 +188,23 @@ pub fn plist_xml(exe: &str) -> String {
 #[cfg(any(target_os = "macos", test))]
 pub fn plist_argv(xml: &str) -> Option<Vec<String>> {
     let after = xml.split_once("<key>ProgramArguments</key>")?.1;
-    let arr = after
+    let mut rest = after
         .trim_start()
         .strip_prefix("<array>")?
         .split_once("</array>")?
-        .0;
-    arr.split("<string>")
-        .skip(1)
-        .map(|s| s.split_once("</string>").map(|(v, _)| unesc(v)))
-        .collect()
+        .0
+        .trim();
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        // <string>만 허용: 다른 요소·깨진 태그·남는 텍스트는 None(변조로 보고 등록 판정에서 제외).
+        let (v, tail) = rest.strip_prefix("<string>")?.split_once("</string>")?;
+        if v.contains('<') {
+            return None;
+        }
+        out.push(unesc(v));
+        rest = tail.trim_start();
+    }
+    Some(out)
 }
 
 #[cfg(windows)]
@@ -568,5 +575,29 @@ mod tests {
         // ProgramArguments가 없거나 배열이 깨지면 오류.
         assert!(plist_argv("<plist><dict></dict></plist>").is_none());
         assert!(plist_argv("<key>ProgramArguments</key><string>x</string>").is_none());
+    }
+
+    #[test]
+    fn plist_argv_rejects_non_string_and_broken_elements() {
+        let arr = |body: &str| format!("<key>ProgramArguments</key><array>{body}</array>");
+        // 비-string 요소가 섞이면 전체를 거부한다.
+        assert!(
+            plist_argv(&arr(
+                "<string>a</string><integer>1</integer><string>--hidden</string>"
+            ))
+            .is_none()
+        );
+        // 깨진 태그·남는 텍스트·중첩 태그.
+        assert!(plist_argv(&arr("<string>a</string")).is_none());
+        assert!(plist_argv(&arr("<string>a</string>junk")).is_none());
+        assert!(plist_argv(&arr("<string>a<string>b</string>")).is_none());
+        // 정상 배열(공백 포함)은 그대로 읽는다.
+        assert_eq!(
+            plist_argv(&arr(
+                "\n  <string>a</string>\n  <string>--hidden</string>\n"
+            ))
+            .unwrap(),
+            ["a", "--hidden"]
+        );
     }
 }
