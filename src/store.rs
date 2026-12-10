@@ -1,0 +1,368 @@
+//! JSON 저장소. 데이터 폴더 구성:
+//! - `timers.json`: 타이머 전체(임시 파일 → rename 원자적 쓰기)
+//! - `store.lock`: store 락. 데이터 파일이 아닌 별도 파일이라 rename과 충돌하지 않는다(N1b 참고 1)
+//! - `run/<id>.lock`: 타이머별 run 락(`runner.rs`)
+//! - `history.jsonl`: 실행 이력(한 줄 한 레코드, 추가만)
+//!
+//! 모든 `load → transition → save`는 `Store::lock`이 돌려준 `Locked` 하나 안에서 한다
+//! (Lean `step` 1회 = store 락 1구간, `formal/README.md`).
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use jiff::{SignedDuration, Timestamp};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::model::{Event, Hash, Outcome, Phase, TimerState, transition};
+use crate::schedule::Schedule;
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// 결정 5: 타임아웃 최대 10분.
+pub const MAX_TIMEOUT_SECS: u32 = 600;
+
+/// GUI 승인 대상. 셋 다 승인 해시에 들어간다(F15).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandSpec {
+    pub command: String,
+    /// `None`이면 데이터 폴더에서 실행한다.
+    pub cwd: Option<String>,
+    pub timeout_secs: u32,
+}
+
+impl CommandSpec {
+    pub fn validate(&self) -> Result<()> {
+        if self.command.trim().is_empty() {
+            return Err("명령이 비어 있음".into());
+        }
+        if !(1..=MAX_TIMEOUT_SECS).contains(&self.timeout_secs) {
+            return Err(format!("타임아웃은 1..={MAX_TIMEOUT_SECS}초").into());
+        }
+        Ok(())
+    }
+
+    /// 정규 직렬화의 SHA-256(F15). 필드마다 태그 1바이트 + 길이(u64 LE) + 바이트라 구분자 충돌이 없다.
+    pub fn hash(&self) -> Hash {
+        let mut h = Sha256::new();
+        h.update(b"seal-timer/command/v1");
+        let mut field = |tag: u8, bytes: &[u8]| {
+            h.update([tag]);
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
+        };
+        field(b'c', self.command.as_bytes());
+        match &self.cwd {
+            Some(cwd) => field(b'd', cwd.as_bytes()),
+            None => field(b'n', b""),
+        }
+        field(b't', &self.timeout_secs.to_le_bytes());
+        Hash(format!("{:x}", h.finalize()))
+    }
+}
+
+/// 저장 레코드. `state`만 모델이고 나머지는 모델 밖 부가 정보다.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Timer {
+    pub title: String,
+    pub schedule: Schedule,
+    pub command: Option<CommandSpec>,
+    pub state: TimerState,
+    pub created_at: Timestamp,
+    /// 마지막으로 소비한 스케줄 회차(`schedule::next_due`).
+    pub last_due: Option<Timestamp>,
+    /// 재시도 대기 종료 시각. 단계가 `Retrying`일 때만 있다.
+    pub retry_at: Option<Timestamp>,
+    /// 현재 명령을 승인한 시각(결정 14: GUI가 항상 표시).
+    pub approved_at: Option<Timestamp>,
+}
+
+impl Timer {
+    /// 모델 전이 하나와 그에 딸린 부가 정보 갱신. 모든 상태 변경은 여기를 지난다.
+    pub fn apply(&mut self, event: &Event, now: Timestamp) {
+        let before = self.state.approved.clone();
+        self.state = transition(&self.state, event);
+        if self.state.approved != before {
+            self.approved_at = self.state.approved.as_ref().map(|_| now);
+        }
+        self.retry_at = match self.state.phase {
+            Phase::Retrying(_) => self.retry_at.or_else(|| {
+                now.checked_add(SignedDuration::from_secs(self.state.retry_wait.into()))
+                    .ok()
+            }),
+            _ => None,
+        };
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Kind {
+    /// 명령 프로세스 한 번(F17: `commandHash`가 실행된 명령).
+    Run,
+    /// `fire`가 프로세스 없이 끝남(알림·overlap·재시도 대기 중).
+    Fire,
+    /// run 락이 빈 `running > 0` 복구(F18).
+    Recover,
+    /// 로드 검증 실패로 강등(`normalize`).
+    Demote,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryEntry {
+    pub at: Timestamp,
+    pub timer: String,
+    pub kind: Kind,
+    pub outcome: Option<Outcome>,
+    pub command_hash: Option<Hash>,
+    pub exit_code: Option<i32>,
+    pub duration_ms: Option<u64>,
+    pub stdout: String,
+    pub stderr: String,
+    pub note: Option<String>,
+}
+
+impl HistoryEntry {
+    pub fn new(timer: &str, kind: Kind, now: Timestamp) -> Self {
+        HistoryEntry {
+            at: now,
+            timer: timer.into(),
+            kind,
+            outcome: None,
+            command_hash: None,
+            exit_code: None,
+            duration_ms: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            note: None,
+        }
+    }
+}
+
+pub type Timers = BTreeMap<String, Timer>;
+
+pub struct Store {
+    dir: PathBuf,
+}
+
+/// store 락을 쥔 동안만 존재한다. drop하면 락이 풀린다.
+pub struct Locked<'a> {
+    store: &'a Store,
+    _lock: File,
+}
+
+impl Store {
+    pub fn open(dir: impl Into<PathBuf>) -> Result<Store> {
+        let dir = dir.into();
+        fs::create_dir_all(dir.join("run"))?;
+        Ok(Store { dir })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// store 락(블로킹). 짧은 구간만 쥔다.
+    pub fn lock(&self) -> Result<Locked<'_>> {
+        let f = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.dir.join("store.lock"))?;
+        f.lock()?;
+        Ok(Locked {
+            store: self,
+            _lock: f,
+        })
+    }
+
+    /// 타이머 `id`의 run 락 파일. id는 파일 이름으로만 쓰므로 영숫자·`-`·`_`만 허용한다.
+    pub fn run_lock_path(&self, id: &str) -> Result<PathBuf> {
+        if id.is_empty()
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(format!("잘못된 타이머 id: {id:?}").into());
+        }
+        Ok(self.dir.join("run").join(format!("{id}.lock")))
+    }
+
+    pub fn history(&self) -> Result<Vec<HistoryEntry>> {
+        let f = match File::open(self.dir.join("history.jsonl")) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        BufReader::new(f)
+            .lines()
+            .map(|l| Ok(serde_json::from_str(&l?)?))
+            .collect()
+    }
+
+    // 아래는 store 락 한 구간 = 전이 한 번인 코어 API. approve는 GUI만 부른다(결정 3, CLI/MCP 노출 금지).
+
+    /// 새 타이머. 명령이 있으면 Pending(F1).
+    pub fn add(
+        &self,
+        title: &str,
+        schedule: Schedule,
+        command: Option<CommandSpec>,
+        now: Timestamp,
+    ) -> Result<String> {
+        schedule.validate()?;
+        if let Some(c) = &command {
+            c.validate()?;
+        }
+        let l = self.lock()?;
+        let mut timers = l.load(now)?;
+        let n = timers
+            .keys()
+            .filter_map(|k| k.strip_prefix('t')?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        let id = format!("t{}", n + 1);
+        let state = TimerState::new(command.as_ref().map(CommandSpec::hash));
+        timers.insert(
+            id.clone(),
+            Timer {
+                title: title.into(),
+                schedule,
+                command,
+                state,
+                created_at: now,
+                last_due: None,
+                retry_at: None,
+                approved_at: None,
+            },
+        );
+        l.save(&timers)?;
+        Ok(id)
+    }
+
+    /// 명령·cwd·타임아웃 변경 = `editCommand`(I4: 항상 Pending, 재승인 필요).
+    pub fn set_command(&self, id: &str, spec: CommandSpec, now: Timestamp) -> Result<Timer> {
+        spec.validate()?;
+        let hash = spec.hash();
+        self.update(id, now, |t| {
+            t.command = Some(spec);
+            t.apply(&Event::EditCommand(hash), now);
+        })
+    }
+
+    /// GUI 승인. `shown`은 대화상자가 보여 준 내용의 해시. 현재 명령과 다르면 변화 없음(F12).
+    pub fn approve(&self, id: &str, shown: &Hash, now: Timestamp) -> Result<Timer> {
+        self.update(id, now, |t| t.apply(&Event::Approve(shown.clone()), now))
+    }
+
+    pub fn pause(&self, id: &str, now: Timestamp) -> Result<Timer> {
+        self.update(id, now, |t| t.apply(&Event::Pause, now))
+    }
+
+    pub fn resume(&self, id: &str, now: Timestamp) -> Result<Timer> {
+        self.update(id, now, |t| t.apply(&Event::Resume, now))
+    }
+
+    /// 삭제(F11·F20). 실행 중 프로세스는 계속 돌고 그 결과는 이력에만 남는다.
+    pub fn remove(&self, id: &str, now: Timestamp) -> Result<bool> {
+        let l = self.lock()?;
+        let mut timers = l.load(now)?;
+        let found = timers.remove(id).is_some();
+        l.save(&timers)?;
+        Ok(found)
+    }
+
+    pub fn get(&self, id: &str, now: Timestamp) -> Result<Option<Timer>> {
+        Ok(self.lock()?.load(now)?.remove(id))
+    }
+
+    fn update(&self, id: &str, now: Timestamp, f: impl FnOnce(&mut Timer)) -> Result<Timer> {
+        let l = self.lock()?;
+        let mut timers = l.load(now)?;
+        let t = timers
+            .get_mut(id)
+            .ok_or_else(|| format!("타이머 없음: {id}"))?;
+        f(t);
+        let t = t.clone();
+        l.save(&timers)?;
+        Ok(t)
+    }
+}
+
+impl Locked<'_> {
+    fn data(&self) -> PathBuf {
+        self.store.dir.join("timers.json")
+    }
+
+    /// 로드 검증: 명령 해시를 저장된 명령 원문에서 다시 계산하고, `valid`가 아니면 `normalize`로
+    /// 강등한다. 강등이 있으면 이력에 남기고 바로 저장해 다음 로드에서 반복되지 않게 한다.
+    /// 파싱할 수 없는 파일은 덮어쓰지 않고 오류다.
+    pub fn load(&self, now: Timestamp) -> Result<Timers> {
+        let mut timers: Timers = match fs::read(self.data()) {
+            Ok(b) => serde_json::from_slice(&b)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Timers::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut demoted = Vec::new();
+        for (id, t) in timers.iter_mut() {
+            let mut s = t.state.clone();
+            // 실행되는 것은 `t.command` 원문이므로 승인 비교 대상 해시를 원문에서 얻는다(I1, F16).
+            s.command = t.command.as_ref().map(CommandSpec::hash);
+            let s = s.normalize();
+            if s != t.state {
+                let mut e = HistoryEntry::new(id, Kind::Demote, now);
+                e.note = Some(format!(
+                    "로드 검증 실패: {}",
+                    serde_json::to_string(&t.state)?
+                ));
+                demoted.push(e);
+                if s.approved.is_none() {
+                    t.approved_at = None;
+                }
+                if !matches!(s.phase, Phase::Retrying(_)) {
+                    t.retry_at = None;
+                }
+                t.state = s;
+            }
+        }
+        if !demoted.is_empty() {
+            self.save(&timers)?;
+            for e in &demoted {
+                self.append(e)?;
+            }
+        }
+        Ok(timers)
+    }
+
+    /// 임시 파일에 쓰고 fsync 후 rename(원자적 교체).
+    pub fn save(&self, timers: &Timers) -> Result<()> {
+        let tmp = self.store.dir.join("timers.json.tmp");
+        let mut f = File::create(&tmp)?;
+        f.write_all(&serde_json::to_vec_pretty(timers)?)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, self.data())?;
+        Ok(())
+    }
+
+    pub fn append(&self, e: &HistoryEntry) -> Result<()> {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.store.dir.join("history.jsonl"))?;
+        let mut line = serde_json::to_vec(e)?;
+        line.push(b'\n');
+        f.write_all(&line)?;
+        Ok(())
+    }
+
+    pub fn store(&self) -> &Store {
+        self.store
+    }
+}

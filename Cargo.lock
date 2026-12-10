@@ -5297,8 +5297,13 @@ dependencies = [
  "gpui-pre-platform",
  "image",
  "interprocess",
+ "jiff 0.2.46",
  "notify-rust",
  "raw-window-handle",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "windows 0.62.2",
 ]
 
