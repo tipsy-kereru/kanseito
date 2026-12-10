@@ -128,7 +128,7 @@ Step  = {"event": Event, "expect": State}          // 이 이벤트 직후 기�
 State = {"phase", "command", "approved", "running", "failures", "retryWait", "last"}
 ```
 
-재생: 각 trace에서 `s = init`, 각 step마다 `s = transition(&s, &step.event)` 후 `s == step.expect`. `scenarios`·`traces`의 모든 `expect`는 `valid`다. 객체 키 순서는 의미 없다(생성기는 키 사전순으로 쓴다). 파일은 항목 하나가 한 줄이다.
+재생: 각 trace에서 `s = init`, 각 step마다 `s = transition(&s, &step.event)` 후 `s == step.expect`. `traces`의 모든 `expect`는 `valid`다(도달 가능 상태). 시나리오 `i1-tampered-store-fire-refused`는 일부러 `valid`가 아닌 init에서 시작하므로 그 기대 상태는 `valid`가 아니다. 객체 키 순서는 의미 없다(생성기는 키 사전순으로 쓴다). 파일은 항목 하나가 한 줄이다.
 
 ### 생성 범위와 크기 근거
 

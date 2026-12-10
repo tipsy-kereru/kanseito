@@ -12,6 +12,13 @@ interprocess = "2.4.11"
 futures = "0.3"
 raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false, features = ["gif"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+jiff = { version = "0.2", features = ["serde"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
