@@ -8,10 +8,10 @@ use jiff::civil::Time;
 use jiff::{Timestamp, Zoned};
 use serde::Serialize;
 
-use crate::model::{Outcome, PauseReason, Phase};
+use crate::model::{Event, Outcome, PauseReason, Phase};
 use crate::runner::{self, FireResult};
-use crate::schedule::{Schedule, next_due};
-use crate::store::{CommandSpec, HistoryEntry, MAX_TIMEOUT_SECS, Store, Timer};
+use crate::schedule::{Schedule, next_due, rearm};
+use crate::store::{CommandSpec, HistoryEntry, Kind, MAX_TIMEOUT_SECS, Store, Timer};
 
 /// CLI가 받는 기간 상한(1년). 코어의 상한(100년)보다 엄격하다.
 const MAX_CLI_SECS: u64 = 365 * 86_400;
@@ -68,40 +68,43 @@ pub enum Cmd {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// stdio MCP 서버(하네스가 spawn). 승인·명령 편집 도구는 없다.
+    Mcp,
     /// 테스트용 GIF를 테마 폴더에 생성(N3 스파이크).
     #[command(hide = true)]
     GenGif,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[command(group(ArgGroup::new("when").required(true).args(["in_", "every", "at"])))]
 pub struct AddArgs {
     #[arg(long)]
-    title: String,
+    pub title: String,
     /// 한 번만: 지금부터 이 시간 뒤(예: 30s, 5m, 1h30m).
     #[arg(long = "in")]
-    in_: Option<String>,
+    pub in_: Option<String>,
     /// 반복: 이 간격마다.
     #[arg(long)]
-    every: Option<String>,
+    pub every: Option<String>,
     /// 알람: 로컬 시각 HH:MM.
     #[arg(long)]
-    at: Option<String>,
+    pub at: Option<String>,
     /// `--at`의 요일(mon,tue,...). 없으면 다음 그 시각에 한 번.
     #[arg(long)]
-    days: Option<String>,
+    pub days: Option<String>,
     /// 발화 시 실행할 명령. GUI 승인이 필요하다.
     #[arg(long)]
-    cmd: Option<String>,
+    pub cmd: Option<String>,
     #[arg(long)]
-    cwd: Option<String>,
+    pub cwd: Option<String>,
     /// 명령 타임아웃(기본 = 주기, 최대 10분).
     #[arg(long)]
-    timeout: Option<String>,
+    pub timeout: Option<String>,
     #[arg(long)]
-    json: bool,
+    pub json: bool,
 }
 
+#[derive(Debug)]
 pub enum CliError {
     /// exit 1
     Input(String),
@@ -112,7 +115,7 @@ pub enum CliError {
 }
 
 impl CliError {
-    fn code(&self) -> i32 {
+    pub fn code(&self) -> i32 {
         match self {
             CliError::Input(_) => 1,
             CliError::State(_) => 2,
@@ -127,7 +130,7 @@ impl From<crate::store::Error> for CliError {
     }
 }
 
-type Res<T = ()> = Result<T, CliError>;
+pub type Res<T = ()> = Result<T, CliError>;
 
 fn input(m: impl Into<String>) -> CliError {
     CliError::Input(m.into())
@@ -146,6 +149,9 @@ pub fn run(cmd: Cmd) -> i32 {
 }
 
 fn dispatch(cmd: Cmd) -> Res {
+    if let Cmd::Mcp = cmd {
+        std::process::exit(crate::mcp::run());
+    }
     if let Cmd::GenGif = cmd {
         let out = crate::home()
             .map(|h| h.join("theme").join("running.gif"))
@@ -158,9 +164,7 @@ fn dispatch(cmd: Cmd) -> Res {
     let now = Zoned::now();
     match cmd {
         Cmd::Add(a) => {
-            let (title, schedule, spec) = a.build()?;
-            let id = store.add(&title, schedule, spec, now.timestamp())?;
-            let t = find(&store, &id)?;
+            let (id, t) = svc_add(&store, &a, &now)?;
             if a.json {
                 print_json(&view(&id, &t, &now))?;
             } else {
@@ -172,9 +176,7 @@ fn dispatch(cmd: Cmd) -> Res {
             ensure_app();
         }
         Cmd::List { json } => {
-            let l = store.lock()?;
-            let timers = l.load(now.timestamp())?;
-            drop(l);
+            let timers = svc_list(&store, &now)?;
             if json {
                 let v: Vec<_> = timers.iter().map(|(id, t)| view(id, t, &now)).collect();
                 print_json(&v)?;
@@ -195,76 +197,134 @@ fn dispatch(cmd: Cmd) -> Res {
             }
         }
         Cmd::Rm { id } => {
-            find(&store, &id)?;
-            store.remove(&id, now.timestamp())?;
+            svc_remove(&store, &id, &now)?;
             println!("삭제됨: {id}");
             ensure_app();
         }
         Cmd::Pause { id } => {
-            let t = find(&store, &id)?;
-            if !matches!(
-                t.state.phase,
-                Phase::Active | Phase::Running | Phase::Retrying(_)
-            ) {
-                return Err(CliError::State(format!(
-                    "{id}는 {} 상태라 일시정지할 수 없음",
-                    phase_ko(&t.state.phase)
-                )));
-            }
-            store.pause(&id, now.timestamp())?;
+            svc_pause(&store, &id, &now)?;
             println!("일시정지: {id}");
             ensure_app();
         }
         Cmd::Resume { id } => {
-            let t = find(&store, &id)?;
-            if !matches!(t.state.phase, Phase::Paused(_)) {
-                return Err(CliError::State(format!(
-                    "{id}는 {} 상태라 재개할 수 없음(일시정지 상태만 재개)",
-                    phase_ko(&t.state.phase)
-                )));
-            }
-            store.resume(&id, &now)?;
+            svc_resume(&store, &id, &now)?;
             println!("재개: {id}");
             ensure_app();
         }
-        Cmd::Fire { id } => {
-            find(&store, &id)?;
-            fire(&store, &id)?;
-        }
+        Cmd::Fire { id } => match svc_fire(&store, &id)? {
+            Fired::Ran(e) => {
+                println!("실행함: {id}");
+                print_entry(&e);
+            }
+            Fired::Notified => println!("알림 전용 타이머를 발화했습니다(이력에 기록됨)."),
+        },
         Cmd::Runs { id, json, limit } => {
-            find(&store, &id)?;
-            let all: Vec<HistoryEntry> = store
-                .history()?
-                .into_iter()
-                .filter(|e| e.timer == id)
-                .collect();
-            let tail = &all[all.len().saturating_sub(limit)..];
+            let tail = svc_runs(&store, &id, limit)?;
             if json {
                 print_json(&tail)?;
             } else if tail.is_empty() {
                 println!("이력 없음");
             } else {
-                for e in tail {
+                for e in &tail {
                     print_entry(e);
                 }
             }
         }
-        Cmd::GenGif => unreachable!("위에서 처리"),
+        Cmd::Mcp | Cmd::GenGif => unreachable!("위에서 처리"),
     }
     Ok(())
 }
 
-fn fire(store: &Store, id: &str) -> Res {
+// ───── 공용 동작(CLI·MCP가 같이 쓴다: 입력 검증·상태 거부·exit 의미는 여기서만 정한다) ─────
+
+/// `svc_fire` 성공 결과.
+pub enum Fired {
+    Ran(HistoryEntry),
+    Notified,
+}
+
+pub fn svc_add(store: &Store, a: &AddArgs, now: &Zoned) -> Res<(String, Timer)> {
+    let (title, schedule, spec) = a.build()?;
+    let id = store.add(&title, schedule, spec, now.timestamp())?;
+    let t = find(store, &id)?;
+    Ok((id, t))
+}
+
+pub fn svc_list(store: &Store, now: &Zoned) -> Res<crate::store::Timers> {
+    let l = store.lock()?;
+    Ok(l.load(now.timestamp())?)
+}
+
+pub fn svc_show(store: &Store, id: &str) -> Res<Timer> {
+    find(store, id)
+}
+
+/// 존재 확인과 삭제를 store 락 한 구간(`Store::remove`의 found)으로 처리한다.
+pub fn svc_remove(store: &Store, id: &str, now: &Zoned) -> Res {
+    if store.remove(id, now.timestamp())? {
+        Ok(())
+    } else {
+        Err(input(format!("타이머 없음: {id}")))
+    }
+}
+
+/// 일시정지. 조회·상태 검사·전이·저장이 store 락 한 구간이다(동시 pause 중 하나는 상태 거부).
+pub fn svc_pause(store: &Store, id: &str, now: &Zoned) -> Res<Timer> {
+    let ts = now.timestamp();
+    let l = store.lock()?;
+    let mut timers = l.load(ts)?;
+    let t = timers
+        .get_mut(id)
+        .ok_or_else(|| input(format!("타이머 없음: {id}")))?;
+    if !matches!(
+        t.state.phase,
+        Phase::Active | Phase::Running | Phase::Retrying(_)
+    ) {
+        return Err(CliError::State(format!(
+            "{id}는 {} 상태라 일시정지할 수 없음",
+            phase_ko(&t.state.phase)
+        )));
+    }
+    t.apply(&Event::Pause, ts);
+    let t = t.clone();
+    l.save(&timers)?;
+    Ok(t)
+}
+
+/// 재개(즉시 실행 없음). `Store::resume`과 같은 전이(재무장·놓친 회차 이력)를 락 한 구간에서 한다.
+/// store.rs는 변경하지 않으므로 그 로직을 여기서 같은 공개 API로 되풀이한다.
+pub fn svc_resume(store: &Store, id: &str, now: &Zoned) -> Res<Timer> {
+    let ts = now.timestamp();
+    let l = store.lock()?;
+    let mut timers = l.load(ts)?;
+    let t = timers
+        .get_mut(id)
+        .ok_or_else(|| input(format!("타이머 없음: {id}")))?;
+    if !matches!(t.state.phase, Phase::Paused(_)) {
+        return Err(CliError::State(format!(
+            "{id}는 {} 상태라 재개할 수 없음(일시정지 상태만 재개)",
+            phase_ko(&t.state.phase)
+        )));
+    }
+    t.apply(&Event::Resume, ts);
+    if t.state.phase == Phase::Active
+        && let Some(slot) = rearm(t, now)
+    {
+        let mut e = HistoryEntry::new(id, Kind::Missed, ts);
+        e.note = Some(format!("대기 중 지나간 회차 {slot}: 실행 없이 완료"));
+        l.append(&e)?;
+    }
+    let t = t.clone();
+    l.save(&timers)?;
+    Ok(t)
+}
+
+/// 지금 실행. 명령 타이머는 최대 타임아웃(600초)까지 돌려주지 않는다.
+pub fn svc_fire(store: &Store, id: &str) -> Res<Fired> {
+    find(store, id)?;
     match runner::fire(store, id)? {
-        FireResult::Ran(e) => {
-            println!("실행함: {id}");
-            print_entry(&e);
-            Ok(())
-        }
-        FireResult::Notified => {
-            println!("알림 전용 타이머를 발화했습니다(이력에 기록됨).");
-            Ok(())
-        }
+        FireResult::Ran(e) => Ok(Fired::Ran(e)),
+        FireResult::Notified => Ok(Fired::Notified),
         FireResult::Overlap { .. } => Err(CliError::State(
             "이전 실행이 아직 진행 중이라 이번 회차를 건너뜀".into(),
         )),
@@ -284,7 +344,24 @@ fn fire(store: &Store, id: &str) -> Res {
     }
 }
 
-fn find(store: &Store, id: &str) -> Res<Timer> {
+/// 최근 `limit`개(오래된 것부터).
+pub fn svc_runs(store: &Store, id: &str, limit: usize) -> Res<Vec<HistoryEntry>> {
+    find(store, id)?;
+    let mut all: Vec<HistoryEntry> = store
+        .history()?
+        .into_iter()
+        .filter(|e| e.timer == id)
+        .collect();
+    all.drain(..all.len().saturating_sub(limit));
+    Ok(all)
+}
+
+/// `--json` 출력과 같은 스키마의 타이머 한 개.
+pub fn view_json(id: &str, t: &Timer, now: &Zoned) -> Result<serde_json::Value, CliError> {
+    serde_json::to_value(view(id, t, now)).map_err(|e| CliError::Internal(e.to_string()))
+}
+
+pub fn find(store: &Store, id: &str) -> Res<Timer> {
     store
         .get(id, Timestamp::now())?
         .ok_or_else(|| input(format!("타이머 없음: {id}")))
@@ -292,7 +369,7 @@ fn find(store: &Store, id: &str) -> Res<Timer> {
 
 /// 쓰기 명령 뒤 앱이 안 떠 있으면 `--hidden`으로 분리 실행한다. 실패해도 명령 결과는 그대로(경고만).
 /// `SEAL_TIMER_NO_LAUNCH`가 설정되어 있으면 하지 않는다(테스트·E2E).
-fn ensure_app() {
+pub fn ensure_app() {
     if std::env::var_os("SEAL_TIMER_NO_LAUNCH").is_some() || crate::instance::is_running() {
         return;
     }
@@ -301,9 +378,23 @@ fn ensure_app() {
     }
 }
 
+/// 숨김 앱의 cwd: 데이터 폴더, 없으면 exe 폴더.
+pub fn hidden_spawn_dir() -> Option<std::path::PathBuf> {
+    hidden_spawn_dir_for(crate::home().ok())
+}
+
+pub fn hidden_spawn_dir_for(data: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    data.filter(|p| p.is_dir())
+        .or_else(|| std::env::current_exe().ok()?.parent().map(Into::into))
+}
+
 fn spawn_hidden() -> std::io::Result<()> {
     use std::process::{Command, Stdio};
     let mut c = Command::new(std::env::current_exe()?);
+    // 자식이 호출자의 cwd를 쥐고 있으면 Windows에서 그 폴더를 지우거나 옮길 수 없다.
+    if let Some(d) = hidden_spawn_dir() {
+        c.current_dir(d);
+    }
     c.arg("--hidden")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -321,7 +412,7 @@ fn spawn_hidden() -> std::io::Result<()> {
 // ───── 입력 검증 ─────
 
 impl AddArgs {
-    fn build(&self) -> Res<(String, Schedule, Option<CommandSpec>)> {
+    pub fn build(&self) -> Res<(String, Schedule, Option<CommandSpec>)> {
         let title = self.title.trim().to_string();
         if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS {
             return Err(input(format!("제목은 1..={MAX_TITLE_CHARS}자")));
@@ -338,7 +429,8 @@ impl AddArgs {
         let (schedule, period) = match (&self.in_, &self.every, &self.at) {
             (Some(d), None, None) => {
                 let s = parse_duration(d).map_err(|e| input(format!("--in: {e}")))?;
-                (Schedule::Countdown { secs: s }, s)
+                // 한 번만 도는 카운트다운의 대기 시간은 명령 실행 시간과 무관하다: 알람처럼 최대치.
+                (Schedule::Countdown { secs: s }, u64::from(MAX_TIMEOUT_SECS))
             }
             (None, Some(d), None) => {
                 let s = parse_duration(d).map_err(|e| input(format!("--every: {e}")))?;
@@ -564,7 +656,7 @@ fn describe(s: &Schedule) -> String {
             let names = ["월", "화", "수", "목", "금", "토", "일"];
             let d: String = days
                 .iter()
-                .filter_map(|d| names.get(usize::from(*d) - 1))
+                .filter_map(|d| usize::from(*d).checked_sub(1).and_then(|i| names.get(i)))
                 .copied()
                 .collect();
             format!("{} 알람 ({d})", time.strftime("%H:%M"))
@@ -579,12 +671,16 @@ fn local(ts: Timestamp, now: &Zoned) -> String {
 }
 
 fn line(id: &str, t: &Timer, now: &Zoned) -> String {
-    let next = view(id, t, now)
-        .next_due
-        .map_or(String::new(), |n| format!("  다음 {}", local(n, now)));
+    let next_due = view(id, t, now).next_due;
+    let next = next_due.map_or(String::new(), |n| format!("  다음 {}", local(n, now)));
+    // F14: 단발은 한 번 발화하면 활성인 채로 다음 회차가 없다. 사람에게는 "완료"로 보인다.
+    let phase = if t.state.phase == Phase::Active && next_due.is_none() {
+        "완료".into()
+    } else {
+        phase_ko(&t.state.phase)
+    };
     format!(
-        "{id}  {}  \"{}\"  {}{next}",
-        phase_ko(&t.state.phase),
+        "{id}  {phase}  \"{}\"  {}{next}",
         t.title,
         describe(&t.schedule)
     )

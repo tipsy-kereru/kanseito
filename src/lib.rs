@@ -1,8 +1,9 @@
 //! seal-timer 코어: Lean 모델 대응(`model`), 저장(`store`), 스케줄(`schedule`), 러너(`runner`),
-//! 앱 스케줄러(`scheduler`), CLI(`cli`), 단일 인스턴스(`instance`).
+//! 앱 스케줄러(`scheduler`), CLI(`cli`), MCP(`mcp`), 단일 인스턴스(`instance`).
 pub mod cli;
 pub mod gif;
 pub mod instance;
+pub mod mcp;
 pub mod model;
 pub mod runner;
 pub mod schedule;
