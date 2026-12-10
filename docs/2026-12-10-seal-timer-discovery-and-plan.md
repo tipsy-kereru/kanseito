@@ -37,6 +37,7 @@ Chaldea: 0.11.1 (portable, `C:\Users\tiny-kereru\.claude\skills`) · 근거: `ch
 10. Windows 먼저 검증. macOS는 코드 분기만, 실기 검증 전까지 BLOCKED.
 11. 상태 머신은 D022에 따라 구현 전 Lean 4 모델로 불변식 증명.
 12. 역할: 워커 Claude(chal-harness 정책), 리뷰어 agy `gemini-4-neon-high`. AGENTS.md에 저장됨.
+13. (2026-12-10 추가) Lean → Rust 연결은 방식 A: Lean 증명 + Lean이 생성한 시나리오 파일을 Rust conformance 테스트가 재생. 이유: 새 도구 없이 Windows에서 동작, Lean 없이도 `cargo test` 실행, Rust가 명세에서 벗어나면 테스트 실패. 기각: Aeneas/hax 직접 증명(지원 Rust 부분집합·설치·Windows 불확실, 1인 타이머엔 과함), Lean↔Rust FFI(Lean은 windows-gnu, Rust는 MSVC). 선택 확장: 무작위 비교 테스트는 DoD 밖 선택 검사.
 
 ### Rejected approaches
 - 데몬 + GUI 분리: 1인 로컬엔 바이너리·자동시작 등록 증가 대비 이득 작음.
@@ -74,17 +75,26 @@ Chaldea: 0.11.1 (portable, `C:\Users\tiny-kereru\.claude\skills`) · 근거: `ch
 - DoD: `cargo build` 0; `git -C D:\development\seal-timer log --oneline` 1커밋; `git worktree list --porcelain`와 `worktrees\` 폴더 대조 일치; Orca 목록에 repo 확인.
 - Lean: not applicable — 스캐폴딩.
 
-### N1 Lean 상태 모델 — worker hard (선행: N0)
-- 경로: `formal/` (lake 프로젝트).
-- 모델: 상태 `Pending | Active | Running | Retrying n | Paused`, 이벤트 `approve h | editCommand h | due | start | exit ok/fail/timeout | retryDue | pause | resume`.
+### N1a Lean 명세 + 시나리오 생성 — worker hard (선행: N0)
+- 경로: `formal/` (lake 프로젝트), `.gitattributes`(`* text=auto eol=lf`, Windows autocrlf로 fixture 바이트가 바뀌는 것 방지).
+- 모델: 상태 `Pending | Active | Running | Retrying n | Paused`, 이벤트 `approve h | editCommand h | due | start | exit ok/fail/timeout | retryDue | pause | resume`. `step : State → Event → State`는 실행 가능한 total 함수. 허용되지 않은 이벤트는 상태를 바꾸지 않는다.
 - 증명할 불변식: I1 `start`는 `approved_hash = command_hash`일 때만; I2 타이머당 Running 최대 1(중첩 금지, due 시 Running이면 skipped); I3 연속 실패 재시도 ≤ 3 후 Paused; I4 `editCommand`는 항상 Pending으로.
-- DoD: `lake build` 0, `sorry` 경고 0; 비공허성 증거 = I1 가드를 제거한 mutant에서 증명 실패 로그를 `reports\N1\`에 보존.
+- 시나리오: `lake exe gen-traces`가 깊이 k(기본 6)까지 모든 이벤트 열을 `formal/fixtures/traces.json`으로 결정적으로 생성(각 단계 이벤트와 기대 상태). Rust 쪽 conformance 테스트의 정답지.
+- 형식화 중 문장 명세에 없던 결정이 필요하면 임의로 정하지 말고 `formal/FINDINGS.md`에 F-번호로 기록(모델이 택한 해석 + 대안).
+- DoD: `lake build` 0, `sorry` 경고 0; `#print axioms`가 표준 공리(`propext`, `Quot.sound`, `Classical.choice`)만; 비공허성 = 성공 경로 `example` + 불변식마다 가드를 하나 깨뜨린 mutant가 증명 실패(로그 `reports\N1a\`); `gen-traces` 두 번 실행 결과 바이트 동일.
+
+### N1b 명세 검수 + 사용자 결정 — reviewer, 사용자 (선행: N1a)
+- 검수 관점: 정리(theorem) 문장이 I1~I4 문장 의도와 일치하는지, 모델 이벤트가 코드 동작(시간, kill, 재시작)을 빠짐없이 덮는지, 모델의 한 단계가 Rust에서 한 잠금 구간 안의 원자적 동작으로 구현 가능한지, mutant가 실제로 의미 있는지. N0 계약 문서(`AGENTS.md`, 이 계획)도 함께 검토.
+- `FINDINGS.md`의 각 항목은 사용자가 결정. 결정 전 N2 착수 금지.
+- 통과: 리뷰 최종 PASS + 사용자 결정 기록 → 원본 `main` 로컬 merge.
 
 ### N2 코어 — worker hard (선행: N1)
 - 파일: `src/model.rs`, `src/store.rs`(임시파일 쓰기 → rename), `src/schedule.rs`(`next_due(timer, now)` 순수 함수, 놓친 회차 건너뜀, 로컬 시각·요일), `src/runner.rs`(`fire(id)`: 로드 → 승인 해시 확인 → `std::fs::File::try_lock` 타이머별 락 → `cmd /C`(Windows) / `sh -c`(mac) → 타임아웃 kill → 기록 → 백오프/일시정지). 전이는 Lean 모델과 1:1인 `transition()` 하나.
 - 의존성 후보: `serde`/`serde_json`, `jiff`(로컬 시각·요일). 그 외 추가는 근거 기록.
 - DoD: 공통 DoD + 테스트 필수 목록: interval/alarm 요일/countdown의 next_due(가짜 시계), 놓친 회차 건너뜀, pending 명령 `fire` 거부, 명령 변경 후 재승인 필요, 동시 `fire` 두 번 → 하나 skipped(overlap), `exit 1` 명령 → 30/60/120s 백오프 3회 후 paused(시간 주입), 타임아웃 kill, 출력 4KB 절단.
-- Lean: N1 불변식의 구현 대응을 테스트 이름에 I1~I4로 표기.
+- Lean: N1a 불변식의 구현 대응을 테스트 이름에 I1~I4로 표기. `transition()`의 상태·이벤트 이름은 Lean `step`과 1:1.
+- Conformance: `tests/conformance.rs`가 `formal/fixtures/traces.json`을 재생해 모든 단계 상태가 Lean 기대값과 같아야 통과(Lean 없이 `cargo test`로 실행). Rust 가드 하나(I1~I4 중)를 일부러 깨뜨리면 conformance가 실패함을 보인 로그를 `reports\N2\`에 보존.
+- 완료 후: `create-formal-verification-skill` 방식으로 프로젝트 로컬 스킬 `verify-seal-formal`(대상 파일, 실행 명령, sync commit) 생성. `formal/` 또는 `transition()` 변경 시 fixture 재생성·재검사 필수.
 
 ### N3 GPUI 스파이크 — worker standard (선행: N0, N1·N2와 병렬)
 - 목표: GO/NO-GO 판정. `gpui-component 0.13` + 해당 gpui 버전으로 Windows에서 (a) 테마 폴더 GIF를 `img().id()`로 재생, (b) 창 닫기 후 프로세스 상주·재호출 시 창 복귀, (c) OS 토스트(notify-rust Windows 확인, 불가 시 대체).
@@ -121,12 +131,12 @@ Chaldea: 0.11.1 (portable, `C:\Users\tiny-kereru\.claude\skills`) · 근거: `ch
 
 ### 의존성
 ```
-N0 ─┬─ N1 ── N2 ── N4 ─┬─ N5 ── N7
-    │                  └─ N6
-    └─ N3 ─────────────────┘(N5 선행)
+N0 ─┬─ N1a ── N1b ── N2 ── N4 ─┬─ N5 ── N7
+    │                          └─ N6
+    └─ N3 ─────────────────────────┘(N5 선행)
 N8 BLOCKED · N9 out of scope
 ```
-병렬: N3는 N1·N2와 동시 진행 가능(파일 겹침 없음: N3는 `src/ui/`만). 통합 소유자: 코디네이터(`Cargo.toml`, `src/main.rs` 충돌 직렬화).
+병렬: N3는 N1a·N1b·N2와 동시 진행 가능(N3는 `src/ui/`, `Cargo.toml` UI 의존성만). 통합 소유자: 코디네이터(`Cargo.toml`, `src/main.rs` 충돌 직렬화).
 
 ## 4. Testing / Risk / How to revert
 
@@ -136,6 +146,6 @@ N8 BLOCKED · N9 out of scope
 - Performance: not applicable — 성능 요구 없음. GIF 리페인트 CPU는 N5에서 관찰만.
 
 ## context_end
-- 결과: discovery 결정 12개, 노드 N0~N9, harness 정책 저장(`AGENTS.md`).
+- 결과: discovery 결정 13개, 노드 N0~N9(N1→N1a·N1b 분할), harness 정책 저장(`AGENTS.md`).
 - 미해결: N3 GO/NO-GO, macOS 수단.
-- 다음 행동: N0 실행(승인됨).
+- 다음 행동: N0 완료(a085ffc). N1a·N3 병렬 dispatch.
