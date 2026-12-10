@@ -17,7 +17,7 @@
 - `cargo fmt --check` exit 0
 - `cargo clippy --all-targets -- -D warnings` exit 0
 - `cargo test` exit 0
-- 상태 머신 변경: `formal/`에서 `lake build` exit 0, `sorry` 없음.
+- 상태 머신 변경: `formal/`에서 `lake build` exit 0, `sorry` 없음, `#print axioms`가 표준 공리(`propext`, `Quot.sound`, `Classical.choice`)만; `lake exe gen-traces` 두 번 실행 SHA-256 동일하고 커밋된 `formal/fixtures/traces.json`과 같음; Rust conformance 테스트(`tests/conformance.rs`, `cargo test`에 포함)가 그 fixture로 통과.
 - 노드별 추가 DoD는 계획 문서 참조. UI/동작 변경은 Windows 실제 실행 증거 필요. macOS는 실기 검증 전까지 BLOCKED로 표기.
 
 ## 안전 불변식
@@ -26,7 +26,7 @@
 
 ## 권한
 - worktree 커밋: DoD 통과 후 허용. 형식 `feat(<node>): <한국어 요약>`.
-- 원본 `main` 로컬 merge: 같은 revision 독립 리뷰 최종 PASS 후.
+- 원본 `main` 로컬 merge: 같은 revision에서 필수 검증(DoD) 통과 + 독립 리뷰 최종 PASS + 노드별 사용자 결정(예: N1b의 `formal/FINDINGS.md` 항목) 기록 후.
 - remote 생성·push·PR: 금지(사용자 결정). MCP 하네스 등록·자동시작 on·전역 설정 변경: 사용자 별도 승인.
 
 <!-- chaldea:start -->
