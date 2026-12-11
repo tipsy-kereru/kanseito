@@ -65,6 +65,34 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 
 테스트는 항상 임시 `SEAL_TIMER_HOME`과 `SEAL_TIMER_NO_LAUNCH=1`을 쓴다. 상태 머신 변경은 `formal/`(Lean)을 먼저 본다.
 
+## CI 빌드 (GitHub Actions)
+
+`.github/workflows/build.yml`은 `main` push·`v*` 태그·`main` 대상 PR·수동 실행에서 돈다. 이 저장소에는 아직
+remote가 없으므로 사용자가 GitHub 저장소를 만들고 push하기 전에는 실행되지 않는다.
+
+| 잡 | 러너 / 타깃 | 검사 | 아티팩트 |
+|---|---|---|---|
+| Windows | `windows-latest` / `x86_64-pc-windows-msvc` | fmt · clippy `-D warnings` · test · release 빌드 | `seal-timer-windows-x86_64.zip` + `.sha256` |
+| macOS | `macos-14` / `aarch64-apple-darwin` | clippy `-D warnings` · test · release 빌드 | `seal-timer-macos-arm64.zip`(`Seal Timer.app`) + `.sha256` |
+
+- 권한은 `contents: read`만, 시크릿 없음, 릴리스·태그를 만들지 않는다(아티팩트 업로드만, 30일 보관).
+- Rust 버전은 워크플로의 `RUST_TOOLCHAIN`(로컬 DoD와 같은 버전)으로 고정한다.
+- 테스트는 러너 임시 폴더를 `SEAL_TIMER_HOME`으로 쓴다.
+- 받은 파일 확인: Windows `Get-FileHash -Algorithm SHA256 seal-timer-windows-x86_64.zip`,
+  macOS `shasum -a 256 -c seal-timer-macos-arm64.zip.sha256`.
+
+### macOS 빌드의 한계 (ad-hoc 서명, 공증 없음)
+
+- `Seal Timer.app`은 Apple Developer ID가 아닌 ad-hoc 서명(`codesign --sign -`)이고 공증(notarization)을 받지 않았다.
+  다운로드한 앱을 처음 열면 Gatekeeper가 "확인되지 않은 개발자" 또는 "손상되었음" 경고를 띄운다.
+- 처음 열기: Finder에서 앱을 **우클릭(Control-클릭) → 열기 → 열기**. macOS 15 이상에서 이 메뉴가 없으면
+  한 번 실행을 시도한 뒤 **시스템 설정 → 개인정보 보호 및 보안 → "그래도 열기"**.
+  터미널을 쓴다면 출처를 확인한 뒤에만 `xattr -dr com.apple.quarantine "Seal Timer.app"`.
+- ad-hoc 서명은 빌드마다 바뀌므로 새 버전으로 바꾸면 알림 권한 등 OS 허용을 다시 물을 수 있다.
+- CLI는 `"Seal Timer.app/Contents/MacOS/seal-timer"`를 직접 실행한다(예: `... list`, `... autostart on`).
+- macOS 실기 동작(창 숨김·복원, 토스트, 단일 인스턴스 소켓, 자동 시작)은 아직 검증하지 않았다(계획 문서 N8 BLOCKED).
+  CI가 확인하는 것은 macOS에서의 컴파일·clippy·`cargo test`·번들 생성까지다.
+
 ## 로그인 자동 시작 (Windows / macOS)
 
 ```
