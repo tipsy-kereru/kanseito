@@ -1,4 +1,5 @@
-//! 메인 창(N10b HUD: 헤더·목록·상세·이력·완료 보드·축소 창)과 기존 대화상자·발화 팝업(N10c 범위).
+//! 메인 창(N10b HUD: 헤더·목록·상세·이력·완료 보드·축소 창)과
+//! HUD 대화상자·알림·발화 팝업(N10c: UC-03~07, UC-10~11).
 //! 저장소는 창이 보이고 활성일 때만 0.5초마다 다시 읽고, 숨김·최소화·비활성 시 재읽기 notify와 모든 모션을 멈춘다.
 
 use std::collections::BTreeMap;
@@ -10,39 +11,40 @@ use futures::StreamExt;
 use futures::channel::mpsc::{Receiver, UnboundedReceiver};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, IntoElement, KeyDownEvent,
-    ObjectFit, ParentElement, Render, SharedString, Styled, Subscription, Task, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, div, img, px, size,
+    AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, IntoElement, KeyBinding,
+    KeyDownEvent, ParentElement, Render, Styled, Subscription, Task, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, actions, div, px, size,
 };
-use gpui_component::button::{Button, ButtonVariant, ButtonVariants};
-use gpui_component::checkbox::Checkbox;
-use gpui_component::dialog::DialogFooter;
-use gpui_component::input::{Input, InputState, Textarea, TextareaState};
-use gpui_component::notification::Notification;
-use gpui_component::radio::{Radio, RadioGroup};
+use gpui_component::Root;
 use gpui_component::scroll::ScrollableElement;
-use gpui_component::{ActiveTheme, Root, WindowExt, h_flex, v_flex};
 use jiff::{Timestamp, Zoned};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use seal_timer::gif::THEME_NAMES;
 use seal_timer::model::Phase;
-use seal_timer::scheduler::{Notice, NoticeKind};
-use seal_timer::store::{CommandSpec, HistoryEntry, Store, Timer, Timers};
+use seal_timer::scheduler::Notice;
+use seal_timer::store::{HistoryEntry, Store, Timer, Timers};
 
 use super::hud::debug_notify;
+use super::hud::dialogs::{
+    ApproveState, DeleteConfirmState, HudFormView, MISSED_MSG, NoticeData, PopupView, approve_now,
+    render_approve_dialog, render_delete_dialog,
+};
 use super::hud::fonts::{HudText, HudType};
 use super::hud::logic::{COMPACT_WIDTH, should_auto_open_finished};
-use super::hud::parts::{HudButton, hazard};
+use super::hud::parts::{HudButton, HudDialogFrame, HudNotice, NoticeTone, hazard};
 use super::hud::theme::{HudTheme, dim};
 use super::hud::views::{
-    ActionFn, DetailView, FinishedView, HotFn, MainAction, NavKey, RowView, cwd_text, hud_gif,
-    key_nav, render_history, step_selection,
+    ActionFn, DetailView, FinishedView, HotFn, MainAction, NavKey, RowView, hud_gif, key_nav,
+    render_history, step_selection,
 };
-use super::model::{self, Done, Kind};
+use super::model::{self, Done};
 
 const REFRESH: Duration = Duration::from_millis(500);
 /// 상세 이력 패널에 보이는 최근 이력 수.
 const HISTORY_SHOWN: usize = 30;
+
+actions!(hud_modal, [ModalTab, ModalTabPrev, ModalEscape]);
+const MODAL_CONTEXT: &str = "HudModal";
 
 /// 데이터 폴더·테마 폴더는 시작 시 한 번 정한다(렌더마다 env를 읽지 않음).
 #[derive(Clone)]
@@ -89,6 +91,39 @@ enum ViewMode {
     Finished,
 }
 
+enum Modal {
+    Form(Entity<HudFormView>),
+    Approve(ApproveState),
+    DeleteConfirm(DeleteConfirmState),
+}
+
+impl Modal {
+    fn focus_order(&self, cx: &App) -> Vec<FocusHandle> {
+        match self {
+            Modal::Form(f) => f.read(cx).focus_order(cx),
+            Modal::Approve(a) => a.focus_order(),
+            Modal::DeleteConfirm(d) => d.focus_order(),
+        }
+    }
+
+    /// 아래 모달이 다시 맨 위로 드러날 때 안전한 중립 포커스를 복원한다.
+    fn safe_focus(&self, cx: &App) -> FocusHandle {
+        match self {
+            Modal::Form(f) => f.read(cx).cancel_focus().clone(),
+            Modal::Approve(a) => a.close_focus.clone(),
+            Modal::DeleteConfirm(d) => d.cancel_focus.clone(),
+        }
+    }
+}
+
+struct NoticeItem {
+    seq: u64,
+    data: NoticeData,
+    _timer: Task<()>,
+}
+
+const MAX_NOTICES: usize = 4;
+
 pub struct Main {
     ctx: Ctx,
     timers: Timers,
@@ -106,6 +141,9 @@ pub struct Main {
     rows: BTreeMap<String, Entity<RowView>>,
     detail: Entity<DetailView>,
     finished: Entity<FinishedView>,
+    modals: Vec<Modal>,
+    notices: Vec<NoticeItem>,
+    next_notice_seq: u64,
     root_focus: FocusHandle,
     add_focus: FocusHandle,
     empty_add_focus: FocusHandle,
@@ -143,13 +181,14 @@ impl Main {
         let detail = cx.new(|cx| {
             DetailView::new(
                 ctx.store.dir().to_path_buf(),
-                live,
+                // N10b-R2-2: 축소 창에서 언마운트된 DetailView는 tick을 돌리지 않는다.
+                live && !compact,
                 on_action.clone(),
                 on_hot.clone(),
                 cx,
             )
         });
-        let finished = cx.new(|cx| FinishedView::new(live, on_action.clone(), cx));
+        let finished = cx.new(|cx| FinishedView::new(false, on_action.clone(), cx));
 
         let root_focus = cx.focus_handle().tab_stop(false);
         let subs = vec![
@@ -176,6 +215,9 @@ impl Main {
             rows: BTreeMap::new(),
             detail,
             finished,
+            modals: Vec::new(),
+            notices: Vec::new(),
+            next_notice_seq: 1,
             root_focus,
             add_focus: cx.focus_handle().tab_stop(true),
             empty_add_focus: cx.focus_handle().tab_stop(true),
@@ -197,6 +239,15 @@ impl Main {
         m
     }
 
+    fn sync_child_live(&self, cx: &mut Context<Self>) {
+        // N10b-R2-2: 축소 창이나 다른 서브뷰에서 언마운트된 DetailView/FinishedView의 tick 정지.
+        let detail_live = self.live && !self.compact && self.view_mode == ViewMode::Hud;
+        let finished_live = self.live && self.view_mode == ViewMode::Finished;
+        self.detail.update(cx, |d, cx| d.set_live(detail_live, cx));
+        self.finished
+            .update(cx, |f, cx| f.set_live(finished_live, cx));
+    }
+
     fn sync_viewport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let w = window.viewport_size().width.as_f32();
         if w <= 0.0 {
@@ -213,6 +264,9 @@ impl Main {
         if !compact {
             let det_w = (w - 436.0).max(624.0);
             self.detail.update(cx, |d, cx| d.set_width(det_w, cx));
+        }
+        if mode_changed {
+            self.sync_child_live(cx);
         }
         if compact || mode_changed {
             self.sync_children(false, cx);
@@ -254,8 +308,7 @@ impl Main {
         for r in self.rows.values() {
             r.update(cx, |r, cx| r.set_live(true, cx));
         }
-        self.detail.update(cx, |d, cx| d.set_live(true, cx));
-        self.finished.update(cx, |f, cx| f.set_live(true, cx));
+        self.sync_child_live(cx);
         self.start_poll_loop(cx);
         debug_notify::inc_main();
         cx.notify();
@@ -404,6 +457,7 @@ impl Main {
 
         // 행 Entity 맵 동기화(제거된 id 삭제, 새 id 생성, 기존 id 갱신).
         self.rows.retain(|k, _| self.timers.contains_key(k));
+        self.sync_child_live(cx);
         self.sync_children(replay_finished, cx);
 
         // 헤더 선 hot 상태 동기화.
@@ -540,6 +594,7 @@ impl Main {
         }
 
         if !same || replay || was_finished != (self.view_mode == ViewMode::Finished) {
+            self.sync_child_live(cx);
             self.sync_children(replay, cx);
             let want_hot = self.rows.get(&id).is_some_and(|r| r.read(cx).is_hot());
             self.header_hot = want_hot;
@@ -581,15 +636,13 @@ impl Main {
                     self.history = s.history;
                     self.hist_close_focus.focus(window, cx);
                 }
+                self.sync_child_live(cx);
                 self.sync_children(self.view_mode == ViewMode::Finished, cx);
                 debug_notify::inc_main();
                 cx.notify();
             }
             MainAction::PauseOrResume(id) => self.pause_or_resume(&id, window, cx),
-            MainAction::Delete(id) => {
-                let (ctx, main) = (self.ctx.clone(), cx.entity());
-                confirm_delete(&ctx, &main, &id, false, window, cx);
-            }
+            MainAction::Delete(id) => self.open_delete_confirm(id, false, window, cx),
             MainAction::CloseSubView => {
                 if self.view_mode != ViewMode::Hud {
                     if self.view_mode == ViewMode::Finished {
@@ -597,6 +650,7 @@ impl Main {
                     }
                     self.view_mode = ViewMode::Hud;
                     self.history.clear();
+                    self.sync_child_live(cx);
                     self.sync_children(false, cx);
                     self.root_focus.focus(window, cx);
                     debug_notify::inc_main();
@@ -620,7 +674,56 @@ impl Main {
         }
     }
 
+    /// 모달이 열려 있을 때 `"HudModal"` 컨텍스트의 액션으로 Tab/Shift-Tab(내부 포커스 가둠)과 Esc(닫기·취소)를 처리한다.
+    /// `gpui_base::Root`의 `"Root"` Tab 바인딩보다 더 깊은 컨텍스트라 포커스가 모달 밖으로 새지 않는다.
+    fn cycle_modal_focus(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(top) = self.modals.last() else {
+            return;
+        };
+        let order = top.focus_order(cx);
+        if order.is_empty() {
+            return;
+        }
+        let cur = order.iter().position(|fh| fh.is_focused(window));
+        let next_idx = match (cur, back) {
+            (Some(i), false) => (i + 1) % order.len(),
+            (Some(i), true) => (i + order.len() - 1) % order.len(),
+            (None, true) => order.len() - 1,
+            (None, false) => 0,
+        };
+        order[next_idx].focus(window, cx);
+    }
+
+    fn on_modal_tab(&mut self, _: &ModalTab, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.cycle_modal_focus(false, window, cx);
+    }
+
+    fn on_modal_tab_prev(&mut self, _: &ModalTabPrev, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.cycle_modal_focus(true, window, cx);
+    }
+
+    fn on_modal_escape(&mut self, _: &ModalEscape, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.close_top_modal(window, cx);
+    }
+
+    fn capture_key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modals.is_empty() {
+            return;
+        }
+        if let Some(NavKey::Escape) = key_nav(e) {
+            window.prevent_default();
+            cx.stop_propagation();
+            self.close_top_modal(window, cx);
+        }
+    }
+
     fn on_key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.modals.is_empty() {
+            return;
+        }
         let Some(nav) = key_nav(e) else {
             return;
         };
@@ -656,6 +759,7 @@ impl Main {
                     }
                     self.view_mode = ViewMode::Hud;
                     self.history.clear();
+                    self.sync_child_live(cx);
                     self.sync_children(false, cx);
                     self.root_focus.focus(window, cx);
                     debug_notify::inc_main();
@@ -665,7 +769,60 @@ impl Main {
         }
     }
 
-    // ───── 기존 N5 대화상자 (N10c 범위: 그대로 유지) ─────
+    // ───── HUD 대화상자·알림 (N10c: UC-03, UC-04, UC-05, UC-06, UC-07) ─────
+
+    fn push_notice(&mut self, data: NoticeData, cx: &mut Context<Self>) {
+        let seq = self.next_notice_seq;
+        self.next_notice_seq += 1;
+        let ttl = if data.tone == NoticeTone::Error {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(6)
+        };
+        let timer = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ttl).await;
+            let _ = this.update(cx, |m, cx| m.dismiss_notice(seq, cx));
+        });
+        self.notices.push(NoticeItem {
+            seq,
+            data,
+            _timer: timer,
+        });
+        while self.notices.len() > MAX_NOTICES {
+            self.notices.remove(0);
+        }
+        debug_notify::inc_main();
+        cx.notify();
+    }
+
+    fn dismiss_notice(&mut self, seq: u64, cx: &mut Context<Self>) {
+        let before = self.notices.len();
+        self.notices.retain(|n| n.seq != seq);
+        if self.notices.len() != before {
+            debug_notify::inc_main();
+            cx.notify();
+        }
+    }
+
+    fn close_top_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modals.pop().is_none() {
+            return;
+        }
+        if let Some(under) = self.modals.last() {
+            under.safe_focus(cx).focus(window, cx);
+        } else {
+            self.root_focus.focus(window, cx);
+        }
+        debug_notify::inc_main();
+        cx.notify();
+    }
+
+    fn close_all_modals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.modals.clear();
+        self.root_focus.focus(window, cx);
+        debug_notify::inc_main();
+        cx.notify();
+    }
 
     fn open_form(
         &mut self,
@@ -673,48 +830,10 @@ impl Main {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ctx = self.ctx.clone();
-        let main = cx.entity();
-        let form = cx.new(|cx| Form::new(edit.clone(), window, cx));
-        let title = if edit.is_some() {
-            "타이머 편집"
-        } else {
-            "타이머 추가"
-        };
-        window.open_dialog(cx, move |d, _, _| {
-            let (form, ctx, main) = (form.clone(), ctx.clone(), main.clone());
-            // Enter로 저장 없이 닫혀 입력이 사라지지 않게 기본 확인은 막는다(저장은 "저장" 버튼, N5-R1-04).
-            d.title(title)
-                .w(px(600.))
-                .on_ok(|_, _, _| false)
-                .child(form.clone())
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            Button::new("form-cancel")
-                                .accessibility_id("form-cancel")
-                                .label("취소")
-                                .on_click(|_, w, cx| w.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("form-save")
-                                .accessibility_id("form-save")
-                                .primary()
-                                .label("저장")
-                                .on_click(move |_, w, cx| {
-                                    let saved = form.update(cx, |f, cx| f.submit(&ctx.store, cx));
-                                    if let Some(id) = saved {
-                                        w.close_dialog(cx);
-                                        main.update(cx, |m, cx| {
-                                            m.selected = Some(id);
-                                            m.view_mode = ViewMode::Hud;
-                                            m.reload(cx);
-                                        });
-                                    }
-                                }),
-                        ),
-                )
-        });
+        let form = cx.new(|cx| HudFormView::new(edit, window, cx));
+        self.modals.push(Modal::Form(form));
+        debug_notify::inc_main();
+        cx.notify();
     }
 
     fn open_approve(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -724,61 +843,30 @@ impl Main {
         let Some(spec) = t.command.clone() else {
             return;
         };
-        // 승인 해시는 지금 화면에 그리는 바로 이 내용에서 만든다(F12).
-        let shown = spec.hash();
-        let (ctx, main) = (self.ctx.clone(), cx.entity());
-        // 처음 포커스는 중립 "닫기"(기본은 첫 탭 스톱인 "거부"). Enter·Space가 승인·삭제가 되지 않게(N5-R1-03).
-        let close_focus = cx.focus_handle();
-        let first_build = std::cell::Cell::new(true);
-        window.open_dialog(cx, move |d, window, cx| {
-            if first_build.replace(false) {
-                close_focus.focus(window, cx);
-            }
-            let (ctx, main, id, shown) = (ctx.clone(), main.clone(), id.clone(), shown.clone());
-            let reject = {
-                let (ctx, main, id) = (ctx.clone(), main.clone(), id.clone());
-                move |_: &gpui::ClickEvent, w: &mut Window, cx: &mut App| {
-                    confirm_delete(&ctx, &main, &id, true, w, cx)
-                }
-            };
-            d.title("명령 승인")
-                .w(px(720.))
-                // 대화상자 기본 확인(Enter)은 아무것도 하지 않는다. 승인은 "승인" 버튼 클릭만.
-                .on_ok(|_, _, _| false)
-                .child(approve_body(&t, &spec, &ctx, cx))
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            Button::new("approve-reject")
-                                .accessibility_id("approve-reject")
-                                .danger()
-                                .label("거부(삭제)…")
-                                .on_click(reject),
-                        )
-                        .child(
-                            Button::new("approve-close")
-                                .accessibility_id("approve-close")
-                                .track_focus(&close_focus)
-                                .label("닫기")
-                                .on_click(|_, w, cx| w.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("approve-ok")
-                                .accessibility_id("approve-ok")
-                                .primary()
-                                .label("승인")
-                                .on_click(move |_, w, cx| {
-                                    w.close_dialog(cx);
-                                    let msg = approve_now(&ctx.store, &id, &shown);
-                                    w.push_notification(msg, cx);
-                                    main.update(cx, |m, cx| m.reload(cx));
-                                }),
-                        ),
-                )
-        });
+        let state = ApproveState::new(id, &t, spec, self.ctx.store.dir().to_path_buf(), window, cx);
+        self.modals.push(Modal::Approve(state));
+        debug_notify::inc_main();
+        cx.notify();
     }
 
-    fn pause_or_resume(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_delete_confirm(
+        &mut self,
+        id: String,
+        from_approve: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = self
+            .timers
+            .get(&id)
+            .map_or_else(|| id.clone(), |t| t.title.clone());
+        let state = DeleteConfirmState::new(id, title, from_approve, window, cx);
+        self.modals.push(Modal::DeleteConfirm(state));
+        debug_notify::inc_main();
+        cx.notify();
+    }
+
+    fn pause_or_resume(&mut self, id: &str, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = self.timers.get(id) else {
             return;
         };
@@ -788,12 +876,146 @@ impl Main {
         };
         match r {
             Ok(t) if t.schedule.one_shot() && model::done(&t, &Zoned::now()) == Done::Missed => {
-                window.push_notification(Notification::warning(MISSED_MSG), cx)
+                self.push_notice(NoticeData::missed("지난 회차", MISSED_MSG), cx);
             }
             Ok(_) => {}
-            Err(e) => window.push_notification(Notification::error(e.to_string()), cx),
+            Err(e) => self.push_notice(NoticeData::error("작업 실패", "ERROR", e.to_string()), cx),
         }
         self.reload(cx);
+    }
+
+    fn render_modal(&self, idx: usize, modal: &Modal, cx: &mut Context<Self>) -> AnyElement {
+        let t = HudTheme::normal();
+        match modal {
+            Modal::Form(form) => {
+                let (title_ko, title_en, aria, with_hazard, cancel_fh, save_fh) = {
+                    let f = form.read(cx);
+                    if let Some(id) = f.edit_id() {
+                        (
+                            "편집",
+                            format!("EDIT COMMAND · {}", id.to_ascii_uppercase()),
+                            "타이머 편집",
+                            true,
+                            f.cancel_focus().clone(),
+                            f.save_focus().clone(),
+                        )
+                    } else {
+                        (
+                            "추가",
+                            "ADD TIMER".to_string(),
+                            "타이머 추가",
+                            false,
+                            f.cancel_focus().clone(),
+                            f.save_focus().clone(),
+                        )
+                    }
+                };
+                let form_save = form.clone();
+                let actions = vec![
+                    HudButton::new("form-cancel", "취소", "CANCEL")
+                        .theme(t)
+                        .track_focus(&cancel_fh)
+                        .accessibility_id("form-cancel")
+                        .on_click(cx.listener(|m, _, w, cx| m.close_top_modal(w, cx)))
+                        .into_any_element(),
+                    HudButton::new("form-save", "저장", "SAVE")
+                        .go()
+                        .theme(t)
+                        .track_focus(&save_fh)
+                        .accessibility_id("form-save")
+                        .on_click(cx.listener(move |m, _, w, cx| {
+                            let saved = form_save.update(cx, |f, cx| f.submit(&m.ctx.store, w, cx));
+                            if let Some(id) = saved {
+                                m.close_top_modal(w, cx);
+                                m.selected = Some(id);
+                                m.view_mode = ViewMode::Hud;
+                                m.reload(cx);
+                            }
+                        }))
+                        .into_any_element(),
+                ];
+                HudDialogFrame::new(
+                    ("form-dialog", idx),
+                    title_ko,
+                    title_en,
+                    600.0,
+                    form.clone(),
+                )
+                .hazard(with_hazard)
+                .aria_label(aria)
+                .actions(actions)
+                .theme(t)
+                .into_any_element()
+            }
+            Modal::Approve(state) => {
+                let id_reject = state.id.clone();
+                let id_ok = state.id.clone();
+                let shown = state.snapshot.hash.clone();
+                render_approve_dialog(
+                    state,
+                    cx.listener(move |m, _, w, cx| {
+                        m.open_delete_confirm(id_reject.clone(), true, w, cx);
+                    }),
+                    cx.listener(|m, _, w, cx| m.close_top_modal(w, cx)),
+                    cx.listener(move |m, _, w, cx| {
+                        m.close_top_modal(w, cx);
+                        let notice = approve_now(&m.ctx.store, &id_ok, &shown);
+                        m.push_notice(notice, cx);
+                        m.reload(cx);
+                    }),
+                )
+                .into_any_element()
+            }
+            Modal::DeleteConfirm(state) => {
+                let id_del = state.id.clone();
+                render_delete_dialog(
+                    state,
+                    cx.listener(|m, _, w, cx| m.close_top_modal(w, cx)),
+                    cx.listener(move |m, _, w, cx| {
+                        if let Err(e) = m.ctx.store.remove(&id_del, Timestamp::now()) {
+                            m.push_notice(
+                                NoticeData::error("삭제 실패", "DELETE FAILED", e.to_string()),
+                                cx,
+                            );
+                        }
+                        m.close_all_modals(w, cx);
+                        m.reload(cx);
+                    }),
+                )
+                .into_any_element()
+            }
+        }
+    }
+
+    fn render_notices(&self, t: &HudTheme, cx: &mut Context<Self>) -> Option<Div> {
+        if self.notices.is_empty() {
+            return None;
+        }
+        let max_w = (self.viewport_w - dim::S4 * 2.0).clamp(240.0, 380.0);
+        let cards = self.notices.iter().map(|item| {
+            let seq = item.seq;
+            HudNotice::new(
+                ("hud-notice", seq as usize),
+                format!("notice-close-{seq}"),
+                item.data.title_ko.clone(),
+                item.data.title_en.clone(),
+                item.data.body.clone(),
+                item.data.tone,
+            )
+            .theme(*t)
+            .on_close(cx.listener(move |m, _, _, cx| m.dismiss_notice(seq, cx)))
+        });
+        Some(
+            div()
+                .absolute()
+                .top(px(64.))
+                .right(px(dim::S4))
+                .w(px(max_w))
+                .flex()
+                .flex_col()
+                .gap(px(dim::S3))
+                .children(cards),
+        )
     }
 
     // ───── 그리기 (N10b HUD) ─────
@@ -1158,15 +1380,32 @@ impl Render for Main {
                 .into_any_element()
         };
 
+        let modals: Vec<AnyElement> = self
+            .modals
+            .iter()
+            .enumerate()
+            .map(|(i, modal)| self.render_modal(i, modal, cx))
+            .collect();
+        let notice_stack = self.render_notices(&t, cx);
+
+        let has_modal = !self.modals.is_empty();
         div()
             .id("main-root")
+            .relative()
             .track_focus(&self.root_focus)
+            .when(has_modal, |d| {
+                d.key_context(MODAL_CONTEXT)
+                    .on_action(cx.listener(Self::on_modal_tab))
+                    .on_action(cx.listener(Self::on_modal_tab_prev))
+                    .on_action(cx.listener(Self::on_modal_escape))
+            })
             .size_full()
             .flex()
             .flex_col()
             .bg(t.ground)
             .text_color(t.ink)
             .hud_type(HudType::Body)
+            .capture_key_down(cx.listener(Self::capture_key_down))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(self.render_header(&t, cx))
             .children(
@@ -1175,408 +1414,14 @@ impl Render for Main {
                     .map(|e| self.render_error_band(e, &t)),
             )
             .child(body)
-    }
-}
-
-const MISSED_MSG: &str = "회차가 이미 지나 실행 없이 완료했습니다(missed)";
-
-/// 승인 대화상자의 "승인". 결과 문구를 돌려준다.
-fn approve_now(store: &Store, id: &str, shown: &seal_timer::model::Hash) -> Notification {
-    match store.approve(id, shown, &Zoned::now()) {
-        Ok(t) if t.state.approved.as_ref() == Some(shown) => {
-            if t.schedule.one_shot() && model::done(&t, &Zoned::now()) == Done::Missed {
-                Notification::warning(format!("승인됨. {MISSED_MSG}"))
-            } else {
-                Notification::success("승인됨: 지금부터 활성, 다음 회차에 실행됩니다")
-            }
-        }
-        // F12: 대화상자를 연 뒤 명령·cwd·타임아웃이 바뀌었다.
-        Ok(_) => Notification::error(
-            "승인 실패: 대화상자에 표시한 뒤 명령이 바뀌었습니다. 목록에서 새 내용을 확인하고 다시 승인하세요",
-        ),
-        Err(e) => Notification::error(format!("승인 실패: {e}")),
-    }
-}
-
-/// 삭제 확인(F20: 승인 거부 = 삭제). `from_approve`면 승인 대화상자도 닫는다.
-fn confirm_delete(
-    ctx: &Ctx,
-    main: &Entity<Main>,
-    id: &str,
-    from_approve: bool,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let (ctx, main, id) = (ctx.clone(), main.clone(), id.to_string());
-    let desc = if from_approve {
-        "이 명령을 승인하지 않고 타이머를 삭제합니다. 되돌릴 수 없습니다."
-    } else {
-        "타이머를 삭제합니다. 실행 중인 명령은 끝까지 돌고 결과는 이력에 남습니다."
-    };
-    window.open_alert_dialog(cx, move |a, _, _| {
-        let (ctx, main, id) = (ctx.clone(), main.clone(), id.clone());
-        a.title(format!("{id} 삭제"))
-            .description(desc)
-            .ok_text("삭제")
-            .ok_variant(ButtonVariant::Danger)
-            .cancel_text("취소")
-            .show_cancel(true)
-            .on_ok(move |_, w, cx| {
-                if let Err(e) = ctx.store.remove(&id, Timestamp::now()) {
-                    w.push_notification(Notification::error(e.to_string()), cx);
-                }
-                main.update(cx, |m, cx| m.reload(cx));
-                w.close_all_dialogs(cx);
-                false
-            })
-    });
-}
-
-fn mono(text: &str, cx: &App) -> gpui::Div {
-    div()
-        .font_family(cx.theme().mono_font_family.clone())
-        .text_sm()
-        .child(text.to_string())
-}
-
-/// 경고 배너(기존 승인 대화상자용 — N10c에서 재디자인).
-fn warning(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
-    div()
-        .px_2()
-        .rounded_md()
-        .bg(cx.theme().warning)
-        .text_color(cx.theme().warning_foreground)
-        .child(text.into())
-}
-
-fn approve_body(t: &Timer, c: &CommandSpec, ctx: &Ctx, cx: &App) -> impl IntoElement {
-    let muted = cx.theme().muted_foreground;
-    v_flex()
-        .gap_2()
-        .child(format!("\"{}\" — {}", t.title, model::describe(&t.schedule)))
-        .child(div().text_sm().text_color(muted).child(format!(
-            "아래 명령을 이 내용 그대로 실행합니다. 총 {}자 · {}줄 — 스크롤해서 끝까지 확인하세요.",
-            c.command.chars().count(),
-            c.command.split('\n').count()
-        )))
-        .children(model::command_warning(c).map(|w| warning(w, cx)))
-        .child(
-            div()
-                .id("approve-command")
-                .max_h(px(260.))
-                .p_2()
-                .rounded_md()
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().muted)
-                .child(mono(&model::visible(&c.command), cx))
-                // 보이는 스크롤바: 260px 아래에 숨은 줄이 있음을 드러낸다(N5-R1-01).
-                .overflow_y_scrollbar(),
-        )
-        .child(format!("cwd: {}", cwd_text(c, ctx.store.dir())))
-        .child(format!(
-            "타임아웃: {} ({}초)",
-            model::fmt_secs(c.timeout_secs.into()).unwrap_or_default(),
-            c.timeout_secs
-        ))
-        // F10: 편집 전 일시정지였어도 승인하면 바로 활성이 된다(편집이 일시정지를 풀었으므로).
-        .child(div().text_sm().text_color(muted).child(
-            "승인하면 즉시 활성화되어 다음 회차부터 실행됩니다. 편집 전에 일시정지였던 타이머도 일시정지가 풀립니다. \
-             대화상자를 연 뒤 명령이 바뀌면 승인은 실패합니다.",
-        ))
-}
-
-fn gif_element(
-    ctx: &Ctx,
-    have: &[bool; 6],
-    key: &str,
-    name: &'static str,
-    side: f32,
-    cx: &App,
-) -> AnyElement {
-    let have = THEME_NAMES
-        .iter()
-        .position(|n| *n == name)
-        .is_some_and(|i| have[i]);
-    if have {
-        img(ctx.gif_path(name))
-            .w(px(side))
-            .h(px(side))
-            .flex_none()
-            .object_fit(ObjectFit::Contain)
-            .id(SharedString::from(format!("gif-{key}-{name}")))
-            .into_any_element()
-    } else {
-        // 결정 6: GIF가 없으면 상태 이름 플레이스홀더.
-        div()
-            .w(px(side))
-            .h(px(side))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_md()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().muted)
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child(name)
-            .into_any_element()
-    }
-}
-
-// ───── 추가/편집 폼 (N10c 범위: 기존 그대로) ─────
-
-pub struct Form {
-    edit: Option<(String, Timer)>,
-    title: Entity<InputState>,
-    when: Entity<InputState>,
-    command: Entity<TextareaState>,
-    cwd: Entity<InputState>,
-    timeout: Entity<InputState>,
-    kind: Kind,
-    days: [bool; 7],
-    error: Option<String>,
-}
-
-impl Form {
-    fn new(edit: Option<(String, Timer)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let t = edit.as_ref().map(|(_, t)| t);
-        let editing = t.is_some();
-        let c = t.and_then(|t| t.command.as_ref());
-        let title = t.map_or(String::new(), |t| t.title.clone());
-        let cmd = c.map_or(String::new(), |c| c.command.clone());
-        let cwd = c.and_then(|c| c.cwd.clone()).unwrap_or_default();
-        let timeout = c.map_or(String::new(), |c| format!("{}s", c.timeout_secs));
-        Form {
-            title: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("예: PP A팀 확인")
-                    .default_value(title)
-            }),
-            when: cx.new(|cx| InputState::new(window, cx).placeholder("예: 10m, 1h30m, 30s")),
-            command: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .auto_grow(3, 10)
-                    .placeholder(if editing {
-                        "명령(비울 수 없음). 예: orca terminal send ..."
-                    } else {
-                        "비우면 알림 전용. 예: orca terminal send ..."
-                    })
-                    .default_value(cmd)
-            }),
-            cwd: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("비우면 데이터 폴더")
-                    .default_value(cwd)
-            }),
-            timeout: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("비우면 주기(최대 10m)")
-                    .default_value(timeout)
-            }),
-            kind: Kind::Interval,
-            days: [false; 7],
-            error: None,
-            edit,
-        }
-    }
-
-    /// 저장에 성공하면 타이머 id.
-    fn submit(&mut self, store: &Store, cx: &mut Context<Self>) -> Option<String> {
-        let v = |s: &Entity<InputState>, cx: &App| s.read(cx).value().to_string();
-        let command = self.command.read(cx).value().to_string();
-        let (cwd, timeout) = (v(&self.cwd, cx), v(&self.timeout, cx));
-        let r = match &self.edit {
-            // 편집 = 명령 변경(editCommand). 제목·일정은 저장소 API가 없어 바꾸지 않는다.
-            Some((id, t)) => {
-                model::build_spec(&command, &cwd, &timeout, model::period(&t.schedule)).and_then(
-                    |spec| {
-                        store
-                            .set_command(id, spec, Timestamp::now())
-                            .map(|_| id.clone())
-                            .map_err(|e| e.to_string())
-                    },
-                )
-            }
-            None => {
-                let days = (1..=7u8)
-                    .filter(|d| self.days[usize::from(*d) - 1])
-                    .collect();
-                let (title, when) = (v(&self.title, cx), v(&self.when, cx));
-                model::build_add(&model::AddInput {
-                    title: &title,
-                    kind: self.kind,
-                    when: &when,
-                    days,
-                    command: &command,
-                    cwd: &cwd,
-                    timeout: &timeout,
-                })
-                .and_then(|(title, sched, spec)| {
-                    store
-                        .add(&title, sched, spec, Timestamp::now())
-                        .map_err(|e| e.to_string())
-                })
-            }
-        };
-        match r {
-            Ok(id) => Some(id),
-            Err(e) => {
-                self.error = Some(e);
-                cx.notify();
-                None
-            }
-        }
-    }
-}
-
-fn field(label: &str, child: impl IntoElement) -> gpui::Div {
-    v_flex()
-        .gap_1()
-        .child(div().text_sm().child(label.to_string()))
-        .child(child)
-}
-
-impl Render for Form {
-    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let editing = self.edit.as_ref().map(|(_, t)| t);
-        let mut body = v_flex().gap_3();
-        match editing {
-            Some(t) => {
-                body = body.child(format!(
-                    "\"{}\" — {} (제목·일정은 바꿀 수 없음: 삭제 후 다시 추가)",
-                    t.title,
-                    model::describe(&t.schedule)
-                ));
-                let note = if t.command.is_some() {
-                    "저장하면 같은 명령이어도 승인 대기로 바뀌고, GUI에서 다시 승인해야 실행됩니다(F9). \
-                     일시정지 중이었다면 일시정지도 풀리며 승인 즉시 활성화됩니다(F10). 명령은 비울 수 없습니다(F11)."
-                } else {
-                    "알림 전용 타이머에 명령을 붙이면 승인 대기로 바뀌고 GUI 승인 후 실행됩니다."
-                };
-                body = body.child(div().text_sm().text_color(muted).child(note));
-            }
-            None => {
-                let kind = self.kind;
-                body = body
-                    .child(field("제목", Input::new(&self.title)))
-                    .child(field(
-                        "종류",
-                        RadioGroup::horizontal("kind")
-                            .selected_index(Some(match kind {
-                                Kind::Countdown => 0,
-                                Kind::Interval => 1,
-                                Kind::Alarm => 2,
-                            }))
-                            .child(Radio::new("k-countdown").label("한 번(카운트다운)"))
-                            .child(Radio::new("k-interval").label("반복(간격)"))
-                            .child(Radio::new("k-alarm").label("알람(시각)"))
-                            .on_click(cx.listener(|f, ix: &usize, window, cx| {
-                                f.kind = [Kind::Countdown, Kind::Interval, Kind::Alarm][*ix];
-                                let hint = match f.kind {
-                                    Kind::Alarm => "예: 09:30",
-                                    _ => "예: 10m, 1h30m, 30s",
-                                };
-                                f.when
-                                    .update(cx, |s, cx| s.set_placeholder(hint, window, cx));
-                                cx.notify();
-                            })),
-                    ))
-                    .child(field(
-                        match kind {
-                            Kind::Countdown => "얼마 뒤(예: 10m)",
-                            Kind::Interval => "간격(예: 10m)",
-                            Kind::Alarm => "시각 HH:MM",
-                        },
-                        Input::new(&self.when),
-                    ));
-                if kind == Kind::Alarm {
-                    let days = model::DAY_NAMES.iter().enumerate().map(|(i, n)| {
-                        Checkbox::new(("day", i))
-                            .label(*n)
-                            .checked(self.days[i])
-                            .on_click(cx.listener(move |f, on: &bool, _, cx| {
-                                f.days[i] = *on;
-                                cx.notify();
-                            }))
-                    });
-                    body = body.child(field(
-                        "요일(비우면 다음 그 시각에 한 번)",
-                        h_flex().gap_3().children(days),
-                    ));
-                }
-            }
-        }
-        let command_label = if editing.is_some() {
-            "명령(필수 — 비울 수 없음, F11. 저장하면 재승인 필요)"
-        } else {
-            "명령(선택, GUI 승인 전에는 실행되지 않음)"
-        };
-        body.child(field(command_label, Textarea::new(&self.command)))
-            .child(field("작업 폴더(cwd)", Input::new(&self.cwd)))
-            .child(field("타임아웃", Input::new(&self.timeout)))
-            .children(self.error.as_ref().map(|e| {
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(e.clone())
-            }))
-    }
-}
-
-// ───── 발화 팝업 (N10c 범위: 기존 그대로) ─────
-
-struct Popup {
-    ctx: Ctx,
-    have_gif: [bool; 6],
-    notice: Notice,
-}
-
-impl Render for Popup {
-    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let name = match self.notice.kind {
-            NoticeKind::Failed => "failed",
-            _ => "fired",
-        };
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .p_4()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(gif_element(
-                &self.ctx,
-                &self.have_gif,
-                "popup",
-                name,
-                200.,
-                cx,
-            ))
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .child(self.notice.title.clone()),
-            )
-            .child(div().text_center().child(self.notice.body.clone()))
-            .child(
-                Button::new("popup-close")
-                    .primary()
-                    .label("닫기")
-                    .accessibility_id("popup-close")
-                    .on_click(|_, w, _| w.remove_window()),
-            )
+            .children(modals)
+            .children(notice_stack)
     }
 }
 
 fn open_popup(ctx: &Ctx, notice: Notice, cx: &mut App) {
     let have_gif = THEME_NAMES.map(|n| ctx.gif_path(n).is_file());
-    let ctx = ctx.clone();
+    let theme_dir = ctx.theme.clone();
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -1591,11 +1436,7 @@ fn open_popup(ctx: &Ctx, notice: Notice, cx: &mut App) {
             ..Default::default()
         },
         move |window, cx| {
-            let v = cx.new(|_| Popup {
-                ctx,
-                have_gif,
-                notice,
-            });
+            let v = cx.new(|cx| PopupView::new(theme_dir, have_gif, notice, window, cx));
             cx.new(|cx| Root::new(v, window, cx))
         },
     )
@@ -1677,6 +1518,11 @@ pub fn run(
 ) {
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
+        cx.bind_keys([
+            KeyBinding::new("tab", ModalTab, Some(MODAL_CONTEXT)),
+            KeyBinding::new("shift-tab", ModalTabPrev, Some(MODAL_CONTEXT)),
+            KeyBinding::new("escape", ModalEscape, Some(MODAL_CONTEXT)),
+        ]);
         super::hud::fonts::register(cx);
         super::hud::apply_component_theme(cx, &HudTheme::normal());
         // Windows 기본(스크롤바 자동 숨김)은 마우스를 올려야 보인다. 승인·명령이 잘렸음을 늘 보이게(N5-R1-01).

@@ -131,7 +131,7 @@ pub fn status_chip(timer: &Timer, done: Done, t: &HudTheme) -> HudChip {
 
 /// 숨은 문자(`\u{XXXX}`)가 있으면 빨강 하이라이트로 강조해 고정폭 표시한다.
 /// 단일 `StyledText`로 그려 수천 글자 한 줄·공백 없는 토큰에서도 자식 div 폭증이나 가로 넘침 없이 줄바꿈된다.
-fn visible_mono(text: &str, ty: HudType, t: &HudTheme) -> Div {
+pub(crate) fn visible_mono(text: &str, ty: HudType, t: &HudTheme) -> Div {
     let (vis, ranges) = visible_with_hidden_ranges(text);
     let styled = if ranges.is_empty() {
         StyledText::new(vis)
@@ -159,7 +159,7 @@ fn visible_mono(text: &str, ty: HudType, t: &HudTheme) -> Div {
         .child(styled)
 }
 
-fn warning_line(text: String, t: &HudTheme) -> Div {
+pub(crate) fn warning_line(text: String, t: &HudTheme) -> Div {
     div()
         .w_full()
         .px(px(dim::S2))
@@ -1018,6 +1018,15 @@ impl DetailView {
             }
             return;
         };
+        if !self.live {
+            self.timer = Some((id, timer));
+            if !same_id {
+                self.display = None;
+                self.last_secs = None;
+                self.last_lit = None;
+            }
+            return;
+        }
         let now = Zoned::now();
         let disp = timer_display(&id, &timer, &now);
         let lit = detail_meter_lit(self.detail_width, &timer, &disp, &now);
@@ -1308,13 +1317,12 @@ impl Render for DetailView {
         let cmd_panel = match &timer.command {
             Some(c) => {
                 let (approved, tampered) = model::approval(timer, &now);
-                // 개행 수와 무관하게 항상 높이 상한 + 상시 스크롤바를 걸고, 경고·변조 배너가 겹쳐도 하단 버튼이 밀려나지 않게 flex 축소를 허용한다(N10b-R1-1).
+                // 개행 수와 무관하게 항상 높이 상한 + 상시 스크롤바를 걸고, 경고·변조 배너가 겹쳐도 하단 버튼이 밀려나지 않게 한다(N10b-R1-1, N10b-R2-1).
                 let cmd_body: AnyElement = div()
                     .id(SharedString::from(format!("detail-cmd-{id}")))
                     .w_full()
                     .min_w_0()
-                    .h_full()
-                    .min_h(px(36.))
+                    .min_h(px(20.))
                     .max_h(px(96.))
                     .pr(px(16.))
                     .child(visible_mono(&c.command, HudType::Code, &t))
@@ -1352,8 +1360,7 @@ impl Render for DetailView {
                         .child(div().flex_1().min_w_0().child(val))
                 };
                 let cmd_row = div()
-                    .flex_1()
-                    .min_h(px(36.))
+                    .flex_none()
                     .flex()
                     .items_start()
                     .gap(px(dim::S3))
@@ -1374,14 +1381,7 @@ impl Render for DetailView {
                                     .child("COMMAND"),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .min_h(px(36.))
-                            .child(cmd_body),
-                    );
+                    .child(div().flex_1().min_w_0().child(cmd_body));
                 let timeout_str = format!(
                     "{} ({}초)",
                     model::fmt_secs(c.timeout_secs.into()).unwrap_or_default(),
@@ -1644,248 +1644,344 @@ impl Render for DetailView {
                             .flex_col()
                             .gap(px(10.))
                             .pt(px(12.))
-                            .pr(px(dim::S5))
+                            .pr(px(dim::S1))
                             .pb(px(10.))
                             .pl(px(dim::S6))
-                            // 1. 상단 HUD 행(막대 프레임 + 우측 블록/쌍)
+                            // N10b-R2-1: 와이드 최소 높이(560px)에서도 상단+명령 패널이 세로 스크롤되고 하단 동작 버튼은 잘리지 않는다.
                             .child(
                                 div()
-                                    .flex_none()
-                                    .ml(px(56.))
-                                    .flex()
-                                    .items_start()
-                                    .gap(px(dim::S5))
+                                    .id("detail-body-scroll")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
                                     .child(
                                         div()
-                                            .flex_1()
+                                            .w_full()
                                             .min_w_0()
-                                            .border_2()
-                                            .border_color(t.ink)
-                                            .pt(px(dim::S3))
-                                            .px(px(dim::S3))
-                                            .pb(px(10.))
-                                            .child(
-                                                HudMeter::new(n, lit)
-                                                    .height(76.0)
-                                                    .hot(vis_hot)
-                                                    .head_off(self.head_off)
-                                                    .theme(t),
-                                            )
-                                            .child(scale_bar)
+                                            .pr(px(18.))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(10.))
+                                            // 1. 상단 HUD 행(막대 프레임 + 우측 블록/쌍)
                                             .child(
                                                 div()
+                                                    .flex_none()
+                                                    .ml(px(42.))
                                                     .flex()
-                                                    .items_end()
-                                                    .gap(px(dim::S4))
-                                                    .mt(px(dim::S1))
-                                                    .min_h(px(90.))
-                                                    .child(
-                                                        div()
-                                                            .flex_none()
-                                                            .child(
-                                                                div()
-                                                                    .text_color(t.ink)
-                                                                    .hud_type(HudType::Hero)
-                                                                    .child("잔여"),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .mt(px(dim::S1))
-                                                                    .text_color(t.ink_soft)
-                                                                    .hud_type(HudType::EnLg)
-                                                                    .child("REMAIN"),
-                                                            ),
-                                                    )
+                                                    .items_start()
+                                                    .gap(px(dim::S3))
                                                     .child(
                                                         div()
                                                             .flex_1()
                                                             .min_w_0()
+                                                            .border_2()
+                                                            .border_color(t.ink)
+                                                            .pt(px(dim::S3))
+                                                            .px(px(dim::S3))
+                                                            .pb(px(10.))
+                                                            .child(
+                                                                HudMeter::new(n, lit)
+                                                                    .height(76.0)
+                                                                    .hot(vis_hot)
+                                                                    .head_off(self.head_off)
+                                                                    .theme(t),
+                                                            )
+                                                            .child(scale_bar)
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_end()
+                                                                    .gap(px(dim::S4))
+                                                                    .mt(px(dim::S1))
+                                                                    .min_h(px(90.))
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_none()
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_color(
+                                                                                        t.ink,
+                                                                                    )
+                                                                                    .hud_type(
+                                                                                        HudType::Hero,
+                                                                                    )
+                                                                                    .child("잔여"),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .mt(px(
+                                                                                        dim::S1,
+                                                                                    ))
+                                                                                    .text_color(
+                                                                                        t.ink_soft,
+                                                                                    )
+                                                                                    .hud_type(
+                                                                                        HudType::EnLg,
+                                                                                    )
+                                                                                    .child(
+                                                                                        "REMAIN",
+                                                                                    ),
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .flex()
+                                                                            .flex_col()
+                                                                            .items_end()
+                                                                            .justify_end()
+                                                                            .gap(px(2.))
+                                                                            .min_h(px(90.))
+                                                                            .when(
+                                                                                !self.blank_5m,
+                                                                                |d| {
+                                                                                    d.child(seg7(
+                                                                                        rem_str, sh,
+                                                                                        t.ink,
+                                                                                    ))
+                                                                                    .when(
+                                                                                        !disp
+                                                                                            .unit
+                                                                                            .is_empty(
+                                                                                            ),
+                                                                                        |d| {
+                                                                                            d.child(
+                                                                                                div()
+                                                                                                    .text_color(
+                                                                                                        t.ink_soft,
+                                                                                                    )
+                                                                                                    .hud_type(
+                                                                                                        HudType::Caption,
+                                                                                                    )
+                                                                                                    .child(
+                                                                                                        disp.unit,
+                                                                                                    ),
+                                                                                            )
+                                                                                        },
+                                                                                    )
+                                                                                },
+                                                                            ),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(178.))
+                                                            .flex_none()
                                                             .flex()
                                                             .flex_col()
-                                                            .items_end()
-                                                            .justify_end()
-                                                            .gap(px(2.))
-                                                            .min_h(px(90.))
-                                                            .when(!self.blank_5m, |d| {
-                                                                d.child(seg7(rem_str, sh, t.ink))
-                                                                    .when(
-                                                                        !disp.unit.is_empty(),
-                                                                        |d| {
-                                                                            d.child(
+                                                            // 제목 블록(명령이 있으면 오른쪽 경고 사선)
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_stretch()
+                                                                    .border_2()
+                                                                    .border_color(t.ink)
+                                                                    .rounded(px(dim::RADIUS))
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .py(px(dim::S2))
+                                                                            .pl(px(dim::S3))
+                                                                            .pr(px(dim::S2))
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_color(
+                                                                                        t.ink,
+                                                                                    )
+                                                                                    .hud_type(
+                                                                                        HudType::Sub,
+                                                                                    )
+                                                                                    .child(
+                                                                                        sched_code(
+                                                                                            id,
+                                                                                            &timer
+                                                                                                .schedule,
+                                                                                        ),
+                                                                                    ),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_color(
+                                                                                        t.ink,
+                                                                                    )
+                                                                                    .hud_type(
+                                                                                        HudType::Title,
+                                                                                    )
+                                                                                    .overflow_hidden(
+                                                                                    )
+                                                                                    .child(
+                                                                                        timer
+                                                                                            .title
+                                                                                            .clone(
+                                                                                            ),
+                                                                                    ),
+                                                                            )
+                                                                            .child(
                                                                                 div()
                                                                                     .text_color(
                                                                                         t.ink_soft,
                                                                                     )
                                                                                     .hud_type(
-                                                                                        HudType::Caption,
+                                                                                        HudType::En,
                                                                                     )
-                                                                                    .child(
-                                                                                        disp.unit,
-                                                                                    ),
+                                                                                    .child(kind_en(
+                                                                                        timer,
+                                                                                    )),
+                                                                            ),
+                                                                    )
+                                                                    .when(
+                                                                        timer.command.is_some(),
+                                                                        |d| {
+                                                                            d.child(
+                                                                                hazard(
+                                                                                    7.0, 14.0,
+                                                                                    t.danger,
+                                                                                )
+                                                                                .w(px(22.))
+                                                                                .flex_none()
+                                                                                .my(px(7.))
+                                                                                .mr(px(7.)),
                                                                             )
                                                                         },
+                                                                    ),
+                                                            )
+                                                            // 주기·시도 쌍
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .gap(px(dim::S2))
+                                                                    .mt(px(dim::S3))
+                                                                    .child(
+                                                                        div()
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .gap(px(dim::S2))
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_color(
+                                                                                        t.ink,
+                                                                                    )
+                                                                                    .hud_type(
+                                                                                        HudType::Section,
+                                                                                    )
+                                                                                    .child(p_ko),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .flex_1()
+                                                                                    .pt(px(5.))
+                                                                                    .text_color(
+                                                                                        t.ink_soft,
+                                                                                    )
+                                                                                    .hud_type(
+                                                                                        HudType::EnMicro,
+                                                                                    )
+                                                                                    .child(p_en),
+                                                                            )
+                                                                            .child(seg7(
+                                                                                &p_val, 24.0,
+                                                                                t.ink,
+                                                                            )),
                                                                     )
-                                                            }),
+                                                                    .child(
+                                                                        div()
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .gap(px(dim::S2))
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_color(
+                                                                                        t.ink,
+                                                                                    )
+                                                                                    .hud_type(
+                                                                                        HudType::Section,
+                                                                                    )
+                                                                                    .child("시도"),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .flex_1()
+                                                                                    .pt(px(5.))
+                                                                                    .text_color(
+                                                                                        t.ink_soft,
+                                                                                    )
+                                                                                    .hud_type(
+                                                                                        HudType::EnMicro,
+                                                                                    )
+                                                                                    .child("RETRY"),
+                                                                            )
+                                                                            .child(seg7(
+                                                                                &timer
+                                                                                    .state
+                                                                                    .failures
+                                                                                    .to_string(),
+                                                                                24.0,
+                                                                                t.ink,
+                                                                            )),
+                                                                    ),
+                                                            ),
                                                     ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(188.))
-                                            .flex_none()
-                                            .flex()
-                                            .flex_col()
-                                            // 제목 블록(명령이 있으면 오른쪽 경고 사선)
+                                            )
+                                            // 2. 상태 탭 4개 + 다음 발화 상자
                                             .child(
                                                 div()
+                                                    .flex_none()
                                                     .flex()
                                                     .items_stretch()
-                                                    .border_2()
-                                                    .border_color(t.ink)
-                                                    .rounded(px(dim::RADIUS))
+                                                    .gap(px(dim::S3))
+                                                    .children(status_tabs)
                                                     .child(
                                                         div()
                                                             .flex_1()
                                                             .min_w_0()
-                                                            .py(px(dim::S2))
-                                                            .pl(px(dim::S3))
-                                                            .pr(px(dim::S2))
-                                                            .child(
-                                                                div()
-                                                                    .text_color(t.ink)
-                                                                    .hud_type(HudType::Sub)
-                                                                    .child(sched_code(
-                                                                        id,
-                                                                        &timer.schedule,
-                                                                    )),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_color(t.ink)
-                                                                    .hud_type(HudType::Title)
-                                                                    .overflow_hidden()
-                                                                    .child(timer.title.clone()),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_color(t.ink_soft)
-                                                                    .hud_type(HudType::En)
-                                                                    .child(kind_en(timer)),
-                                                            ),
-                                                    )
-                                                    .when(timer.command.is_some(), |d| {
-                                                        d.child(
-                                                            hazard(7.0, 14.0, t.danger)
-                                                                .w(px(22.))
-                                                                .flex_none()
-                                                                .my(px(7.))
-                                                                .mr(px(7.)),
-                                                        )
-                                                    }),
-                                            )
-                                            // 주기·시도 쌍
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(dim::S2))
-                                                    .mt(px(dim::S3))
-                                                    .child(
-                                                        div()
                                                             .flex()
                                                             .items_center()
-                                                            .gap(px(dim::S2))
+                                                            .justify_between()
+                                                            .px(px(10.))
+                                                            .border_2()
+                                                            .border_color(t.ink)
+                                                            .rounded(px(dim::RADIUS))
                                                             .child(
                                                                 div()
-                                                                    .text_color(t.ink)
-                                                                    .hud_type(HudType::Section)
-                                                                    .child(p_ko),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .flex_1()
-                                                                    .pt(px(5.))
-                                                                    .text_color(t.ink_soft)
-                                                                    .hud_type(HudType::EnMicro)
-                                                                    .child(p_en),
-                                                            )
-                                                            .child(seg7(&p_val, 24.0, t.ink)),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(dim::S2))
-                                                            .child(
-                                                                div()
-                                                                    .text_color(t.ink)
-                                                                    .hud_type(HudType::Section)
-                                                                    .child("시도"),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .flex_1()
-                                                                    .pt(px(5.))
-                                                                    .text_color(t.ink_soft)
-                                                                    .hud_type(HudType::EnMicro)
-                                                                    .child("RETRY"),
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_color(t.ink)
+                                                                            .hud_type(HudType::Sub)
+                                                                            .whitespace_nowrap()
+                                                                            .child("다음 발화"),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_color(t.ink_soft)
+                                                                            .hud_type(
+                                                                                HudType::EnMicro,
+                                                                            )
+                                                                            .child("NEXT FIRE"),
+                                                                    ),
                                                             )
                                                             .child(seg7(
-                                                                &timer.state.failures.to_string(),
-                                                                24.0,
+                                                                &disp.next_hms,
+                                                                20.0,
                                                                 t.ink,
                                                             )),
                                                     ),
-                                            ),
-                                    ),
-                            )
-                            // 2. 상태 탭 4개 + 다음 발화 상자
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .items_stretch()
-                                    .gap(px(dim::S3))
-                                    .children(status_tabs)
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .px(px(10.))
-                                            .border_2()
-                                            .border_color(t.ink)
-                                            .rounded(px(dim::RADIUS))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .child(
-                                                        div()
-                                                            .text_color(t.ink)
-                                                            .hud_type(HudType::Sub)
-                                                            .whitespace_nowrap()
-                                                            .child("다음 발화"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_color(t.ink_soft)
-                                                            .hud_type(HudType::EnMicro)
-                                                            .child("NEXT FIRE"),
-                                                    ),
                                             )
-                                            .child(seg7(&disp.next_hms, 20.0, t.ink)),
-                                    ),
+                                            // 3. 명령 패널
+                                            .child(cmd_panel),
+                                    )
+                                    .overflow_y_scrollbar(),
                             )
-                            // 3. 명령 패널
-                            .child(cmd_panel)
-                            // 4. 동작 버튼(오른쪽 아래, hot에서도 평소 잉크)
+                            // 4. 동작 버튼(오른쪽 아래 고정, hot에서도 평소 잉크)
                             .child(
                                 div()
-                                    .mt_auto()
                                     .flex_none()
+                                    .pr(px(dim::S3))
                                     .flex()
                                     .justify_end()
                                     .gap(px(dim::S3))

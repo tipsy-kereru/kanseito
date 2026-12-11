@@ -7,9 +7,10 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Background, Canvas, ClickEvent, Div, ElementId, FocusHandle, Hsla,
-    KeyDownEvent, PathBuilder, Pixels, Point, Role, SharedString, Window, canvas, div,
-    linear_color_stop, linear_gradient, point, px, relative,
+    KeyboardButton, MouseButton, PathBuilder, Pixels, Point, Role, SharedString, Window, canvas,
+    div, linear_color_stop, linear_gradient, point, px, relative,
 };
+use gpui_component::scroll::ScrollableElement;
 
 use super::fonts::{HudText, HudType};
 use super::geom::{self, ChevronSize, Poly};
@@ -56,6 +57,7 @@ fn bar(color: Hsla, inset: f32, bottom: f32, h: f32) -> Div {
 struct Interact {
     id: ElementId,
     disabled: bool,
+    click_only: bool,
     force: Force,
     focus: Option<FocusHandle>,
     tab_stop: bool,
@@ -71,6 +73,7 @@ impl Interact {
         Interact {
             id,
             disabled: false,
+            click_only: false,
             force: Force::None,
             focus: None,
             tab_stop: true,
@@ -149,20 +152,18 @@ impl Interact {
                     .active(move |s| s.bg(press));
             }
             if let Some(f) = self.on_click {
-                let f_key = f.clone();
-                s = s.on_click(move |e, w, cx| f(e, w, cx)).on_key_down(
-                    move |e: &KeyDownEvent, w, cx| {
-                        // Enter는 승인·삭제·저장을 하지 않는다(N5-R1-03/04, spec-states). Space만 동작.
-                        if e.keystroke.key == "space"
-                            && !e.keystroke.modifiers.control
-                            && !e.keystroke.modifiers.alt
-                            && !e.keystroke.modifiers.platform
-                        {
-                            cx.stop_propagation();
-                            f_key(&ClickEvent::default(), w, cx);
-                        }
-                    },
-                );
+                let click_only = self.click_only;
+                s = s.on_click(move |e, w, cx| {
+                    // GPUI 0.3은 포커스된 on_click 요소에 Enter·Space로 ClickEvent::Keyboard를 합성한다.
+                    // Enter는 승인·삭제·저장을 포함해 모든 HUD 버튼에서 실행하지 않는다(N5-R1-03/04, spec-states).
+                    // `click_only` 버튼(승인·거부·삭제)은 Space로도 실행되지 않는다(포인터 클릭만 허용).
+                    match e {
+                        ClickEvent::Keyboard(_) if click_only => return,
+                        ClickEvent::Keyboard(k) if k.button == KeyboardButton::Enter => return,
+                        _ => {}
+                    }
+                    f(e, w, cx);
+                });
             }
         }
         s
@@ -265,6 +266,11 @@ impl HudButton {
     }
     pub fn small(mut self) -> Self {
         self.small = true;
+        self
+    }
+    /// 포인터 클릭으로만 동작한다(Enter·Space 키 활성화 차단, N5-R1-03).
+    pub fn click_only(mut self) -> Self {
+        self.ia.click_only = true;
         self
     }
     interact_setters!();
@@ -446,6 +452,7 @@ impl RenderOnce for HudTab {
     fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let t = self.theme;
         let border = if self.on { t.ink } else { t.ink_soft };
+        let ko_aria = self.ko.clone();
         let base = div()
             .flex_none()
             .w(px(self.width))
@@ -464,6 +471,9 @@ impl RenderOnce for HudTab {
         let mut ia = self.ia;
         if ia.on_click.is_some() || ia.focus.is_some() {
             ia.role = Some(Role::Tab);
+            if ia.aria_label.is_none() {
+                ia.aria_label = Some(ko_aria);
+            }
         }
         ia.apply(base, border, t.ink, t, 3.0, window)
     }
@@ -534,6 +544,8 @@ pub struct HudField {
     force: Force,
     multiline: bool,
     code: bool,
+    accessibility_id: Option<SharedString>,
+    aria_label: Option<SharedString>,
     theme: HudTheme,
 }
 
@@ -549,6 +561,8 @@ impl HudField {
             force: Force::None,
             multiline: false,
             code: false,
+            accessibility_id: None,
+            aria_label: None,
             theme: HudTheme::normal(),
         }
     }
@@ -582,6 +596,14 @@ impl HudField {
         self.code = true;
         self
     }
+    pub fn accessibility_id(mut self, id: impl Into<SharedString>) -> Self {
+        self.accessibility_id = Some(id.into());
+        self
+    }
+    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.aria_label = Some(label.into());
+        self
+    }
     pub fn theme(mut self, t: HudTheme) -> Self {
         self.theme = t;
         self
@@ -601,7 +623,7 @@ impl RenderOnce for HudField {
         };
         let hover = if self.bad { t.danger } else { t.ink };
         let ring_color = if self.bad { t.danger } else { t.done };
-        let base = div()
+        let mut base = div()
             .id(self.id)
             .relative()
             .flex()
@@ -616,8 +638,17 @@ impl RenderOnce for HudField {
             } else {
                 HudType::Body
             });
+        if self.accessibility_id.is_some() || self.aria_label.is_some() {
+            base = base.role(Role::Group);
+        }
+        if let Some(aid) = self.accessibility_id {
+            base = base.accessibility_id(aid);
+        }
+        if let Some(lbl) = self.aria_label {
+            base = base.aria_label(lbl);
+        }
         let base = if self.multiline {
-            base.items_start().min_h(px(84.)).py(px(dim::S2))
+            base.items_start().min_h(px(74.)).py(px(6.))
         } else {
             base.items_center().h(px(40.))
         };
@@ -897,4 +928,315 @@ pub fn retry_stripes(lit: usize, total: usize, t: &HudTheme) -> Div {
                 .hud_type(HudType::EnMicro)
                 .child(format!("RETRIES LEFT {lit}")),
         )
+}
+
+// ───── HUD 대화상자 틀 (`HudDialogFrame`, N10c) ─────
+
+/// HUD 모달 대화상자 틀(Spec·GPUI `HudDialogFrame`).
+/// 뒤 막(`--hud-scrim`) 위에 가운데 배치되고, 머리(국문 28/32 + 영문 16/18 + 선택 경고 사선), 본문, 하단 버튼 열로 구성된다.
+#[derive(IntoElement)]
+pub struct HudDialogFrame {
+    id: ElementId,
+    title_ko: SharedString,
+    title_en: SharedString,
+    aria_label: SharedString,
+    width: f32,
+    with_hazard: bool,
+    body: AnyElement,
+    actions: Vec<AnyElement>,
+    theme: HudTheme,
+}
+
+impl HudDialogFrame {
+    pub fn new(
+        id: impl Into<ElementId>,
+        title_ko: impl Into<SharedString>,
+        title_en: impl Into<SharedString>,
+        width: f32,
+        body: impl IntoElement,
+    ) -> Self {
+        let title_ko = title_ko.into();
+        let aria_label = title_ko.clone();
+        HudDialogFrame {
+            id: id.into(),
+            title_ko,
+            title_en: title_en.into(),
+            aria_label,
+            width,
+            with_hazard: false,
+            body: body.into_any_element(),
+            actions: Vec::new(),
+            theme: HudTheme::normal(),
+        }
+    }
+
+    pub fn hazard(mut self, v: bool) -> Self {
+        self.with_hazard = v;
+        self
+    }
+
+    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.aria_label = label.into();
+        self
+    }
+
+    pub fn actions(mut self, actions: Vec<AnyElement>) -> Self {
+        self.actions = actions;
+        self
+    }
+
+    pub fn theme(mut self, t: HudTheme) -> Self {
+        self.theme = t;
+        self
+    }
+}
+
+impl RenderOnce for HudDialogFrame {
+    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let t = self.theme;
+        let vp = window.viewport_size();
+        let max_w = (vp.width.as_f32() - dim::S4 * 2.0).max(320.0);
+        let max_h = (vp.height.as_f32() - dim::S2 * 2.0).max(240.0);
+        let dialog_w = self.width.min(max_w);
+
+        let head = div()
+            .flex_none()
+            .flex()
+            .items_stretch()
+            .border_b_2()
+            .border_color(t.ink)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .py(px(10.))
+                    .pl(px(dim::S4))
+                    .pr(px(dim::S2))
+                    .child(
+                        div()
+                            .text_color(t.ink)
+                            .hud_type(HudType::Title)
+                            .child(self.title_ko),
+                    )
+                    .child(
+                        div()
+                            .mt(px(3.))
+                            .text_color(t.ink_soft)
+                            .hud_type(HudType::En)
+                            .child(self.title_en),
+                    ),
+            )
+            .child(if self.with_hazard {
+                div()
+                    .w(px(48.))
+                    .flex_none()
+                    .flex()
+                    .items_stretch()
+                    .py(px(10.))
+                    .pl(px(10.))
+                    .pr(px(dim::S4))
+                    .child(hazard(7.0, 14.0, t.danger).w(px(22.)).h_full())
+            } else {
+                div().w(px(48.)).flex_none()
+            });
+
+        let body_wrap = div()
+            .id((self.id.clone(), "body"))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(dim::S4))
+                    .py(px(dim::S3))
+                    .child(self.body),
+            )
+            .overflow_y_scrollbar();
+
+        let footer = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(dim::S3))
+            .pt(px(dim::S2))
+            .px(px(dim::S4))
+            .pb(px(dim::S3))
+            .children(self.actions);
+
+        let dialog = div()
+            .id(self.id)
+            .role(Role::Dialog)
+            .aria_label(self.aria_label)
+            .w(px(dialog_w))
+            .max_h(px(max_h))
+            .flex()
+            .flex_col()
+            .bg(t.ground)
+            .text_color(t.ink)
+            .border_2()
+            .border_color(t.ink)
+            .rounded(px(dim::RADIUS))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(head)
+            .child(body_wrap)
+            .child(footer);
+
+        // 뒤 막(`--hud-scrim`): 뒤 창 클릭이 새어 나가지 않게 차단한다.
+        div()
+            .absolute()
+            .inset_0()
+            .bg(t.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(dim::S3))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(dialog)
+    }
+}
+
+// ───── HUD 앱 안 알림 (`HudNotice`, UC-06) ─────
+
+/// UC-06 알림 색 톤: 성공 민트 바, 놓침 앰버 바, 오류 빨강 사선 바.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeTone {
+    Success,
+    Missed,
+    Error,
+}
+
+#[derive(IntoElement)]
+pub struct HudNotice {
+    id: ElementId,
+    close_id: SharedString,
+    title_ko: SharedString,
+    title_en: SharedString,
+    body: SharedString,
+    tone: NoticeTone,
+    on_close: Option<ClickFn>,
+    theme: HudTheme,
+}
+
+impl HudNotice {
+    pub fn new(
+        id: impl Into<ElementId>,
+        close_id: impl Into<SharedString>,
+        title_ko: impl Into<SharedString>,
+        title_en: impl Into<SharedString>,
+        body: impl Into<SharedString>,
+        tone: NoticeTone,
+    ) -> Self {
+        HudNotice {
+            id: id.into(),
+            close_id: close_id.into(),
+            title_ko: title_ko.into(),
+            title_en: title_en.into(),
+            body: body.into(),
+            tone,
+            on_close: None,
+            theme: HudTheme::normal(),
+        }
+    }
+
+    pub fn on_close(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.on_close = Some(Rc::new(f));
+        self
+    }
+
+    pub fn theme(mut self, t: HudTheme) -> Self {
+        self.theme = t;
+        self
+    }
+}
+
+impl RenderOnce for HudNotice {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let t = self.theme;
+        let bar_el: AnyElement = match self.tone {
+            NoticeTone::Success => bar(t.done, 6.0, 5.0, 6.0).into_any_element(),
+            NoticeTone::Missed => bar(t.amber, 6.0, 5.0, 6.0).into_any_element(),
+            NoticeTone::Error => div()
+                .absolute()
+                .left(px(6.))
+                .right(px(6.))
+                .bottom(px(5.))
+                .h(px(6.))
+                .child(hazard(7.0, 14.0, t.danger).size_full())
+                .into_any_element(),
+        };
+
+        let mut close_btn = div()
+            .id((self.id.clone(), "close"))
+            .role(Role::Button)
+            .accessibility_id(self.close_id)
+            .aria_label("알림 닫기")
+            .flex_none()
+            .px(px(4.))
+            .py(px(2.))
+            .cursor_pointer()
+            .text_color(t.ink_soft)
+            .hover(move |s| s.text_color(t.ink))
+            .hud_type(HudType::EnMicro)
+            .child("CLOSE");
+        if let Some(f) = self.on_close {
+            close_btn = close_btn.on_click(move |e, w, cx| f(e, w, cx));
+        }
+
+        div()
+            .id(self.id)
+            .relative()
+            .w_full()
+            .bg(t.ground)
+            .border_2()
+            .border_color(t.ink)
+            .rounded(px(dim::RADIUS))
+            .pt(px(10.))
+            .pr(px(dim::S3))
+            .pb(px(18.))
+            .pl(px(14.))
+            .flex()
+            .flex_col()
+            .gap(px(dim::S1))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .justify_between()
+                    .gap(px(dim::S3))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(dim::S2))
+                            .child(
+                                div()
+                                    .text_color(t.ink)
+                                    .hud_type(HudType::Sub)
+                                    .child(self.title_ko),
+                            )
+                            .child(
+                                div()
+                                    .text_color(t.ink_soft)
+                                    .hud_type(HudType::EnMicro)
+                                    .child(self.title_en),
+                            ),
+                    )
+                    .child(close_btn),
+            )
+            .child(
+                div()
+                    .text_color(t.ink)
+                    .hud_type(HudType::Ui)
+                    .child(self.body),
+            )
+            .child(bar_el)
+    }
 }

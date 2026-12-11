@@ -3,11 +3,14 @@
 use std::ops::Range;
 
 use jiff::Zoned;
-use seal_timer::model::{MAX_RETRIES, Outcome, Phase};
+use seal_timer::model::{Hash, MAX_RETRIES, Outcome, Phase};
 use seal_timer::schedule::{Schedule, next_due};
-use seal_timer::store::{HistoryEntry, Kind as HistoryKind, Timer};
+use seal_timer::scheduler::{self, Notice, NoticeKind};
+use seal_timer::store::{CommandSpec, HistoryEntry, Kind as HistoryKind, Timer};
 
 use super::super::model::{self, Done};
+use super::fonts::HudType;
+use super::parts::ChevronKind;
 
 /// 남은 시간 표기 단위(UC-14) 및 실행 중 경과(UC-08).
 pub const UNIT_MS: &str = "분 · 초";
@@ -494,6 +497,101 @@ pub fn should_auto_open_finished(
     !compact && cur_done != Done::No && prev_done == Done::No && dismissed != Some(id)
 }
 
+// ───── N10c 대화상자·팝업 순수 함수 ─────
+
+/// UC-05: SHA-256 64자 전문을 16자×2 + 줄바꿈 + 16자×2로 보기 좋게 줄바꿈한다(절단 없음).
+pub fn format_sha256_display(hash: &Hash) -> String {
+    let h = hash.0.as_str();
+    if h.len() == 64 && h.is_ascii() {
+        format!(
+            "{} {}\n{} {}",
+            &h[0..16],
+            &h[16..32],
+            &h[32..48],
+            &h[48..64]
+        )
+    } else {
+        h.to_string()
+    }
+}
+
+/// UC-05(F12): 승인 대화상자를 연 시점의 명령 스냅샷.
+/// 화면에 표시하는 64자 SHA-256과 `approve_now`에 넘기는 `Hash`가 반드시 같은 원천에서 나오도록 묶는다.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApproveSnapshot {
+    pub hash: Hash,
+    pub hash_display: String,
+}
+
+impl ApproveSnapshot {
+    pub fn from_spec(spec: &CommandSpec) -> Self {
+        let hash = spec.hash();
+        let hash_display = format_sha256_display(&hash);
+        ApproveSnapshot { hash, hash_display }
+    }
+}
+
+/// UC-03/04: `model::build_add`·`model::build_spec` 오류 문자열을 어느 필드에 붙일지 분류한다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormErrorField {
+    Title,
+    When,
+    Command,
+    Cwd,
+    Timeout,
+    General,
+}
+
+pub fn map_form_error(err: &str) -> FormErrorField {
+    if err.starts_with("제목") {
+        FormErrorField::Title
+    } else if err.starts_with("시간:") || err.starts_with("간격:") || err.starts_with("시각:")
+    {
+        FormErrorField::When
+    } else if err.starts_with("명령") {
+        FormErrorField::Command
+    } else if err.starts_with("작업 폴더:") {
+        FormErrorField::Cwd
+    } else if err.starts_with("타임아웃") {
+        FormErrorField::Timeout
+    } else {
+        FormErrorField::General
+    }
+}
+
+/// UC-10/11/11b: 발화·실패·결과 유실 팝업의 GIF·영문 부제·쉐브론 색·본문 글자 스타일 선택.
+/// `scheduler.rs`는 결과 유실(`LOST_BODY`)도 `NoticeKind::Failed`로 보내므로 `notice.body == LOST_BODY`로 분기한다(R2-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PopupMeta {
+    pub gif: &'static str,
+    pub subtitle: &'static str,
+    pub chevron: ChevronKind,
+    pub body_type: HudType,
+}
+
+pub fn popup_meta(notice: &Notice) -> PopupMeta {
+    match notice.kind {
+        NoticeKind::Failed if notice.body == scheduler::LOST_BODY => PopupMeta {
+            gif: "failed",
+            subtitle: "PAUSED · LOST",
+            chevron: ChevronKind::Fail,
+            body_type: HudType::Ui,
+        },
+        NoticeKind::Failed => PopupMeta {
+            gif: "failed",
+            subtitle: "PAUSED · FAILED",
+            chevron: ChevronKind::Fail,
+            body_type: HudType::Ui,
+        },
+        NoticeKind::Fired | NoticeKind::Missed => PopupMeta {
+            gif: "fired",
+            subtitle: "FIRED",
+            chevron: ChevronKind::Done,
+            body_type: HudType::Body,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -827,5 +925,187 @@ mod tests {
             None,
             true
         ));
+    }
+
+    #[test]
+    fn approve_snapshot_hash_matches_displayed_sha256() {
+        let spec = CommandSpec {
+            command: "echo ok\nexit /b 0".into(),
+            cwd: Some("C:\\ops".into()),
+            timeout_secs: 600,
+        };
+        let snap = ApproveSnapshot::from_spec(&spec);
+        assert_eq!(snap.hash, spec.hash());
+        assert_eq!(snap.hash.0.len(), 64);
+        // 표시 문자열에서 공백·줄바꿈을 빼면 approve_now에 넘기는 SHA-256 64자 전문과 완전히 같다.
+        let compact: String = snap
+            .hash_display
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert_eq!(compact, snap.hash.0);
+        assert_eq!(snap.hash_display.lines().count(), 2);
+        // 명령·cwd·타임아웃 중 하나라도 바뀌면 표시 해시도 달라진다(F12/F15).
+        let mut changed = spec.clone();
+        changed.timeout_secs = 60;
+        assert_ne!(
+            ApproveSnapshot::from_spec(&changed).hash_display,
+            snap.hash_display
+        );
+    }
+
+    #[test]
+    fn hidden_char_ranges_match_model_visible_exactly() {
+        let samples = [
+            "echo hi",
+            "line1\nline2\nline3",
+            "echo \u{200B}zero\u{202E}bidi\t\r\x1b[31m한글\\u{200B}literal",
+            "\u{2066}\u{2069}\u{FEFF}\u{061C}\u{0000}\u{0085}",
+        ];
+        for s in samples {
+            let (vis, ranges) = visible_with_hidden_ranges(s);
+            assert_eq!(vis, model::visible(s), "원문 전체 치환 동등성: {s:?}");
+            // 범위는 단조 증가·비중첩이며 각 슬라이스는 반드시 \u{XXXX} 형식.
+            let mut prev_end = 0;
+            for r in &ranges {
+                assert!(r.start >= prev_end && r.start < r.end);
+                let slice = &vis[r.clone()];
+                assert!(
+                    slice.starts_with("\\u{") && slice.ends_with('}'),
+                    "unexpected range slice: {slice}"
+                );
+                prev_end = r.end;
+            }
+        }
+        // 리터럴 문자열 "\u{200B}"는 실제 숨은 문자가 아니므로 오탐 하이라이트가 없어야 한다.
+        let (lit_vis, lit_ranges) = visible_with_hidden_ranges(r"echo \u{200B}");
+        assert_eq!(lit_vis, r"echo \u{200B}");
+        assert!(lit_ranges.is_empty());
+    }
+
+    #[test]
+    fn form_error_mapping_covers_all_model_errors() {
+        use super::super::super::model::{AddInput, Kind, build_add, build_spec};
+
+        let base = |kind: Kind| AddInput {
+            title: "제목",
+            kind,
+            when: "5m",
+            days: vec![],
+            command: "",
+            cwd: "",
+            timeout: "",
+        };
+
+        let mut e_title = base(Kind::Interval);
+        e_title.title = "  ";
+        assert_eq!(
+            map_form_error(&build_add(&e_title).unwrap_err()),
+            FormErrorField::Title
+        );
+
+        let mut e_ctrl = base(Kind::Interval);
+        e_ctrl.title = "bad\x07title";
+        assert_eq!(
+            map_form_error(&build_add(&e_ctrl).unwrap_err()),
+            FormErrorField::Title
+        );
+
+        let mut e_cd = base(Kind::Countdown);
+        e_cd.when = "0s";
+        assert_eq!(
+            map_form_error(&build_add(&e_cd).unwrap_err()),
+            FormErrorField::When
+        );
+
+        let mut e_iv = base(Kind::Interval);
+        e_iv.when = "nope";
+        assert_eq!(
+            map_form_error(&build_add(&e_iv).unwrap_err()),
+            FormErrorField::When
+        );
+
+        let mut e_al = base(Kind::Alarm);
+        e_al.when = "7시반";
+        assert_eq!(
+            map_form_error(&build_add(&e_al).unwrap_err()),
+            FormErrorField::When
+        );
+
+        assert_eq!(
+            map_form_error(&build_spec("  ", "", "", 60).unwrap_err()),
+            FormErrorField::Command
+        );
+        assert_eq!(
+            map_form_error(&build_spec(&"x".repeat(8001), "", "", 60).unwrap_err()),
+            FormErrorField::Command
+        );
+        assert_eq!(
+            map_form_error(&build_spec("echo", "Z:/없는/경로/n10c", "", 60).unwrap_err()),
+            FormErrorField::Cwd
+        );
+        assert_eq!(
+            map_form_error(&build_spec("echo", "", "11m", 60).unwrap_err()),
+            FormErrorField::Timeout
+        );
+        assert_eq!(
+            map_form_error(&build_spec("echo", "", "abc", 60).unwrap_err()),
+            FormErrorField::Timeout
+        );
+
+        let mut e_no_cmd = base(Kind::Countdown);
+        e_no_cmd.timeout = "30s";
+        assert_eq!(
+            map_form_error(&build_add(&e_no_cmd).unwrap_err()),
+            FormErrorField::General
+        );
+    }
+
+    #[test]
+    fn popup_meta_branches_on_fired_failed_and_lost_body() {
+        let fired = Notice {
+            title: "아침알림".into(),
+            body: scheduler::FIRED_BODY.into(),
+            kind: NoticeKind::Fired,
+        };
+        assert_eq!(
+            popup_meta(&fired),
+            PopupMeta {
+                gif: "fired",
+                subtitle: "FIRED",
+                chevron: ChevronKind::Done,
+                body_type: HudType::Body,
+            }
+        );
+
+        let failed = Notice {
+            title: "백업".into(),
+            body: scheduler::FAILED_BODY.into(),
+            kind: NoticeKind::Failed,
+        };
+        assert_eq!(
+            popup_meta(&failed),
+            PopupMeta {
+                gif: "failed",
+                subtitle: "PAUSED · FAILED",
+                chevron: ChevronKind::Fail,
+                body_type: HudType::Ui,
+            }
+        );
+
+        let lost = Notice {
+            title: "상태확인".into(),
+            body: scheduler::LOST_BODY.into(),
+            kind: NoticeKind::Failed,
+        };
+        assert_eq!(
+            popup_meta(&lost),
+            PopupMeta {
+                gif: "failed",
+                subtitle: "PAUSED · LOST",
+                chevron: ChevronKind::Fail,
+                body_type: HudType::Ui,
+            }
+        );
     }
 }
