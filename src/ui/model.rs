@@ -38,7 +38,7 @@ pub fn phase_ko(p: Phase) -> String {
 }
 
 /// 단발 타이머 완료(F14) 표시. `missed`는 실행 결과 없이 회차가 소비된 경우(F22).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Done {
     No,
     Completed,

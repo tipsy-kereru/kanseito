@@ -1,14 +1,18 @@
-//! 메인 창(목록·폼·승인·이력)과 발화 팝업. 저장소는 0.5초마다 다시 읽는다(결정 15: IPC 없음).
+//! 메인 창(N10b HUD: 헤더·목록·상세·이력·완료 보드·축소 창)과 기존 대화상자·발화 팝업(N10c 범위).
+//! 저장소는 창이 보이고 활성일 때만 0.5초마다 다시 읽고, 숨김·최소화·비활성 시 재읽기 notify와 모든 모션을 멈춘다.
 
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use futures::StreamExt;
 use futures::channel::mpsc::{Receiver, UnboundedReceiver};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, IntoElement, ObjectFit, ParentElement, Render,
-    SharedString, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, img, px, size,
+    AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, IntoElement, KeyDownEvent,
+    ObjectFit, ParentElement, Render, SharedString, Styled, Subscription, Task, TitlebarOptions,
+    Window, WindowBounds, WindowOptions, div, img, px, size,
 };
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_component::checkbox::Checkbox;
@@ -25,10 +29,19 @@ use seal_timer::model::Phase;
 use seal_timer::scheduler::{Notice, NoticeKind};
 use seal_timer::store::{CommandSpec, HistoryEntry, Store, Timer, Timers};
 
+use super::hud::debug_notify;
+use super::hud::fonts::{HudText, HudType};
+use super::hud::logic::{COMPACT_WIDTH, should_auto_open_finished};
+use super::hud::parts::{HudButton, hazard};
+use super::hud::theme::{HudTheme, dim};
+use super::hud::views::{
+    ActionFn, DetailView, FinishedView, HotFn, MainAction, NavKey, RowView, cwd_text, hud_gif,
+    key_nav, render_history, step_selection,
+};
 use super::model::{self, Done, Kind};
 
 const REFRESH: Duration = Duration::from_millis(500);
-/// 상세 패널에 보이는 최근 이력 수.
+/// 상세 이력 패널에 보이는 최근 이력 수.
 const HISTORY_SHOWN: usize = 30;
 
 /// 데이터 폴더·테마 폴더는 시작 시 한 번 정한다(렌더마다 env를 읽지 않음).
@@ -51,10 +64,9 @@ struct Snapshot {
     have_gif: [bool; 6],
 }
 
-fn snapshot(ctx: &Ctx, selected: Option<&str>) -> Snapshot {
+fn snapshot(ctx: &Ctx, history_for: Option<&str>) -> Snapshot {
     let timers = ctx.store.list(Timestamp::now()).map_err(|e| e.to_string());
-    // shortcut: 상세를 연 동안 history.jsonl 전체를 0.5초마다 읽는다. 이력이 수 MB가 되면 끝에서부터 읽기로.
-    let history = selected
+    let history = history_for
         .and_then(|id| {
             let all = ctx.store.history().ok()?;
             let mut v: Vec<_> = all.into_iter().filter(|e| e.timer == id).collect();
@@ -70,56 +82,236 @@ fn snapshot(ctx: &Ctx, selected: Option<&str>) -> Snapshot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewMode {
+    Hud,
+    History,
+    Finished,
+}
+
 pub struct Main {
     ctx: Ctx,
     timers: Timers,
     load_err: Option<String>,
     selected: Option<String>,
+    view_mode: ViewMode,
+    dismissed_finished: Option<String>,
+    prev_done: BTreeMap<String, Done>,
     history: Vec<HistoryEntry>,
     have_gif: [bool; 6],
-    now: Zoned,
+    compact: bool,
+    viewport_w: f32,
+    live: bool,
+    header_hot: bool,
+    rows: BTreeMap<String, Entity<RowView>>,
+    detail: Entity<DetailView>,
+    finished: Entity<FinishedView>,
+    root_focus: FocusHandle,
+    add_focus: FocusHandle,
+    empty_add_focus: FocusHandle,
+    quit_focus: FocusHandle,
+    hist_close_focus: FocusHandle,
+    on_action: ActionFn,
+    on_hot: HotFn,
+    poll_task: Option<Task<()>>,
+    _subs: Vec<Subscription>,
 }
 
 impl Main {
-    fn new(ctx: Ctx, cx: &mut Context<Self>) -> Self {
+    fn new(ctx: Ctx, hidden: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let weak = cx.weak_entity();
+        let on_action: ActionFn = Rc::new({
+            let weak = weak.clone();
+            move |act: MainAction, window: &mut Window, cx: &mut App| {
+                let _ = weak.update(cx, |m, cx| m.handle_action(act, window, cx));
+            }
+        });
+        let on_hot: HotFn = Rc::new({
+            let weak = weak.clone();
+            move |id: String, hot: bool, cx: &mut App| {
+                let weak = weak.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |m, cx| m.handle_hot(id, hot, cx));
+                });
+            }
+        });
+
+        let viewport_w = window.viewport_size().width.as_f32();
+        let compact = viewport_w > 0.0 && viewport_w < COMPACT_WIDTH;
+        let live = !hidden && is_window_live(window);
+
+        let detail = cx.new(|cx| {
+            DetailView::new(
+                ctx.store.dir().to_path_buf(),
+                live,
+                on_action.clone(),
+                on_hot.clone(),
+                cx,
+            )
+        });
+        let finished = cx.new(|cx| FinishedView::new(live, on_action.clone(), cx));
+
+        let root_focus = cx.focus_handle().tab_stop(false);
+        let subs = vec![
+            cx.observe_window_activation(window, |m, w, cx| m.sync_live(w, cx)),
+            cx.observe_window_visibility(window, |m, _vis, w, cx| m.sync_live(w, cx)),
+            cx.observe_window_bounds(window, |m, w, cx| m.sync_viewport(w, cx)),
+        ];
+
         let s = snapshot(&ctx, None);
         let mut m = Main {
             ctx,
             timers: Timers::new(),
             load_err: None,
             selected: None,
+            view_mode: ViewMode::Hud,
+            dismissed_finished: None,
+            prev_done: BTreeMap::new(),
             history: Vec::new(),
             have_gif: s.have_gif,
-            now: Zoned::now(),
+            compact,
+            viewport_w: if viewport_w > 0.0 { viewport_w } else { 1100.0 },
+            live,
+            header_hot: false,
+            rows: BTreeMap::new(),
+            detail,
+            finished,
+            root_focus,
+            add_focus: cx.focus_handle().tab_stop(true),
+            empty_add_focus: cx.focus_handle().tab_stop(true),
+            quit_focus: cx.focus_handle().tab_stop(true),
+            hist_close_focus: cx.focus_handle().tab_stop(true),
+            on_action,
+            on_hot,
+            poll_task: None,
+            _subs: subs,
         };
-        m.apply(s);
-        cx.spawn(async move |this, cx| {
+        m.apply(s, cx);
+        debug_notify::mark("init", m.live);
+        if m.live {
+            m.start_poll_loop(cx);
+        }
+        if !hidden {
+            m.root_focus.focus(window, cx);
+        }
+        m
+    }
+
+    fn sync_viewport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let w = window.viewport_size().width.as_f32();
+        if w <= 0.0 {
+            return;
+        }
+        let compact = w < COMPACT_WIDTH;
+        let width_changed = (self.viewport_w - w).abs() > 2.0;
+        let mode_changed = self.compact != compact;
+        if !width_changed && !mode_changed {
+            return;
+        }
+        self.viewport_w = w;
+        self.compact = compact;
+        if !compact {
+            let det_w = (w - 436.0).max(624.0);
+            self.detail.update(cx, |d, cx| d.set_width(det_w, cx));
+        }
+        if compact || mode_changed {
+            self.sync_children(false, cx);
+        }
+        if mode_changed {
+            debug_notify::inc_main();
+            cx.notify();
+        }
+    }
+
+    fn sync_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let live = is_window_live(window);
+        self.set_live(live, cx);
+    }
+
+    /// 숨김·최소화·비활성 시 0.5초 재읽기와 모든 하위 Entity 모션 타이머를 즉시 정지한다.
+    /// 다시 보이면 현재 상태를 바로 읽고 그린다(지난 애니메이션 재생 없음).
+    pub fn set_live(&mut self, live: bool, cx: &mut Context<Self>) {
+        if self.live == live {
+            return;
+        }
+        self.live = live;
+        debug_notify::mark(if live { "resume" } else { "pause" }, live);
+        if !live {
+            self.poll_task = None;
+            for r in self.rows.values() {
+                r.update(cx, |r, cx| r.set_live(false, cx));
+            }
+            self.detail.update(cx, |d, cx| d.set_live(false, cx));
+            self.finished.update(cx, |f, cx| f.set_live(false, cx));
+            return;
+        }
+        // 다시 보임: 즉시 최신 저장소를 읽고 하위 Entity를 현재 상태로 깨운다.
+        let hist_id = (self.view_mode == ViewMode::History)
+            .then(|| self.selected.clone())
+            .flatten();
+        let s = snapshot(&self.ctx, hist_id.as_deref());
+        self.apply(s, cx);
+        for r in self.rows.values() {
+            r.update(cx, |r, cx| r.set_live(true, cx));
+        }
+        self.detail.update(cx, |d, cx| d.set_live(true, cx));
+        self.finished.update(cx, |f, cx| f.set_live(true, cx));
+        self.start_poll_loop(cx);
+        debug_notify::inc_main();
+        cx.notify();
+    }
+
+    fn start_poll_loop(&mut self, cx: &mut Context<Self>) {
+        if !self.live {
+            self.poll_task = None;
+            return;
+        }
+        self.poll_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(REFRESH).await;
-                let Ok((ctx, sel)) = this.read_with(cx, |m, _| (m.ctx.clone(), m.selected.clone()))
-                else {
+                let Ok((live, ctx, hist_id)) = this.read_with(cx, |m, _| {
+                    let h = (m.view_mode == ViewMode::History)
+                        .then(|| m.selected.clone())
+                        .flatten();
+                    (m.live, m.ctx.clone(), h)
+                }) else {
                     break;
                 };
+                if !live {
+                    break;
+                }
+                debug_notify::inc_poll();
                 let s = cx
-                    .background_spawn(async move { snapshot(&ctx, sel.as_deref()) })
+                    .background_spawn(async move { snapshot(&ctx, hist_id.as_deref()) })
                     .await;
                 if this
                     .update(cx, |m, cx| {
-                        m.apply(s);
-                        cx.notify();
+                        if !m.live {
+                            return;
+                        }
+                        if m.apply(s, cx) {
+                            debug_notify::inc_main();
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
                     break;
                 }
             }
-        })
-        .detach();
-        m
+        }));
     }
 
-    fn apply(&mut self, s: Snapshot) {
-        self.now = Zoned::now();
+    /// 스냅샷을 반영하고 `Main` 자체가 다시 그려야 하는지 돌려준다.
+    /// 개별 행과 상세 HUD는 각자 Entity에서만 갱신한다.
+    fn apply(&mut self, s: Snapshot, cx: &mut Context<Self>) -> bool {
+        let mut main_dirty = false;
+        let old_keys: Vec<String> = self.timers.keys().cloned().collect();
+        let old_pending = self.pending_count();
+        let old_empty = self.timers.is_empty();
+        let old_err = self.load_err.clone();
+        let old_have_gif = self.have_gif;
+
         match s.timers {
             Ok(t) => {
                 self.timers = t;
@@ -127,29 +319,353 @@ impl Main {
             }
             Err(e) => self.load_err = Some(e),
         }
+        self.have_gif = s.have_gif;
+
+        let new_keys: Vec<String> = self.timers.keys().cloned().collect();
+        if old_keys != new_keys
+            || old_pending != self.pending_count()
+            || old_empty != self.timers.is_empty()
+            || old_err != self.load_err
+            || (self.timers.is_empty() && old_have_gif != self.have_gif)
+        {
+            main_dirty = true;
+        }
+
+        // 선택 보정: 삭제됐거나 비어 있으면 첫 번째 타이머로.
+        let prev_sel = self.selected.clone();
         if self
             .selected
             .as_ref()
-            .is_some_and(|id| !self.timers.contains_key(id))
+            .is_none_or(|id| !self.timers.contains_key(id))
         {
-            self.selected = None;
+            self.selected = self.timers.keys().next().cloned();
+            if self.selected.is_none() {
+                self.view_mode = ViewMode::Hud;
+            }
         }
-        self.history = s.history;
-        self.have_gif = s.have_gif;
+        if prev_sel != self.selected {
+            self.dismissed_finished = None;
+            main_dirty = true;
+        }
+
+        // 이력 패널이 열려 있고 내용이 바뀌었을 때만 Main 갱신.
+        if self.view_mode == ViewMode::History && self.history != s.history {
+            self.history = s.history;
+            main_dirty = true;
+        } else if self.view_mode != ViewMode::History && !self.history.is_empty() {
+            self.history.clear();
+        }
+
+        // 선택된 타이머가 방금 단발 완료로 바뀌었을 때만 와이드에서 완료 보드로 자동 진입한다(Esc로 닫은 뒤 0.5초 폴 재진입 방지, N10b-R1-2).
+        let now = Zoned::now();
+        let cur_done_map: BTreeMap<String, Done> = self
+            .timers
+            .iter()
+            .map(|(id, t)| (id.clone(), model::done(t, &now)))
+            .collect();
+        if let Some(ref dis_id) = self.dismissed_finished
+            && cur_done_map.get(dis_id).copied().unwrap_or(Done::No) == Done::No
+        {
+            self.dismissed_finished = None;
+        }
+        let mut replay_finished = false;
+        if self.view_mode == ViewMode::Hud {
+            let cur_done = self
+                .selected
+                .as_deref()
+                .and_then(|id| cur_done_map.get(id).copied())
+                .unwrap_or(Done::No);
+            let prev_done = self
+                .selected
+                .as_deref()
+                .and_then(|id| self.prev_done.get(id).copied())
+                .unwrap_or(Done::No);
+            if should_auto_open_finished(
+                self.selected.as_deref(),
+                cur_done,
+                prev_done,
+                self.dismissed_finished.as_deref(),
+                self.compact,
+            ) {
+                self.view_mode = ViewMode::Finished;
+                replay_finished = true;
+                main_dirty = true;
+            }
+        } else if self.view_mode == ViewMode::Finished
+            && self
+                .selected
+                .as_deref()
+                .is_none_or(|id| cur_done_map.get(id).copied().unwrap_or(Done::No) == Done::No)
+        {
+            self.view_mode = ViewMode::Hud;
+            main_dirty = true;
+        }
+        self.prev_done = cur_done_map;
+
+        // 행 Entity 맵 동기화(제거된 id 삭제, 새 id 생성, 기존 id 갱신).
+        self.rows.retain(|k, _| self.timers.contains_key(k));
+        self.sync_children(replay_finished, cx);
+
+        // 헤더 선 hot 상태 동기화.
+        let want_hot = self
+            .selected
+            .as_deref()
+            .and_then(|id| self.rows.get(id))
+            .is_some_and(|r| r.read(cx).is_hot());
+        if self.header_hot != want_hot {
+            self.header_hot = want_hot;
+            main_dirty = true;
+        }
+        main_dirty
+    }
+
+    fn sync_children(&mut self, replay_finished: bool, cx: &mut Context<Self>) {
+        let store_dir = self.ctx.store.dir().to_path_buf();
+        let theme_dir = self.ctx.theme.clone();
+        let have_gif = self.have_gif;
+        let selected = self.selected.clone();
+        let compact = self.compact;
+        let vw = self.viewport_w;
+        let live = self.live;
+
+        for (id, timer) in &self.timers {
+            let is_sel = selected.as_deref() == Some(id.as_str());
+            if let Some(row) = self.rows.get(id) {
+                row.update(cx, |r, cx| {
+                    r.sync_data(timer, &have_gif, is_sel, compact, vw, cx);
+                });
+            } else {
+                let id_c = id.clone();
+                let t_c = timer.clone();
+                let s_dir = store_dir.clone();
+                let th_dir = theme_dir.clone();
+                let on_a = self.on_action.clone();
+                let on_h = self.on_hot.clone();
+                let row = cx.new(move |cx| {
+                    RowView::new(
+                        id_c, t_c, s_dir, th_dir, have_gif, is_sel, compact, vw, live, on_a, on_h,
+                        cx,
+                    )
+                });
+                self.rows.insert(id.clone(), row);
+            }
+        }
+
+        let sel_pair = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.timers.get(id).map(|t| (id.clone(), t.clone())));
+        let det_w = (vw - 436.0).max(624.0);
+        self.detail.update(cx, |d, cx| {
+            d.set_width(det_w, cx);
+            d.sync_timer(sel_pair, cx);
+        });
+
+        if self.view_mode == ViewMode::Finished {
+            let now = Zoned::now();
+            let mut completed = Vec::new();
+            let mut missed = Vec::new();
+            for (id, t) in &self.timers {
+                match model::done(t, &now) {
+                    Done::Completed => completed.push((id.clone(), t.clone())),
+                    Done::Missed => missed.push((id.clone(), t.clone())),
+                    Done::No => {}
+                }
+            }
+            let sel = self.selected.clone().unwrap_or_default();
+            self.finished.update(cx, |f, cx| {
+                f.sync(completed, missed, sel, compact, replay_finished, cx);
+            });
+        }
     }
 
     /// 저장소를 바꾼 직후 바로 다시 읽는다(다음 박자를 기다리지 않음).
     fn reload(&mut self, cx: &mut Context<Self>) {
-        let s = snapshot(&self.ctx, self.selected.as_deref());
-        self.apply(s);
+        let hist_id = (self.view_mode == ViewMode::History)
+            .then(|| self.selected.clone())
+            .flatten();
+        let s = snapshot(&self.ctx, hist_id.as_deref());
+        self.apply(s, cx);
+        debug_notify::inc_main();
         cx.notify();
     }
 
-    fn gif(&self, key: &str, name: &'static str, side: f32, cx: &App) -> AnyElement {
-        gif_element(&self.ctx, &self.have_gif, key, name, side, cx)
+    fn pending_count(&self) -> usize {
+        self.timers
+            .values()
+            .filter(|t| t.state.phase == Phase::Pending)
+            .count()
     }
 
-    // ───── 동작 ─────
+    fn handle_hot(&mut self, id: String, hot: bool, cx: &mut Context<Self>) {
+        if self.selected.as_deref() == Some(id.as_str()) && self.header_hot != hot {
+            self.header_hot = hot;
+            debug_notify::inc_main();
+            cx.notify();
+        }
+    }
+
+    fn select_timer(
+        &mut self,
+        id: String,
+        focus_row: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.timers.contains_key(&id) {
+            return;
+        }
+        let now = Zoned::now();
+        let is_done = self
+            .timers
+            .get(&id)
+            .is_some_and(|t| model::done(t, &now) != Done::No);
+        let was_finished = self.view_mode == ViewMode::Finished;
+        let same = self.selected.as_deref() == Some(id.as_str());
+
+        self.selected = Some(id.clone());
+        self.dismissed_finished = None;
+        let mut replay = false;
+        if self.view_mode == ViewMode::History {
+            // 이력 보기 중 다른 행을 고르면 그 타이머의 이력을 즉시 로드한다.
+            let s = snapshot(&self.ctx, Some(&id));
+            self.history = s.history;
+        } else if is_done {
+            if !was_finished {
+                self.view_mode = ViewMode::Finished;
+                replay = true;
+            }
+        } else if was_finished {
+            self.view_mode = ViewMode::Hud;
+        }
+
+        if !same || replay || was_finished != (self.view_mode == ViewMode::Finished) {
+            self.sync_children(replay, cx);
+            let want_hot = self.rows.get(&id).is_some_and(|r| r.read(cx).is_hot());
+            self.header_hot = want_hot;
+            debug_notify::inc_main();
+            cx.notify();
+        }
+        // 축소 창에서 완료 보드가 목록을 대체할 때는 언마운트된 행이 아니라 뒤로 버튼으로 포커스를 옮긴다(N10b-R1-2).
+        if self.compact && self.view_mode == ViewMode::Finished {
+            let fh = self.finished.read(cx).back_focus().clone();
+            fh.focus(window, cx);
+        } else if focus_row {
+            if let Some(row) = self.rows.get(&id) {
+                let fh = row.read(cx).focus_handle().clone();
+                fh.focus(window, cx);
+            }
+        } else if self.view_mode == ViewMode::Finished {
+            self.root_focus.focus(window, cx);
+        }
+    }
+
+    fn handle_action(&mut self, act: MainAction, window: &mut Window, cx: &mut Context<Self>) {
+        match act {
+            MainAction::Select(id) => self.select_timer(id, false, window, cx),
+            MainAction::Approve(id) => self.open_approve(id, window, cx),
+            MainAction::Edit(id) => {
+                if let Some(t) = self.timers.get(&id).cloned() {
+                    self.open_form(Some((id, t)), window, cx);
+                }
+            }
+            MainAction::ToggleHistory(id) => {
+                self.selected = Some(id.clone());
+                if self.view_mode == ViewMode::History {
+                    self.view_mode = self.default_mode_for(&id);
+                    self.history.clear();
+                    self.root_focus.focus(window, cx);
+                } else {
+                    self.view_mode = ViewMode::History;
+                    let s = snapshot(&self.ctx, Some(&id));
+                    self.history = s.history;
+                    self.hist_close_focus.focus(window, cx);
+                }
+                self.sync_children(self.view_mode == ViewMode::Finished, cx);
+                debug_notify::inc_main();
+                cx.notify();
+            }
+            MainAction::PauseOrResume(id) => self.pause_or_resume(&id, window, cx),
+            MainAction::Delete(id) => {
+                let (ctx, main) = (self.ctx.clone(), cx.entity());
+                confirm_delete(&ctx, &main, &id, false, window, cx);
+            }
+            MainAction::CloseSubView => {
+                if self.view_mode != ViewMode::Hud {
+                    if self.view_mode == ViewMode::Finished {
+                        self.dismissed_finished = self.selected.clone();
+                    }
+                    self.view_mode = ViewMode::Hud;
+                    self.history.clear();
+                    self.sync_children(false, cx);
+                    self.root_focus.focus(window, cx);
+                    debug_notify::inc_main();
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn default_mode_for(&self, id: &str) -> ViewMode {
+        if !self.compact
+            && self.dismissed_finished.as_deref() != Some(id)
+            && self
+                .timers
+                .get(id)
+                .is_some_and(|t| model::done(t, &Zoned::now()) != Done::No)
+        {
+            ViewMode::Finished
+        } else {
+            ViewMode::Hud
+        }
+    }
+
+    fn on_key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(nav) = key_nav(e) else {
+            return;
+        };
+        match nav {
+            NavKey::TabNext => {
+                cx.stop_propagation();
+                window.focus_next(cx);
+            }
+            NavKey::TabPrev => {
+                cx.stop_propagation();
+                window.focus_prev(cx);
+            }
+            NavKey::Up | NavKey::Down => {
+                let row_focused = self
+                    .rows
+                    .values()
+                    .any(|r| r.read(cx).focus_handle().is_focused(window));
+                if !row_focused {
+                    return;
+                }
+                let ids: Vec<String> = self.timers.keys().cloned().collect();
+                let delta = if nav == NavKey::Up { -1 } else { 1 };
+                if let Some(next_id) = step_selection(&ids, self.selected.as_deref(), delta) {
+                    cx.stop_propagation();
+                    self.select_timer(next_id, true, window, cx);
+                }
+            }
+            NavKey::Escape => {
+                if self.view_mode != ViewMode::Hud {
+                    cx.stop_propagation();
+                    if self.view_mode == ViewMode::Finished {
+                        self.dismissed_finished = self.selected.clone();
+                    }
+                    self.view_mode = ViewMode::Hud;
+                    self.history.clear();
+                    self.sync_children(false, cx);
+                    self.root_focus.focus(window, cx);
+                    debug_notify::inc_main();
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    // ───── 기존 N5 대화상자 (N10c 범위: 그대로 유지) ─────
 
     fn open_form(
         &mut self,
@@ -191,6 +707,7 @@ impl Main {
                                         w.close_dialog(cx);
                                         main.update(cx, |m, cx| {
                                             m.selected = Some(id);
+                                            m.view_mode = ViewMode::Hud;
                                             m.reload(cx);
                                         });
                                     }
@@ -279,232 +796,385 @@ impl Main {
         self.reload(cx);
     }
 
-    // ───── 그리기 ─────
+    // ───── 그리기 (N10b HUD) ─────
 
-    fn row(&self, id: &str, t: &Timer, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (muted, border) = (theme.muted_foreground, theme.border);
-        let selected = self.selected.as_deref() == Some(id);
-        let mut buttons = h_flex().gap_2().pt_1();
-        if t.state.phase == Phase::Pending {
-            let id2 = id.to_string();
-            buttons = buttons.child(
-                Button::new(format!("approve-{id}"))
-                    .primary()
-                    .label("승인…")
-                    .accessibility_id(format!("approve-{id}"))
-                    .on_click(cx.listener(move |m, _, w, cx| m.open_approve(id2.clone(), w, cx))),
-            );
-        }
-        let edit = (id.to_string(), t.clone());
-        buttons = buttons.child(
-            Button::new(format!("edit-{id}"))
-                .accessibility_id(format!("edit-{id}"))
-                .label("편집…")
-                .on_click(cx.listener(move |m, _, w, cx| m.open_form(Some(edit.clone()), w, cx))),
-        );
-        let id2 = id.to_string();
-        buttons = buttons.child(
-            Button::new(format!("history-{id}"))
-                .label(if selected { "이력 닫기" } else { "이력" })
-                .accessibility_id(format!("history-{id}"))
-                .on_click(cx.listener(move |m, _, _, cx| {
-                    m.selected = if m.selected.as_ref() == Some(&id2) {
-                        None
-                    } else {
-                        Some(id2.clone())
-                    };
-                    m.reload(cx);
-                })),
-        );
-        if t.state.phase != Phase::Pending {
-            let id2 = id.to_string();
-            let paused = matches!(t.state.phase, Phase::Paused(_));
-            buttons = buttons.child(
-                Button::new(format!("pause-{id}"))
-                    .accessibility_id(format!("pause-{id}"))
-                    .label(if paused { "재개" } else { "일시정지" })
-                    .on_click(cx.listener(move |m, _, w, cx| m.pause_or_resume(&id2, w, cx))),
-            );
-        }
-        let id2 = id.to_string();
-        let (ctx, main) = (self.ctx.clone(), cx.entity());
-        buttons = buttons.child(
-            Button::new(format!("rm-{id}"))
-                .accessibility_id(format!("rm-{id}"))
-                .danger()
-                .label("삭제…")
-                .on_click(move |_, w, cx| confirm_delete(&ctx, &main, &id2, false, w, cx)),
-        );
-
-        let status = match model::done(t, &self.now) {
-            Done::No => model::phase_ko(t.state.phase),
-            Done::Completed => "완료".into(),
-            Done::Missed => "완료(missed)".into(),
+    fn render_header(&self, t: &HudTheme, cx: &mut Context<Self>) -> Div {
+        let total = self.timers.len();
+        let pending = self.pending_count();
+        let count_text = if self.compact {
+            if pending > 0 {
+                format!("{total}개 · 승인 대기 {pending}")
+            } else {
+                format!("{total}개")
+            }
+        } else if pending > 0 {
+            format!("타이머 {total}개 · 승인 대기 {pending}개")
+        } else {
+            format!("타이머 {total}개")
         };
-        h_flex()
-            .id(SharedString::from(format!("row-{id}")))
+        let border = if self.header_hot { t.danger } else { t.ink };
+
+        div()
             .w_full()
-            .items_start()
-            .gap_3()
-            .p_3()
-            .border_b_1()
+            .h(px(56.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(if self.compact { 10. } else { dim::S3 }))
+            .px(px(dim::S4))
+            .border_b_2()
             .border_color(border)
-            .when(selected, |d| d.bg(cx.theme().accent))
-            .child(self.gif(id, model::gif_name(t), 72., cx))
             .child(
-                v_flex()
+                div()
                     .flex_1()
                     .min_w_0()
-                    .gap_1()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(10.))
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(t.title.clone()),
-                            )
-                            .child(badge(status, cx)),
+                        div()
+                            .text_color(t.ink)
+                            .hud_type(HudType::Brand)
+                            .whitespace_nowrap()
+                            .child("SEAL-TIMER"),
                     )
-                    .child(div().text_sm().text_color(muted).child(format!(
-                        "{id} · {} · {}",
-                        model::describe(&t.schedule),
-                        model::next_text(t, &self.now)
-                    )))
-                    .children(
-                        t.command
-                            .as_ref()
-                            .map(|c| command_block(t, c, &self.ctx, &self.now, cx)),
-                    )
-                    .child(buttons),
+                    .child(
+                        div()
+                            .text_color(t.ink_soft)
+                            .hud_type(if self.compact {
+                                HudType::Caption
+                            } else {
+                                HudType::Ui
+                            })
+                            .whitespace_nowrap()
+                            .child(count_text),
+                    ),
+            )
+            .child(
+                HudButton::new("hdr-add", "추가…", "ADD")
+                    .small()
+                    .go()
+                    .theme(*t)
+                    .track_focus(&self.add_focus)
+                    .tab_stop(true)
+                    .accessibility_id("add")
+                    .on_click(cx.listener(|m, _, w, cx| m.open_form(None, w, cx))),
+            )
+            .child(
+                HudButton::new("hdr-quit", "종료", "QUIT")
+                    .small()
+                    .theme(*t)
+                    .track_focus(&self.quit_focus)
+                    .tab_stop(true)
+                    .accessibility_id("quit")
+                    .on_click(|_, _, cx| {
+                        debug_notify::mark("quit", false);
+                        cx.quit();
+                    }),
             )
     }
 
-    fn detail(&self, id: &str, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let title = self
-            .timers
-            .get(id)
-            .map_or(String::new(), |t| t.title.clone());
-        v_flex()
-            .w(px(400.))
-            .flex_none()
-            .h_full()
-            .border_l_1()
-            .border_color(cx.theme().border)
+    fn render_error_band(&self, err: &str, t: &HudTheme) -> Div {
+        div()
+            .mx(px(dim::S4))
+            .mt(px(dim::S4))
+            .px(px(14.))
+            .pl(px(10.))
+            .py(px(10.))
+            .border_2()
+            .border_color(t.danger)
+            .rounded(px(dim::RADIUS))
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .child(
+                hazard(7.0, 14.0, t.danger)
+                    .w(px(30.))
+                    .h(px(64.))
+                    .flex_none(),
+            )
             .child(
                 div()
-                    .p_3()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(format!("실행 이력 · {title} ({id})")),
-            )
-            .child(
-                v_flex()
-                    .id("history")
                     .flex_1()
-                    .overflow_y_scroll()
-                    .px_3()
-                    .gap_2()
-                    .when(self.history.is_empty(), |d| {
-                        d.child(div().text_sm().text_color(muted).child("이력 없음"))
-                    })
-                    .children(
-                        self.history
-                            .iter()
-                            .enumerate()
-                            .map(|(i, e)| history_entry(i, e, &self.now, cx)),
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(dim::S2))
+                            .child(
+                                div()
+                                    .text_color(t.ink)
+                                    .hud_type(HudType::Sub)
+                                    .child("저장소를 읽지 못함"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(t.ink_soft)
+                                    .hud_type(HudType::EnMicro)
+                                    .child("STORE READ FAILED"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_color(t.ink)
+                            .hud_type(HudType::Code)
+                            .child(err.to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_color(t.ink_soft)
+                            .hud_type(HudType::Note)
+                            .child("목록은 마지막으로 읽은 상태입니다. 0.5초마다 다시 읽습니다."),
                     ),
             )
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(t.ink_soft)
+                    .hud_type(HudType::EnMicro)
+                    .child("RETRY 0.5S"),
+            )
+    }
+
+    fn render_empty(&self, t: &HudTheme, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(dim::S4))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(520.))
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(18.))
+                    .child(
+                        div()
+                            .w_full()
+                            .border_2()
+                            .border_color(t.ink)
+                            .rounded(px(dim::RADIUS))
+                            .py(px(dim::S3))
+                            .pl(px(dim::S4))
+                            .pr(px(dim::S4))
+                            .child(
+                                div()
+                                    .text_color(t.ink)
+                                    .hud_type(HudType::Hero)
+                                    .child("타이머 없음"),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(dim::S1))
+                                    .text_color(t.ink_soft)
+                                    .hud_type(HudType::EnLg)
+                                    .child("NO TIMERS YET"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(dim::S5))
+                            .child(hud_gif(
+                                &self.ctx.theme,
+                                &self.have_gif,
+                                "empty",
+                                "idle",
+                                120.0,
+                                t,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(t.ink_soft)
+                                    .hud_type(HudType::Note)
+                                    .child(
+                                        "위 \"추가…\"로 카운트다운·반복·알람을 만들거나, 에이전트·터미널에서 CLI로 만드세요. \
+                                         명령이 달린 타이머는 이 창에서 승인해야 실행됩니다.",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .border_2()
+                            .border_color(t.ink_soft)
+                            .rounded(px(dim::RADIUS))
+                            .px(px(dim::S3))
+                            .py(px(dim::S2))
+                            .child(
+                                div()
+                                    .text_color(t.ink_soft)
+                                    .hud_type(HudType::EnMicro)
+                                    .child("CLI"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(t.ink)
+                                    .hud_type(HudType::Code)
+                                    .child("seal-timer add --title \"정기점검\" --every 10m"),
+                            ),
+                    )
+                    .child(
+                        HudButton::new("empty-add", "추가…", "ADD TIMER")
+                            .go()
+                            .theme(*t)
+                            .track_focus(&self.empty_add_focus)
+                            .tab_stop(true)
+                            .accessibility_id("add-empty")
+                            .on_click(cx.listener(|m, _, w, cx| m.open_form(None, w, cx))),
+                    ),
+            )
+    }
+
+    fn render_list_box(&self, t: &HudTheme) -> impl IntoElement {
+        let rows: Vec<AnyElement> = self
+            .timers
+            .keys()
+            .filter_map(|id| {
+                self.rows
+                    .get(id)
+                    .cloned()
+                    .map(IntoElement::into_any_element)
+            })
+            .collect();
+        div()
+            .id("list-scroll")
+            .h_full()
+            .w_full()
+            .border_2()
+            .border_color(t.ink_soft)
+            .rounded(px(dim::RADIUS))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pr(px(12.))
+                    .flex()
+                    .flex_col()
+                    .children(rows),
+            )
+            .overflow_y_scrollbar()
     }
 }
 
 impl Render for Main {
-    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows: Vec<_> = self
-            .timers
-            .iter()
-            .map(|(id, t)| self.row(id, t, cx).into_any_element())
-            .collect();
-        let empty = rows.is_empty();
-        let detail = self
-            .selected
-            .clone()
-            .map(|id| self.detail(&id, cx).into_any_element());
-        let pending = self
-            .timers
-            .values()
-            .filter(|t| t.state.phase == Phase::Pending)
-            .count();
-        v_flex()
-            .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(
-                h_flex()
-                    .p_3()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("seal-timer"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "타이머 {}개 · 승인 대기 {pending}개",
-                                self.timers.len(),
-                            )),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("add")
-                            .accessibility_id("add")
-                            .primary()
-                            .label("추가…")
-                            .on_click(cx.listener(|m, _, w, cx| m.open_form(None, w, cx))),
-                    )
-                    .child(
-                        Button::new("quit")
-                            .label("종료")
-                            .accessibility_id("quit")
-                            .on_click(|_, _, cx| cx.quit()),
-                    ),
-            )
-            .children(self.load_err.as_ref().map(|e| {
-                div()
-                    .p_2()
-                    .bg(cx.theme().danger)
-                    .text_color(cx.theme().danger_foreground)
-                    .child(format!("저장소를 읽지 못함: {e}"))
-            }))
-            .child(
-                h_flex()
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = HudTheme::normal();
+        let body: AnyElement = if self.timers.is_empty() {
+            self.render_empty(&t, cx).into_any_element()
+        } else if self.compact {
+            // 축소 창(폭 < 1060): 이력·완료 보드는 목록 자리를 대신 쓰고 "뒤로"로 복귀(UC-12b, UC-13).
+            match self.view_mode {
+                ViewMode::History => {
+                    let id = self.selected.clone().unwrap_or_default();
+                    let title = self
+                        .timers
+                        .get(&id)
+                        .map_or(String::new(), |tm| tm.title.clone());
+                    let now = Zoned::now();
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(render_history(
+                            &id,
+                            &title,
+                            &self.history,
+                            &now,
+                            true,
+                            &self.hist_close_focus,
+                            cx.listener(|m, _, w, cx| {
+                                m.handle_action(MainAction::CloseSubView, w, cx)
+                            }),
+                        ))
+                        .into_any_element()
+                }
+                ViewMode::Finished => div()
                     .flex_1()
                     .min_h_0()
-                    .items_start()
-                    .child(
-                        v_flex()
-                            .id("list")
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .overflow_y_scroll()
-                            .when(empty, |d| {
-                                d.child(div().p_4().text_color(cx.theme().muted_foreground).child(
-                                    "타이머 없음. \"추가…\" 또는 CLI `seal-timer add`로 만드세요.",
-                                ))
-                            })
-                            .children(rows),
+                    .w_full()
+                    .child(self.finished.clone())
+                    .into_any_element(),
+                ViewMode::Hud => div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .p(px(dim::S4))
+                    .child(self.render_list_box(&t))
+                    .into_any_element(),
+            }
+        } else {
+            // 와이드(1100×720 기준): 목록 388 / 상세 664+ / 바깥·사이 여백 16.
+            let right: AnyElement = match self.view_mode {
+                ViewMode::History => {
+                    let id = self.selected.clone().unwrap_or_default();
+                    let title = self
+                        .timers
+                        .get(&id)
+                        .map_or(String::new(), |tm| tm.title.clone());
+                    let now = Zoned::now();
+                    render_history(
+                        &id,
+                        &title,
+                        &self.history,
+                        &now,
+                        false,
+                        &self.hist_close_focus,
+                        cx.listener(|m, _, w, cx| m.handle_action(MainAction::CloseSubView, w, cx)),
                     )
-                    .children(detail),
+                    .into_any_element()
+                }
+                ViewMode::Finished => self.finished.clone().into_any_element(),
+                ViewMode::Hud => self.detail.clone().into_any_element(),
+            };
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .gap(px(dim::S4))
+                .p(px(dim::S4))
+                .child(
+                    div()
+                        .w(px(388.))
+                        .flex_none()
+                        .h_full()
+                        .child(self.render_list_box(&t)),
+                )
+                .child(div().flex_1().min_w(px(624.)).h_full().child(right))
+                .into_any_element()
+        };
+
+        div()
+            .id("main-root")
+            .track_focus(&self.root_focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(t.ground)
+            .text_color(t.ink)
+            .hud_type(HudType::Body)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .child(self.render_header(&t, cx))
+            .children(
+                self.load_err
+                    .as_deref()
+                    .map(|e| self.render_error_band(e, &t)),
             )
+            .child(body)
     }
 }
 
@@ -562,16 +1232,6 @@ fn confirm_delete(
     });
 }
 
-fn badge(text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
-    div()
-        .px_2()
-        .rounded_md()
-        .text_xs()
-        .bg(cx.theme().secondary)
-        .text_color(cx.theme().secondary_foreground)
-        .child(text.into())
-}
-
 fn mono(text: &str, cx: &App) -> gpui::Div {
     div()
         .font_family(cx.theme().mono_font_family.clone())
@@ -579,36 +1239,7 @@ fn mono(text: &str, cx: &App) -> gpui::Div {
         .child(text.to_string())
 }
 
-/// 결정 14·F16: 명령 타이머의 명령 전문·cwd·타임아웃·승인 시각. 줄이지 않고, 숨은 문자는 드러낸다.
-fn command_block(t: &Timer, c: &CommandSpec, ctx: &Ctx, now: &Zoned, cx: &App) -> AnyElement {
-    let (approved, tampered) = model::approval(t, now);
-    v_flex()
-        .gap_1()
-        .p_2()
-        .rounded_md()
-        .bg(cx.theme().muted)
-        .children(model::command_warning(c).map(|w| warning(w, cx)))
-        .child(mono(&model::visible(&c.command), cx))
-        .child(
-            h_flex()
-                .flex_wrap()
-                .gap_1()
-                .text_xs()
-                .child(format!(
-                    "cwd: {} · 타임아웃: {} ·",
-                    cwd_text(c, ctx.store.dir()),
-                    model::fmt_secs(c.timeout_secs.into()).unwrap_or_default()
-                ))
-                .child(if tampered {
-                    warning(approved, cx).into_any_element()
-                } else {
-                    div().child(approved).into_any_element()
-                }),
-        )
-        .into_any_element()
-}
-
-/// 경고 배너(경고색 배경).
+/// 경고 배너(기존 승인 대화상자용 — N10c에서 재디자인).
 fn warning(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
     div()
         .px_2()
@@ -616,13 +1247,6 @@ fn warning(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
         .bg(cx.theme().warning)
         .text_color(cx.theme().warning_foreground)
         .child(text.into())
-}
-
-fn cwd_text(c: &CommandSpec, home: &Path) -> String {
-    c.cwd
-        .as_deref()
-        .map(model::visible)
-        .unwrap_or_else(|| format!("(데이터 폴더) {}", home.display()))
 }
 
 fn approve_body(t: &Timer, c: &CommandSpec, ctx: &Ctx, cx: &App) -> impl IntoElement {
@@ -660,50 +1284,6 @@ fn approve_body(t: &Timer, c: &CommandSpec, ctx: &Ctx, cx: &App) -> impl IntoEle
             "승인하면 즉시 활성화되어 다음 회차부터 실행됩니다. 편집 전에 일시정지였던 타이머도 일시정지가 풀립니다. \
              대화상자를 연 뒤 명령이 바뀌면 승인은 실패합니다.",
         ))
-}
-
-fn history_entry(i: usize, e: &HistoryEntry, now: &Zoned, cx: &App) -> AnyElement {
-    let mut head = format!("{} {:?}", model::local(e.at, now), e.kind);
-    if let Some(o) = e.outcome {
-        head += &format!(" · {o:?}");
-    }
-    if let Some(c) = e.exit_code {
-        head += &format!(" · exit {c}");
-    }
-    if let Some(ms) = e.duration_ms {
-        head += &format!(" · {ms}ms");
-    }
-    let tails = [("stdout", e.stdout.as_str()), ("stderr", e.stderr.as_str())]
-        .into_iter()
-        .chain(e.note.as_deref().map(|n| ("메모", n)))
-        .filter(|(_, s)| !s.trim().is_empty())
-        .map(|(label, s)| {
-            v_flex()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("tail-{i}-{label}")))
-                        .max_h(px(120.))
-                        .overflow_y_scroll()
-                        .p_1()
-                        .rounded_md()
-                        .bg(cx.theme().muted)
-                        .child(mono(s.trim_end(), cx)),
-                )
-        });
-    v_flex()
-        .gap_1()
-        .pb_2()
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .child(div().text_sm().child(head))
-        .children(tails)
-        .into_any_element()
 }
 
 fn gif_element(
@@ -746,7 +1326,7 @@ fn gif_element(
     }
 }
 
-// ───── 추가/편집 폼 ─────
+// ───── 추가/편집 폼 (N10c 범위: 기존 그대로) ─────
 
 pub struct Form {
     edit: Option<(String, Timer)>,
@@ -947,7 +1527,7 @@ impl Render for Form {
     }
 }
 
-// ───── 발화 팝업 ─────
+// ───── 발화 팝업 (N10c 범위: 기존 그대로) ─────
 
 struct Popup {
     ctx: Ctx,
@@ -1022,7 +1602,7 @@ fn open_popup(ctx: &Ctx, notice: Notice, cx: &mut App) {
     .detach();
 }
 
-// ───── 토스트·창 표시 ─────
+// ───── 토스트·창 표시·활성 판정 ─────
 
 /// shortcut: 발신자 AUMID는 notify-rust 기본값(Windows PowerShell). seal-timer AUMID는 시작 메뉴 바로가기나
 /// HKCU 등록이 있어야 토스트가 표시되는데, 이는 전역 설정 변경이라 사용자 승인 후(N7 자동시작과 함께) 한다.
@@ -1037,15 +1617,38 @@ pub fn toast(summary: &str, body: &str) {
 }
 
 #[cfg(windows)]
-fn set_visible(window: &Window, visible: bool) {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        IsIconic, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
-    };
+fn hwnd_of(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
     if let Ok(h) = HasWindowHandle::window_handle(window)
         && let RawWindowHandle::Win32(h) = h.as_raw()
     {
-        let hwnd = HWND(h.hwnd.get() as *mut _);
+        return Some(windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _));
+    }
+    None
+}
+
+/// 창이 화면에 보이고(숨김 아님) 최소화되지 않았으며(IsIconic 아님) 활성(is_window_active)인지.
+#[cfg(windows)]
+fn is_window_live(window: &Window) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    let Some(hwnd) = hwnd_of(window) else {
+        return window.is_window_active();
+    };
+    // SAFETY: 이 프로세스가 소유한 유효한 HWND.
+    let visible = unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+    visible && window.is_window_active()
+}
+
+#[cfg(not(windows))]
+fn is_window_live(window: &Window) -> bool {
+    window.is_window_active()
+}
+
+#[cfg(windows)]
+fn set_visible(window: &Window, visible: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    };
+    if let Some(hwnd) = hwnd_of(window) {
         // SAFETY: 이 프로세스가 소유한 유효한 HWND.
         unsafe {
             // 최소화된 창은 SW_SHOW로 복원되지 않는다.
@@ -1074,14 +1677,16 @@ pub fn run(
 ) {
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
-        // HUD 번들 폰트(N10a). 등록만 하고 지금 화면은 아직 쓰지 않는다(N10b에서 전환).
         super::hud::fonts::register(cx);
-        // Windows 기본(스크롤바 자동 숨김)은 마우스를 올려야 보인다. 승인 명령이 잘렸음을 늘 보이게(N5-R1-01).
+        super::hud::apply_component_theme(cx, &HudTheme::normal());
+        // Windows 기본(스크롤바 자동 숨김)은 마우스를 올려야 보인다. 승인·명령이 잘렸음을 늘 보이게(N5-R1-01).
         gpui_component::Theme::set_scrollbar_mode(
             gpui_component::scroll::ScrollbarMode::Always,
             cx,
         );
         let main_ctx = ctx.clone();
+        let main_slot: Rc<std::cell::RefCell<Option<Entity<Main>>>> = Default::default();
+        let main_for_show = main_slot.clone();
         let opening = cx.open_window(
             WindowOptions {
                 show: !hidden,
@@ -1091,19 +1696,23 @@ pub fn run(
                     size(px(1100.), px(720.)),
                     cx,
                 ))),
+                window_min_size: Some(size(px(480.), px(560.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("seal-timer".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
             },
-            |window, cx| {
-                // 닫기 = 숨김. 프로세스는 유지된다(종료는 "종료" 버튼).
-                window.on_window_should_close(cx, |window, _| {
+            move |window, cx| {
+                let view = cx.new(|cx| Main::new(main_ctx, hidden, window, cx));
+                *main_slot.borrow_mut() = Some(view.clone());
+                let view_for_close = view.clone();
+                // 닫기 = 숨김. 프로세스는 유지되고 저장소 재읽기·모션 타이머는 즉시 멈춘다.
+                window.on_window_should_close(cx, move |window, cx| {
                     set_visible(window, false);
+                    view_for_close.update(cx, |m, cx| m.set_live(false, cx));
                     false
                 });
-                let view = cx.new(|cx| Main::new(main_ctx, cx));
                 cx.new(|cx| Root::new(view, window, cx))
             },
         );
@@ -1124,11 +1733,15 @@ pub fn run(
                 return eprintln!("창 열기 실패");
             };
             while show_rx.next().await.is_some() {
+                let main_opt = main_for_show.borrow().clone();
                 cx.update(|cx| {
                     handle
-                        .update(cx, |_, window, _| {
+                        .update(cx, |_, window, cx| {
                             set_visible(window, true);
                             window.activate_window();
+                            if let Some(m) = &main_opt {
+                                m.update(cx, |m, cx| m.set_live(true, cx));
+                            }
                         })
                         .ok();
                 });
