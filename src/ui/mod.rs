@@ -1,4 +1,6 @@
 //! GUI(결정 7): 목록·추가/편집·승인·이력·발화 팝업 + 앱 스케줄러.
+mod gallery;
+mod hud;
 mod model;
 mod window;
 
@@ -9,6 +11,10 @@ use std::sync::Arc;
 
 /// 앱 실행. `hidden`이면 창 없이 상주하고 이미 실행 중이어도 창을 띄우지 않는다.
 pub fn run(hidden: bool, auto_toast: bool) {
+    // 확인용 갤러리(N10a): SEAL_TIMER_GALLERY=1일 때만. 저장소·스케줄러·단일 인스턴스를 건드리지 않는다.
+    if gallery::requested() {
+        return gallery::run();
+    }
     // 이미 실행 중이면 그쪽 창을 띄우고(hidden이 아니면) 종료한다.
     let rx = match seal_timer::instance::acquire(!hidden) {
         Ok(Some(rx)) => rx,
