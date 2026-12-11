@@ -117,7 +117,7 @@ impl Gallery {
                     "cargo build --release &&\n  copy target\\release\\app.exe D:\\drop\\",
                 )
         });
-        let mut g = Gallery {
+        Gallery {
             page: 0,
             theme: HudTheme::normal(),
             inputs,
@@ -135,9 +135,7 @@ impl Gallery {
             hot: false,
             flash_on: true,
             flash_task: None,
-        };
-        g.play_chevrons(cx);
-        g
+        }
     }
 
     /// 쉐브론 1회 점등: 100ms 단발 타이머를 `chevron_ticks`번 돌고 끝(상시 폴링 없음). 감속 모션이면 최종 상태.
@@ -947,6 +945,7 @@ impl Gallery {
                 div()
                     .flex()
                     .flex_col()
+                    .items_start()
                     .gap(px(dim::S2))
                     .child(note(
                         format!(
@@ -1307,7 +1306,12 @@ impl Render for Gallery {
                 .on(self.page == i)
                 .on_click(cx.listener(move |g, _, _, cx| {
                     g.page = i;
-                    cx.notify();
+                    if i == 3 {
+                        g.play_chevrons(cx);
+                    } else {
+                        g.chev_task = None;
+                        cx.notify();
+                    }
                 }))
         });
         div()

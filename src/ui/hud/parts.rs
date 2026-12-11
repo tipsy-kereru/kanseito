@@ -7,8 +7,8 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Background, Canvas, ClickEvent, Div, ElementId, FocusHandle, Hsla,
-    PathBuilder, Pixels, Point, SharedString, Window, canvas, div, linear_color_stop,
-    linear_gradient, point, px, relative,
+    KeyDownEvent, PathBuilder, Pixels, Point, Role, SharedString, Window, canvas, div,
+    linear_color_stop, linear_gradient, point, px, relative,
 };
 
 use super::fonts::{HudText, HudType};
@@ -58,6 +58,11 @@ struct Interact {
     disabled: bool,
     force: Force,
     focus: Option<FocusHandle>,
+    tab_stop: bool,
+    tab_index: Option<isize>,
+    accessibility_id: Option<SharedString>,
+    aria_label: Option<SharedString>,
+    role: Option<Role>,
     on_click: Option<ClickFn>,
 }
 
@@ -68,12 +73,20 @@ impl Interact {
             disabled: false,
             force: Force::None,
             focus: None,
+            tab_stop: true,
+            tab_index: None,
+            accessibility_id: None,
+            aria_label: None,
+            role: None,
             on_click: None,
         }
     }
 
+    /// N10a-R1-1: 비활성 상태에서는 잔류 포커스가 있어도 포커스 링을 그리지 않는다.
     fn focused(&self, window: &Window) -> bool {
-        self.force == Force::Focus || self.focus.as_ref().is_some_and(|f| f.is_focused(window))
+        !self.disabled
+            && (self.force == Force::Focus
+                || self.focus.as_ref().is_some_and(|f| f.is_focused(window)))
     }
 
     /// `base`에 테두리 색·눌림·클릭·포커스를 입힌다. 포커스면 민트 테두리를 `offset`만큼 밖에.
@@ -103,17 +116,53 @@ impl Interact {
         if let Some(f) = &self.focus
             && !self.disabled
         {
-            d = d.track_focus(f);
+            let mut fh = f.clone().tab_stop(self.tab_stop);
+            if let Some(idx) = self.tab_index {
+                fh = fh.tab_index(idx);
+            }
+            d = d.track_focus(&fh).tab_stop(self.tab_stop);
+            if let Some(idx) = self.tab_index {
+                d = d.tab_index(idx);
+            }
         }
         let press = t.press;
         let mut s = d.id(self.id);
+        let has_role = self.role.is_some();
+        if let Some(r) = self.role {
+            s = s.role(r);
+        }
+        if let Some(aid) = self.accessibility_id {
+            s = s.accessibility_id(aid);
+        }
+        if let Some(lbl) = self.aria_label {
+            s = s.aria_label(lbl);
+        }
         if !self.disabled {
-            s = s
-                .cursor_pointer()
-                .hover(move |s| s.border_color(hover_border))
-                .active(move |s| s.bg(press));
+            let interactive = self.on_click.is_some()
+                || self.focus.is_some()
+                || self.force != Force::None
+                || has_role;
+            if interactive {
+                s = s
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(hover_border))
+                    .active(move |s| s.bg(press));
+            }
             if let Some(f) = self.on_click {
-                s = s.on_click(move |e, w, cx| f(e, w, cx));
+                let f_key = f.clone();
+                s = s.on_click(move |e, w, cx| f(e, w, cx)).on_key_down(
+                    move |e: &KeyDownEvent, w, cx| {
+                        // Enter는 승인·삭제·저장을 하지 않는다(N5-R1-03/04, spec-states). Space만 동작.
+                        if e.keystroke.key == "space"
+                            && !e.keystroke.modifiers.control
+                            && !e.keystroke.modifiers.alt
+                            && !e.keystroke.modifiers.platform
+                        {
+                            cx.stop_propagation();
+                            f_key(&ClickEvent::default(), w, cx);
+                        }
+                    },
+                );
             }
         }
         s
@@ -132,6 +181,26 @@ macro_rules! interact_setters {
         }
         pub fn track_focus(mut self, f: &FocusHandle) -> Self {
             self.ia.focus = Some(f.clone());
+            self
+        }
+        #[allow(dead_code)]
+        pub fn tab_stop(mut self, v: bool) -> Self {
+            self.ia.tab_stop = v;
+            self
+        }
+        #[allow(dead_code)]
+        pub fn tab_index(mut self, idx: isize) -> Self {
+            self.ia.tab_index = Some(idx);
+            self
+        }
+        #[allow(dead_code)]
+        pub fn accessibility_id(mut self, id: impl Into<SharedString>) -> Self {
+            self.ia.accessibility_id = Some(id.into());
+            self
+        }
+        #[allow(dead_code)]
+        pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+            self.ia.aria_label = Some(label.into());
             self
         }
         pub fn on_click(
@@ -210,6 +279,7 @@ impl RenderOnce for HudButton {
         } else {
             t.ink_soft
         };
+        let ko_aria = self.ko.clone();
         let label = div()
             .text_color(ink)
             .whitespace_nowrap()
@@ -250,12 +320,17 @@ impl RenderOnce for HudButton {
                 .pb(px(14.))
         };
         let (bottom, h) = if self.small { (4.0, 3.0) } else { (5.0, 6.0) };
+        let mut ia = self.ia;
+        if ia.aria_label.is_none() {
+            ia.aria_label = Some(ko_aria);
+        }
+        ia.role = Some(Role::Button);
         let base = base
             .flex_none()
             .child(label)
             .child(en)
             .children(bar_color.map(|c| bar(c, 6.0, bottom, h)));
-        self.ia.apply(base, border, ink, t, 3.0, window)
+        ia.apply(base, border, ink, t, 3.0, window)
     }
 }
 
@@ -386,7 +461,11 @@ impl RenderOnce for HudTab {
                     .child(self.en),
             )
             .when(self.on, |d| d.child(bar(t.ink, 6.0, 5.0, 6.0)));
-        self.ia.apply(base, border, t.ink, t, 3.0, window)
+        let mut ia = self.ia;
+        if ia.on_click.is_some() || ia.focus.is_some() {
+            ia.role = Some(Role::Tab);
+        }
+        ia.apply(base, border, t.ink, t, 3.0, window)
     }
 }
 
@@ -419,6 +498,7 @@ impl RenderOnce for HudDay {
     fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let t = self.theme;
         let border = if self.on { t.ink } else { t.ink_soft };
+        let lbl_aria = self.label.clone();
         let base = div()
             .flex()
             .flex_none()
@@ -430,7 +510,12 @@ impl RenderOnce for HudDay {
             .hud_type(HudType::Label)
             .child(self.label)
             .when(self.on, |d| d.child(bar(t.ink, 5.0, 4.0, 4.0)));
-        self.ia.apply(base, border, t.ink, t, 3.0, window)
+        let mut ia = self.ia;
+        if ia.aria_label.is_none() {
+            ia.aria_label = Some(lbl_aria);
+        }
+        ia.role = Some(Role::Button);
+        ia.apply(base, border, t.ink, t, 3.0, window)
     }
 }
 
@@ -780,4 +865,36 @@ pub fn hot_band(t: &HudTheme) -> Div {
         .size_full()
         .bg(t.ground)
         .child(hazard(12.0, 24.0, t.danger).size_full())
+}
+
+/// 재시도 여유 칸(UC-08, Spec·GPUI): 기울인 민트 평행사변형 `total`칸 중 `lit`칸 점등 + `RETRIES LEFT {lit}`.
+pub fn retry_stripes(lit: usize, total: usize, t: &HudTheme) -> Div {
+    let (poly, w) = geom::retry_stripe(6.0, 16.0);
+    let done = t.done;
+    let done_off = t.done_off;
+    div()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .mt(px(6.))
+        .children((0..total).map(move |i| {
+            let p = poly.clone();
+            let color = if i < lit { done } else { done_off };
+            canvas(
+                |_, _, _| (),
+                move |b, _, window, _| {
+                    paint_polys(window, b.origin, std::slice::from_ref(&p), color)
+                },
+            )
+            .w(px(w))
+            .h(px(16.))
+            .flex_none()
+        }))
+        .child(
+            div()
+                .ml(px(8.))
+                .text_color(t.ink_soft)
+                .hud_type(HudType::EnMicro)
+                .child(format!("RETRIES LEFT {lit}")),
+        )
 }

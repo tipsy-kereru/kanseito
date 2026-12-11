@@ -207,13 +207,27 @@ pub fn grow(poly: &[P], grow: f32) -> Poly {
 // ───── 모따기 패널·탭 ─────
 
 /// 상세 패널: `polygon(cut 0, 100% 0, 100% 100%, 0 100%, 0 y1, cut y0)`. 시안 값은 cut 72, y0 220, y1 252.
+/// 극소 영역에서도 뒤집히지 않도록 경계를 클램프한다(N10a-R1-3).
 pub fn chamfer_panel(w: f32, h: f32, cut: f32, y0: f32, y1: f32) -> Poly {
+    let (w, h) = (w.max(0.0), h.max(0.0));
+    let cut = cut.clamp(0.0, w);
+    let y1 = y1.clamp(0.0, h);
+    let y0 = y0.clamp(0.0, y1);
     vec![(cut, 0.0), (w, 0.0), (w, h), (0.0, h), (0.0, y1), (cut, y0)]
 }
 
 /// 탭 머리: `polygon(0 0, calc(100% - slant) 0, 100% 100%, 0 100%)`. 시안 slant 14.
 pub fn tab_shape(w: f32, h: f32, slant: f32) -> Poly {
+    let (w, h) = (w.max(0.0), h.max(0.0));
+    let slant = slant.clamp(0.0, w);
     vec![(0.0, 0.0), (w - slant, 0.0), (w, h), (0.0, h)]
+}
+
+/// 재시도 여유 칸(UC-08, Spec·GPUI): 폭 `w`·높이 `h`를 `skewX(-34deg)`로 기울인 평행사변형과 전체 폭.
+pub fn retry_stripe(w: f32, h: f32) -> (Poly, f32) {
+    let (w, h) = (w.max(0.0), h.max(0.0));
+    let dx = h * 34f32.to_radians().tan();
+    (vec![(dx, 0.0), (dx + w, 0.0), (w, h), (0.0, h)], w + dx)
 }
 
 #[cfg(test)]
@@ -324,5 +338,23 @@ mod tests {
         assert_eq!(p[5], (72.0, 220.0));
         assert!((area(&p) - (664.0 * 600.0 - (72.0 * 220.0 + 72.0 * 32.0 / 2.0))).abs() < 1e-1);
         assert_eq!(tab_shape(100.0, 30.0, 14.0)[1], (86.0, 0.0));
+        // N10a-R1-3: 극소 경계에서도 영역 안에 클램프.
+        let tiny = chamfer_panel(40.0, 100.0, 72.0, 220.0, 252.0);
+        assert!(within(std::slice::from_ref(&tiny), 40.0, 100.0));
+        assert_eq!(tiny[0], (40.0, 0.0));
+        assert_eq!(tiny[4], (0.0, 100.0));
+        assert_eq!(tiny[5], (40.0, 100.0));
+        let tab_tiny = tab_shape(8.0, 30.0, 14.0);
+        assert!(within(&[tab_tiny], 8.0, 30.0));
+    }
+
+    #[test]
+    fn retry_stripe_skew_bounds_and_area() {
+        let (p, total_w) = retry_stripe(6.0, 16.0);
+        assert_eq!(p.len(), 4);
+        assert!(within(std::slice::from_ref(&p), total_w, 16.0));
+        assert!((area(&p) - 96.0).abs() < 1e-2);
+        // 위쪽 꼭짓점이 아래쪽보다 오른쪽(skewX(-34deg)).
+        assert!(p[0].0 > p[3].0);
     }
 }

@@ -1,10 +1,20 @@
 //! HUD 표시 규칙(순수 함수). 시안 `window.fmtRem`·`segH`·`meterBand`·`chevronOnce`·`mainSetup`과 같은 값을 낸다.
 
-use seal_timer::model::Phase;
+use jiff::Zoned;
+use seal_timer::model::{MAX_RETRIES, Outcome, Phase};
+use seal_timer::schedule::{Schedule, next_due};
+use seal_timer::store::{HistoryEntry, Kind as HistoryKind, Timer};
 
-/// 남은 시간 표기 단위(UC-14).
+use super::super::model::{self, Done};
+
+/// 남은 시간 표기 단위(UC-14) 및 실행 중 경과(UC-08).
 pub const UNIT_MS: &str = "분 · 초";
 pub const UNIT_HM: &str = "시간 · 분";
+pub const UNIT_ELAPSED: &str = "경과";
+/// UC-14: 5:00 경계 비움 길이(ms).
+pub const BLANK_5M_MS: u64 = 100;
+/// UC-13: 이 폭 미만이면 상세가 선택 행 안으로 접힌다(px).
+pub const COMPACT_WIDTH: f32 = 1060.0;
 
 /// UC-14: 5분(300초) 이하면 분:초(1초 단위), 넘으면 시:분(분 올림: 5:01–6:00 → 0:06).
 pub fn fmt_rem(secs: u64) -> (String, &'static str) {
@@ -99,6 +109,354 @@ pub fn hot_flash_on(elapsed_ms: u64, animate: bool) -> bool {
 
 /// 깜빡임 타이머를 해제해도 되는 시각(ms).
 pub const HOT_FLASH_END_MS: u64 = 2 * HOT_FLASH_MS;
+
+/// UC-14: 5:00 경계를 위에서 아래로 넘었는지(100ms 비움 계기).
+pub fn crossed_five_min(prev_secs: Option<u64>, cur_secs: Option<u64>) -> bool {
+    matches!((prev_secs, cur_secs), (Some(p), Some(c)) if p > 300 && c <= 300)
+}
+
+/// 진행 막대 기준 주기(초). 카운트다운·반복은 설정 초, 알람은 이전 회차(또는 생성 시각)부터 다음 회차 간격.
+pub fn period_secs(t: &Timer, now: &Zoned) -> u64 {
+    match &t.schedule {
+        Schedule::Countdown { secs } | Schedule::Interval { secs } => *secs,
+        Schedule::Alarm { days, .. } => {
+            if let Some(next) = next_due(t, now) {
+                let base = if days.is_empty() {
+                    t.created_at
+                } else {
+                    t.last_due.unwrap_or(t.created_at)
+                };
+                let span = next.duration_since(base).as_secs();
+                if span > 0 {
+                    (span as u64).min(7 * 86_400)
+                } else {
+                    86_400
+                }
+            } else {
+                86_400
+            }
+        }
+    }
+}
+
+/// 진행 막대 눈금(Spec·GPUI: 주기와 관계없이 0 · 50% · DUE(80%) · 100%, 라벨은 주기 단위).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScaleTicks {
+    pub mid: String,
+    pub full: String,
+    pub unit: &'static str,
+}
+
+fn fmt_tick_num(v: f64) -> String {
+    let r = v.round();
+    if (v - r).abs() < 1e-6 {
+        format!("{}", r as u64)
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+pub fn scale_ticks(period: u64) -> ScaleTicks {
+    if period == 0 {
+        return ScaleTicks {
+            mid: "50%".into(),
+            full: "100%".into(),
+            unit: "",
+        };
+    }
+    let (div, unit) = if period < 120 {
+        (1.0, "초")
+    } else if period < 7_200 {
+        (60.0, "분")
+    } else if period < 172_800 {
+        (3_600.0, "시간")
+    } else {
+        (86_400.0, "일")
+    };
+    let full = period as f64 / div;
+    ScaleTicks {
+        mid: fmt_tick_num(full / 2.0),
+        full: fmt_tick_num(full),
+        unit,
+    }
+}
+
+/// 상세 블록 상단 코드(`T1·10MIN`, `T3·07:30`).
+pub fn sched_code(id: &str, s: &Schedule) -> String {
+    let up = id.to_ascii_uppercase();
+    let tail = match s {
+        Schedule::Countdown { secs } | Schedule::Interval { secs } => {
+            if *secs >= 86_400 && secs.is_multiple_of(86_400) {
+                format!("{}DAY", secs / 86_400)
+            } else if *secs >= 3_600 && secs.is_multiple_of(3_600) {
+                format!("{}HR", secs / 3_600)
+            } else if *secs >= 60 && secs.is_multiple_of(60) {
+                format!("{}MIN", secs / 60)
+            } else {
+                format!("{secs}SEC")
+            }
+        }
+        Schedule::Alarm { time, .. } => time.strftime("%H:%M").to_string(),
+    };
+    format!("{up}·{tail}")
+}
+
+/// 상세 블록 영문 부제.
+pub fn kind_en(t: &Timer) -> &'static str {
+    match (&t.schedule, t.command.is_some()) {
+        (Schedule::Interval { .. }, true) => "INTERVAL · COMMAND",
+        (Schedule::Interval { .. }, false) => "INTERVAL · NOTIFY",
+        (Schedule::Countdown { .. }, true) => "COUNTDOWN · COMMAND",
+        (Schedule::Countdown { .. }, false) => "COUNTDOWN · NOTIFY",
+        (Schedule::Alarm { .. }, true) => "ALARM · COMMAND",
+        (Schedule::Alarm { .. }, false) => "ALARM · NOTIFY",
+    }
+}
+
+/// 상세 우측 첫 번째 쌍(한글, 영문, 7세그 값).
+pub fn period_pair(s: &Schedule) -> (&'static str, &'static str, String) {
+    match s {
+        Schedule::Interval { secs } => {
+            if *secs >= 86_400 && secs.is_multiple_of(86_400) {
+                ("주기", "EVERY DAY", (secs / 86_400).to_string())
+            } else if *secs >= 3_600 && secs.is_multiple_of(3_600) {
+                ("주기", "EVERY HR", (secs / 3_600).to_string())
+            } else if *secs >= 60 && secs.is_multiple_of(60) {
+                ("주기", "EVERY MIN", (secs / 60).to_string())
+            } else {
+                ("주기", "EVERY SEC", secs.to_string())
+            }
+        }
+        Schedule::Countdown { secs } => {
+            if *secs >= 3_600 && secs.is_multiple_of(3_600) {
+                ("기간", "HOURS", (secs / 3_600).to_string())
+            } else if *secs >= 60 && secs.is_multiple_of(60) {
+                ("기간", "MINUTES", (secs / 60).to_string())
+            } else {
+                ("기간", "SECONDS", secs.to_string())
+            }
+        }
+        Schedule::Alarm { time, .. } => ("시각", "ALARM", time.strftime("%H:%M").to_string()),
+    }
+}
+
+/// 재시도 대기 중 남은 재시도 여유 칸(UC-08: `Retrying(2)` → 남은 1칸).
+pub fn retries_left(phase: Phase) -> Option<usize> {
+    match phase {
+        Phase::Retrying(n) => Some(MAX_RETRIES.saturating_sub(n) as usize),
+        _ => None,
+    }
+}
+
+/// 완료 보드(UC-12) 한 항목의 짧은 일정 라벨(`12:00`, `10분 후`).
+pub fn finished_when(s: &Schedule) -> String {
+    match s {
+        Schedule::Alarm { time, .. } => time.strftime("%H:%M").to_string(),
+        Schedule::Countdown { secs } => {
+            format!("{} 후", model::fmt_secs(*secs).unwrap_or_default())
+        }
+        Schedule::Interval { secs } => format!("매 {}", model::fmt_secs(*secs).unwrap_or_default()),
+    }
+}
+
+/// 행·상세가 함께 쓰는 현재 시각 기준 타이머 표시 요약(순수 계산).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimerDisplay {
+    pub rem: Option<String>,
+    pub unit: &'static str,
+    pub secs_to_fire: Option<u64>,
+    pub hot: bool,
+    /// 1초 단위 갱신이 필요한지(5분 이하 카운트다운·재시도, 실행 중 경과).
+    pub needs_1s: bool,
+    pub next_hms: String,
+    pub sub_line: String,
+    /// 상세 상태 탭 인덱스: 0 대기, 1 활성, 2 정지, 3 완료.
+    pub status_tab: usize,
+    pub done: Done,
+}
+
+pub fn timer_display(id: &str, t: &Timer, now: &Zoned) -> TimerDisplay {
+    let ts = now.timestamp();
+    let tz = now.time_zone();
+    let d = model::done(t, now);
+    let sched = model::describe(&t.schedule);
+    let fmt_hms = |at: jiff::Timestamp| at.to_zoned(tz.clone()).strftime("%H:%M:%S").to_string();
+
+    let status_tab = if d != Done::No {
+        3
+    } else {
+        match t.state.phase {
+            Phase::Pending => 0,
+            Phase::Active | Phase::Running | Phase::Retrying(_) => 1,
+            Phase::Paused(_) => 2,
+        }
+    };
+
+    if d != Done::No {
+        let next = match d {
+            Done::Completed => "완료",
+            Done::Missed => "완료(missed: 실행 없이 지나감)",
+            Done::No => "",
+        };
+        return TimerDisplay {
+            rem: None,
+            unit: "",
+            secs_to_fire: None,
+            hot: false,
+            needs_1s: false,
+            next_hms: "--:--:--".into(),
+            sub_line: format!("{id} · {sched} · {next}"),
+            status_tab,
+            done: d,
+        };
+    }
+
+    match t.state.phase {
+        Phase::Pending | Phase::Paused(_) => TimerDisplay {
+            rem: Some("--:--".into()),
+            unit: "",
+            secs_to_fire: None,
+            hot: false,
+            needs_1s: false,
+            next_hms: "--:--:--".into(),
+            sub_line: format!("{id} · {sched} · {}", model::next_text(t, now)),
+            status_tab,
+            done: Done::No,
+        },
+        Phase::Retrying(_) => {
+            let (rem, unit, secs_opt, next_hms) = match t.retry_at {
+                Some(r) => {
+                    let s = r.duration_since(ts).as_secs().max(0) as u64;
+                    let (v, u) = fmt_rem(s);
+                    (Some(v), u, Some(s), fmt_hms(r))
+                }
+                None => (Some("--:--".into()), "", None, "--:--:--".into()),
+            };
+            TimerDisplay {
+                rem,
+                unit,
+                secs_to_fire: None,
+                hot: false,
+                needs_1s: secs_opt.is_some_and(|s| s <= 300),
+                next_hms,
+                sub_line: format!("{id} · {sched} · {}", model::next_text(t, now)),
+                status_tab,
+                done: Done::No,
+            }
+        }
+        Phase::Running => {
+            let next_ts = next_due(t, now);
+            let secs_to_fire = next_ts.map(|n| n.duration_since(ts).as_secs().max(0) as u64);
+            let elapsed = t
+                .last_due
+                .map(|s| ts.duration_since(s).as_secs().max(0) as u64)
+                .unwrap_or(0);
+            let (v, _) = fmt_rem(elapsed);
+            let hot = is_hot(Phase::Running, secs_to_fire);
+            let next_hms = next_ts.map(fmt_hms).unwrap_or_else(|| "--:--:--".into());
+            TimerDisplay {
+                rem: Some(v),
+                unit: UNIT_ELAPSED,
+                secs_to_fire,
+                hot,
+                needs_1s: true,
+                next_hms,
+                sub_line: format!("{id} · {sched} · 실행 중 · {elapsed}초째"),
+                status_tab,
+                done: Done::No,
+            }
+        }
+        Phase::Active => match next_due(t, now) {
+            Some(n) => {
+                let s = n.duration_since(ts).as_secs().max(0) as u64;
+                let (v, u) = fmt_rem(s);
+                let hot = is_hot(Phase::Active, Some(s));
+                TimerDisplay {
+                    rem: Some(v),
+                    unit: u,
+                    secs_to_fire: Some(s),
+                    hot,
+                    needs_1s: s <= 300,
+                    next_hms: fmt_hms(n),
+                    sub_line: format!("{id} · {sched} · {}", model::next_text(t, now)),
+                    status_tab,
+                    done: Done::No,
+                }
+            }
+            None => TimerDisplay {
+                rem: Some("--:--".into()),
+                unit: "",
+                secs_to_fire: None,
+                hot: false,
+                needs_1s: false,
+                next_hms: "--:--:--".into(),
+                sub_line: format!("{id} · {sched} · 다음 회차 없음"),
+                status_tab,
+                done: Done::No,
+            },
+        },
+    }
+}
+
+/// 이력 한 건의 칩 색 분류(UC-09).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChipTone {
+    Done,
+    Danger,
+    Amber,
+    AmberHollow,
+    Ink,
+}
+
+pub fn history_chip(e: &HistoryEntry) -> (&'static str, ChipTone) {
+    match (e.kind, e.outcome) {
+        (_, Some(Outcome::Success)) => ("성공", ChipTone::Done),
+        (_, Some(Outcome::Notified)) => ("발화", ChipTone::Done),
+        (_, Some(Outcome::Failed)) => ("실패", ChipTone::Danger),
+        (_, Some(Outcome::TimedOut)) => ("타임아웃", ChipTone::Danger),
+        (_, Some(Outcome::Lost)) => ("유실", ChipTone::Danger),
+        (_, Some(Outcome::SkippedOverlap)) => ("건너뜀(실행 중)", ChipTone::Amber),
+        (_, Some(Outcome::SkippedRetrying)) => ("건너뜀(재시도)", ChipTone::Amber),
+        (HistoryKind::Missed, _) => ("놓침", ChipTone::AmberHollow),
+        (HistoryKind::Demote, _) => ("검증 강등", ChipTone::Danger),
+        (HistoryKind::Recover, _) => ("복구", ChipTone::Danger),
+        (HistoryKind::Fire, None) => ("발화", ChipTone::Ink),
+        (HistoryKind::Run, None) => ("실행", ChipTone::Ink),
+    }
+}
+
+/// 이력 한 건의 부가 메타(`exit 0 · 42ms`).
+pub fn history_meta(e: &HistoryEntry) -> String {
+    let mut parts = Vec::new();
+    if let Some(c) = e.exit_code {
+        parts.push(format!("exit {c}"));
+    }
+    if let Some(ms) = e.duration_ms {
+        parts.push(format!("{ms}ms"));
+    }
+    parts.join(" · ")
+}
+
+/// 표시 문자열을 일반 구간과 숨은 문자(`\u{XXXX}`) 구간으로 나눈다(UC-01/05/08 `.hid` 강조용).
+pub fn split_hidden_spans(s: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    for c in s.chars() {
+        let vis = model::visible(&c.to_string());
+        if vis.len() > c.len_utf8() && vis.starts_with("\\u{") {
+            if !buf.is_empty() {
+                out.push((std::mem::take(&mut buf), false));
+            }
+            out.push((vis, true));
+        } else {
+            buf.push(c);
+        }
+    }
+    if !buf.is_empty() {
+        out.push((buf, false));
+    }
+    out
+}
 
 #[cfg(test)]
 mod tests {
@@ -233,5 +591,149 @@ mod tests {
         assert_eq!(HOT_FLASH_END_MS, 400);
         // 처음부터 1분 이하·감속 모션: 깜빡임 없이 켜짐.
         assert!(hot_flash_on(250, false));
+    }
+
+    #[test]
+    fn scale_ticks_adapt_to_period_unit() {
+        assert_eq!(
+            scale_ticks(600),
+            ScaleTicks {
+                mid: "5".into(),
+                full: "10".into(),
+                unit: "분"
+            }
+        );
+        assert_eq!(
+            scale_ticks(60),
+            ScaleTicks {
+                mid: "30".into(),
+                full: "60".into(),
+                unit: "초"
+            }
+        );
+        assert_eq!(
+            scale_ticks(300),
+            ScaleTicks {
+                mid: "2.5".into(),
+                full: "5".into(),
+                unit: "분"
+            }
+        );
+        assert_eq!(
+            scale_ticks(86_400),
+            ScaleTicks {
+                mid: "12".into(),
+                full: "24".into(),
+                unit: "시간"
+            }
+        );
+        assert_eq!(
+            scale_ticks(7 * 86_400),
+            ScaleTicks {
+                mid: "3.5".into(),
+                full: "7".into(),
+                unit: "일"
+            }
+        );
+    }
+
+    #[test]
+    fn five_min_crossing_and_retries_left() {
+        assert!(crossed_five_min(Some(301), Some(300)));
+        assert!(crossed_five_min(Some(305), Some(299)));
+        assert!(!crossed_five_min(Some(300), Some(299)));
+        assert!(!crossed_five_min(Some(310), Some(305)));
+        assert!(!crossed_five_min(None, Some(300)));
+        assert_eq!(retries_left(Phase::Retrying(1)), Some(2));
+        assert_eq!(retries_left(Phase::Retrying(2)), Some(1));
+        assert_eq!(retries_left(Phase::Retrying(3)), Some(0));
+        assert_eq!(retries_left(Phase::Active), None);
+    }
+
+    #[test]
+    fn timer_display_covers_active_hot_retrying_running_and_done() {
+        use jiff::{SignedDuration, Timestamp};
+        use seal_timer::model::TimerState;
+        use seal_timer::store::CommandSpec;
+
+        let now = Zoned::now();
+        let make = |sched: Schedule, cmd: bool| -> Timer {
+            let spec = cmd.then(|| CommandSpec {
+                command: "echo ok".into(),
+                cwd: None,
+                timeout_secs: 60,
+            });
+            Timer {
+                title: "테스트".into(),
+                schedule: sched,
+                state: TimerState::new(spec.as_ref().map(CommandSpec::hash)),
+                command: spec,
+                created_at: now.timestamp() - SignedDuration::from_secs(10),
+                last_due: None,
+                retry_at: None,
+                approved_at: None,
+            }
+        };
+
+        // 50초 남은 활성 타이머 → 분:초 + hot + 1초 갱신.
+        let t_hot = make(Schedule::Countdown { secs: 60 }, false);
+        let d = timer_display("t1", &t_hot, &now);
+        assert_eq!(d.rem.as_deref(), Some("0:50"));
+        assert_eq!(d.unit, UNIT_MS);
+        assert!(d.hot && d.needs_1s && d.status_tab == 1);
+
+        // 10분 남은 활성 타이머 → 시:분 + not hot + 1분 갱신.
+        let t_far = make(Schedule::Interval { secs: 600 }, false);
+        let d = timer_display("t2", &t_far, &now);
+        assert_eq!(d.rem.as_deref(), Some("0:10"));
+        assert_eq!(d.unit, UNIT_HM);
+        assert!(!d.hot && !d.needs_1s);
+
+        // 재시도 대기 48초 → hot 아님(UC-15), 1초 갱신.
+        let mut t_retry = make(Schedule::Interval { secs: 300 }, true);
+        t_retry.state.phase = Phase::Retrying(2);
+        t_retry.retry_at = Some(now.timestamp() + SignedDuration::from_secs(48));
+        let d = timer_display("t3", &t_retry, &now);
+        assert_eq!(d.rem.as_deref(), Some("0:48"));
+        assert!(!d.hot && d.needs_1s);
+
+        // 실행 중 4초째 → 경과 표기(UC-08).
+        let mut t_run = make(Schedule::Interval { secs: 600 }, true);
+        t_run.state.phase = Phase::Running;
+        t_run.last_due = Some(now.timestamp() - SignedDuration::from_secs(4));
+        let d = timer_display("t4", &t_run, &now);
+        assert_eq!(d.rem.as_deref(), Some("0:04"));
+        assert_eq!(d.unit, UNIT_ELAPSED);
+        assert!(d.sub_line.contains("실행 중 · 4초째"));
+
+        // 완료 단발 타이머 → rem None, status_tab 3.
+        let mut t_done = make(Schedule::Countdown { secs: 5 }, false);
+        t_done.last_due = Some(Timestamp::now());
+        t_done.state.last = Some(Outcome::Notified);
+        let d = timer_display("t5", &t_done, &now);
+        assert_eq!(d.rem, None);
+        assert_eq!(d.status_tab, 3);
+        assert_eq!(d.done, Done::Completed);
+    }
+
+    #[test]
+    fn hidden_spans_split_and_sched_codes() {
+        let spans = split_hidden_spans("echo ok\u{200B}!");
+        assert_eq!(
+            spans,
+            vec![
+                ("echo ok".into(), false),
+                ("\\u{200B}".into(), true),
+                ("!".into(), false),
+            ]
+        );
+        assert_eq!(
+            sched_code("t1", &Schedule::Interval { secs: 600 }),
+            "T1·10MIN"
+        );
+        assert_eq!(
+            period_pair(&Schedule::Interval { secs: 600 }),
+            ("주기", "EVERY MIN", "10".into())
+        );
     }
 }

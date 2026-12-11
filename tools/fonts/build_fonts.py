@@ -235,7 +235,7 @@ def main() -> int:
         miss_a = [c for c in ASCII if ord(c) not in cmap]
         miss_s = [c for c in SYMBOLS if ord(c) not in cmap]
         korean = family in ("Noto Serif KR", "Seal Sans KR")
-        if korean and (miss_h or miss_a):
+        if korean and (miss_h or miss_a or miss_s):
             failed = True
         lines.append(
             f"{p.name}\tfamily={family}\tweight={f['OS/2'].usWeightClass}\tbytes={p.stat().st_size}"
@@ -248,7 +248,7 @@ def main() -> int:
     (OUT / "MANIFEST.txt").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     print("\n".join(lines))
     if failed:
-        print("FAIL: 한글 2,350자 또는 ASCII 누락", file=sys.stderr)
+        print("FAIL: 한글 2,350자, ASCII 또는 UI 기호 누락", file=sys.stderr)
         return 1
     return 0
 
