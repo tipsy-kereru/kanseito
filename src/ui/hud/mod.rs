@@ -7,6 +7,7 @@ pub mod dialogs;
 pub mod fonts;
 pub mod geom;
 pub mod logic;
+pub mod overlays;
 pub mod parts;
 pub mod picker;
 pub mod theme;

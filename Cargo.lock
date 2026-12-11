@@ -5535,6 +5535,7 @@ dependencies = [
  "interprocess",
  "jiff 0.2.46",
  "notify-rust",
+ "objc2-app-kit 0.3.2",
  "raw-window-handle",
  "rmcp",
  "serde",

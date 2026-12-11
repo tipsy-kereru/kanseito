@@ -12,6 +12,8 @@ use jiff::Zoned;
 
 use crate::model::{PauseReason, Phase};
 use crate::runner::{self, FireResult};
+use crate::schedule::ScheduleKind;
+use crate::settings::NotifyOverride;
 use crate::store::{HistoryEntry, Kind, Store};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +21,10 @@ pub struct Notice {
     pub title: String,
     pub body: String,
     pub kind: NoticeKind,
+    /// 발화한 타이머의 스케줄 종류(종류별 소리·알림 기본값 해석용).
+    pub schedule_kind: Option<ScheduleKind>,
+    /// 발화한 타이머의 개별 알림 오버라이드(`NoticeKind::Fired`에만 적용).
+    pub notify_override: NotifyOverride,
 }
 
 /// 알림 종류. GUI는 `Fired`·`Failed`에 GIF 팝업을 띄우고 `Missed`는 토스트만 낸다.
@@ -69,6 +75,8 @@ pub fn recover_and_notify(store: &Store, notify: &Notify) {
                 title: t.title,
                 body: LOST_BODY.into(),
                 kind: NoticeKind::Failed,
+                schedule_kind: Some(t.schedule.kind()),
+                notify_override: t.notify,
             });
         }
     }
@@ -98,6 +106,8 @@ fn fire_and_notify(store: &Store, id: &str, notify: &Notify) {
     };
     let timer = store.get(id, jiff::Timestamp::now()).ok().flatten();
     let title = timer.as_ref().map_or(id, |t| t.title.as_str()).to_string();
+    let schedule_kind = timer.as_ref().map(|t| t.schedule.kind());
+    let notify_override = timer.as_ref().map(|t| t.notify.clone()).unwrap_or_default();
     let (body, kind) = match result {
         FireResult::Notified => (FIRED_BODY, NoticeKind::Fired),
         // 재시도를 다 쓰고 일시정지된 경우만 알린다(결정 5).
@@ -112,6 +122,8 @@ fn fire_and_notify(store: &Store, id: &str, notify: &Notify) {
         title,
         body: body.into(),
         kind,
+        schedule_kind,
+        notify_override,
     });
 }
 
@@ -142,15 +154,18 @@ pub fn poll_missed(store: &Store, offset: &mut u64, notify: &Notify) {
             continue;
         };
         if e.kind == Kind::Missed {
-            let title = store
-                .get(&e.timer, e.at)
-                .ok()
-                .flatten()
-                .map_or(e.timer.clone(), |t| t.title);
+            let timer = store.get(&e.timer, e.at).ok().flatten();
+            let title = timer
+                .as_ref()
+                .map_or_else(|| e.timer.clone(), |t| t.title.clone());
+            let schedule_kind = timer.as_ref().map(|t| t.schedule.kind());
+            let notify_override = timer.map(|t| t.notify).unwrap_or_default();
             notify(Notice {
                 title,
                 body: MISSED_BODY.into(),
                 kind: NoticeKind::Missed,
+                schedule_kind,
+                notify_override,
             });
         }
     }

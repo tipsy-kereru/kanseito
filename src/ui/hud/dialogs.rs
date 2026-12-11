@@ -13,16 +13,19 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
 use jiff::{Timestamp, Zoned};
+use seal_timer::schedule::ScheduleKind;
 use seal_timer::scheduler::Notice;
-use seal_timer::settings::{self, CloseAction, KindNotify, NotifyMethod, Settings};
+use seal_timer::settings::{
+    self, CloseAction, KindDefaults, KindNotify, Methods, NotifyMethod, NotifyOverride, Settings,
+};
 use seal_timer::store::{CommandSpec, Store, Timer};
 
 use super::super::model::{self, Done, Kind};
 use super::fonts::{HudText, HudType};
 use super::geom::ChevronSize;
 use super::logic::{
-    ApproveSnapshot, CHEVRON_STEP_MS, FormErrorField, chevron_stage, chevron_ticks, map_form_error,
-    popup_meta,
+    ApproveSnapshot, CHEVRON_STEP_MS, FormErrorField, chevron_stage, chevron_ticks,
+    kind_default_summary, map_form_error, popup_meta,
 };
 use super::parts::{
     ChevronKind, HudButton, HudDay, HudDialogFrame, HudField, HudIcon, HudIconButton, HudOption,
@@ -157,8 +160,86 @@ fn picker_tab_slot_count(is_alarm: bool, mode24: bool, duration_valid: bool) -> 
     body + 1 + apply
 }
 
+/// 추가·편집 폼 저장 결과.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormSubmitOutcome {
+    pub id: String,
+    /// 명령 타이머에서 알림 설정만 바꿔 승인이 유지됐는지(UC-21).
+    pub notify_only_kept_approval: bool,
+}
+
+/// UC-04 + UC-21 + F9/F11 편집 저장 계획(순수 함수 출력).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditPlan {
+    /// 알림 오버라이드만 변경(명령·위치·제한 미변경) → `Store::set_notify`만 호출, 승인 유지.
+    NotifyOnly(NotifyOverride),
+    /// 명령 편집(또는 기존 F9 동일 명령 저장) → `Store::set_command`(Pending 복귀) + 선택적 `Store::set_notify`.
+    CommandAndNotify {
+        spec: CommandSpec,
+        notify: Option<NotifyOverride>,
+    },
+}
+
+/// UC-04 + UC-21 + F9/F11 편집 저장 분기(순수 함수):
+/// - 명령 타이머: 명령·위치·제한이 기존과 완전히 동일하고 알림 오버라이드만 실제로 바뀌었을 때만
+///   `EditPlan::NotifyOnly`를 택해 `Store::set_notify`만 호출한다(승인 유지).
+///   알림 오버라이드도 그대로인 상태에서 저장하면 기존 F9 계약대로 `Store::set_command`를 호출해 `Pending`으로 복귀한다.
+/// - 알림 전용 타이머: 명령·위치·제한이 모두 비어 있으면 `EditPlan::NotifyOnly`로 개별 알림만 저장한다.
+///   명령을 입력하면 `Store::set_command`로 붙여 승인 대기로 전환한다.
+pub fn plan_edit_save(
+    timer: &Timer,
+    command: &str,
+    cwd: &str,
+    timeout: &str,
+    new_override: NotifyOverride,
+) -> Result<EditPlan, String> {
+    let notify_changed = new_override != timer.notify;
+    match &timer.command {
+        Some(orig) => {
+            let init_cwd = orig.cwd.as_deref().unwrap_or("");
+            let init_timeout = format!("{}s", orig.timeout_secs);
+            let raw_same = command == orig.command && cwd == init_cwd && timeout == init_timeout;
+            if raw_same && notify_changed {
+                return Ok(EditPlan::NotifyOnly(new_override));
+            }
+            let spec = model::build_spec(command, cwd, timeout, model::period(&timer.schedule))?;
+            if spec == *orig && notify_changed {
+                Ok(EditPlan::NotifyOnly(new_override))
+            } else {
+                Ok(EditPlan::CommandAndNotify {
+                    spec,
+                    notify: notify_changed.then_some(new_override),
+                })
+            }
+        }
+        None => {
+            if command.trim().is_empty() && cwd.trim().is_empty() && timeout.trim().is_empty() {
+                Ok(EditPlan::NotifyOnly(new_override))
+            } else if command.trim().is_empty() {
+                Err("작업 폴더·타임아웃은 명령이 있을 때만".into())
+            } else {
+                let spec =
+                    model::build_spec(command, cwd, timeout, model::period(&timer.schedule))?;
+                Ok(EditPlan::CommandAndNotify {
+                    spec,
+                    notify: notify_changed.then_some(new_override),
+                })
+            }
+        }
+    }
+}
+
+fn kind_to_schedule_kind(kind: Kind) -> ScheduleKind {
+    match kind {
+        Kind::Countdown => ScheduleKind::Countdown,
+        Kind::Interval => ScheduleKind::Interval,
+        Kind::Alarm => ScheduleKind::Alarm,
+    }
+}
+
 pub struct HudFormView {
     edit: Option<(String, Timer)>,
+    kind_defaults: KindDefaults,
     title: Entity<InputState>,
     when: Entity<InputState>,
     command: Entity<TextareaState>,
@@ -166,6 +247,9 @@ pub struct HudFormView {
     timeout: Entity<InputState>,
     kind: Kind,
     days: [bool; 7],
+    notify_custom: bool,
+    notify_sound: bool,
+    notify_methods: Methods,
     error: Option<String>,
     picker: PickerSession,
     kind_focus: [FocusHandle; 3],
@@ -177,13 +261,21 @@ pub struct HudFormView {
     picker_cancel_focus: FocusHandle,
     picker_apply_focus: FocusHandle,
     day_focus: [FocusHandle; 7],
+    notify_mode_focus: [FocusHandle; 2],
+    notify_sound_focus: FocusHandle,
+    notify_method_focus: [FocusHandle; 4],
     cancel_focus: FocusHandle,
     save_focus: FocusHandle,
     _when_sub: Subscription,
 }
 
 impl HudFormView {
-    pub fn new(edit: Option<(String, Timer)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        edit: Option<(String, Timer)>,
+        kind_defaults: KindDefaults,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let t = edit.as_ref().map(|(_, t)| t);
         let editing = t.is_some();
         let c = t.and_then(|t| t.command.as_ref());
@@ -191,6 +283,10 @@ impl HudFormView {
         let cmd_val = c.map_or(String::new(), |c| c.command.clone());
         let cwd_val = c.and_then(|c| c.cwd.clone()).unwrap_or_default();
         let timeout_val = c.map_or(String::new(), |c| format!("{}s", c.timeout_secs));
+        let sched_kind = t.map_or(ScheduleKind::Interval, |tm| tm.schedule.kind());
+        let orig_notify = t.map(|tm| tm.notify.clone()).unwrap_or_default();
+        let notify_custom = !orig_notify.is_empty();
+        let resolved_notify = orig_notify.resolve(kind_defaults.for_kind(sched_kind));
 
         let title = cx.new(|cx| {
             InputState::new(window, cx)
@@ -198,14 +294,15 @@ impl HudFormView {
                 .default_value(title_val)
         });
         let when = cx.new(|cx| InputState::new(window, cx).placeholder("예: 10m, 1h30m, 30s"));
+        let cmd_placeholder = match (editing, c.is_some()) {
+            (true, true) => "명령(비울 수 없음). 예: notepad.exe 오늘할일.txt",
+            (true, false) => "비우면 알림 전용 유지. 명령을 넣으면 승인 대기로 전환",
+            (false, _) => "비우면 알림 전용. 예: notepad.exe 오늘할일.txt",
+        };
         let command = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(3, 8)
-                .placeholder(if editing {
-                    "명령(비울 수 없음). 예: notepad.exe 오늘할일.txt"
-                } else {
-                    "비우면 알림 전용. 예: notepad.exe 오늘할일.txt"
-                })
+                .placeholder(cmd_placeholder)
                 .default_value(cmd_val)
         });
         let cwd = cx.new(|cx| {
@@ -238,18 +335,22 @@ impl HudFormView {
         let picker_cancel_focus = cx.focus_handle().tab_stop(true);
         let picker_apply_focus = cx.focus_handle().tab_stop(true);
         let day_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        let notify_mode_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        let notify_sound_focus = cx.focus_handle().tab_stop(true);
+        let notify_method_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let cancel_focus = cx.focus_handle().tab_stop(true);
         let save_focus = cx.focus_handle().tab_stop(true);
 
-        let initial = if editing {
-            command.read(cx).focus_handle(cx)
-        } else {
-            title.read(cx).focus_handle(cx)
+        let initial = match (editing, c.is_some()) {
+            (true, true) => command.read(cx).focus_handle(cx),
+            (true, false) => notify_mode_focus[0].clone(),
+            (false, _) => title.read(cx).focus_handle(cx),
         };
         initial.focus(window, cx);
 
         HudFormView {
             edit,
+            kind_defaults,
             title,
             when,
             command,
@@ -257,6 +358,9 @@ impl HudFormView {
             timeout,
             kind: Kind::Interval,
             days: [false; 7],
+            notify_custom,
+            notify_sound: resolved_notify.sound,
+            notify_methods: resolved_notify.methods,
             error: None,
             picker: PickerSession::default(),
             kind_focus,
@@ -268,6 +372,9 @@ impl HudFormView {
             picker_cancel_focus,
             picker_apply_focus,
             day_focus,
+            notify_mode_focus,
+            notify_sound_focus,
+            notify_method_focus,
             cancel_focus,
             save_focus,
             _when_sub: when_sub,
@@ -276,6 +383,30 @@ impl HudFormView {
 
     pub fn edit_id(&self) -> Option<&str> {
         self.edit.as_ref().map(|(id, _)| id.as_str())
+    }
+
+    pub fn edit_has_command(&self) -> bool {
+        self.edit
+            .as_ref()
+            .is_some_and(|(_, tm)| tm.command.is_some())
+    }
+
+    fn active_schedule_kind(&self) -> ScheduleKind {
+        match &self.edit {
+            Some((_, tm)) => tm.schedule.kind(),
+            None => kind_to_schedule_kind(self.kind),
+        }
+    }
+
+    fn effective_override(&self) -> NotifyOverride {
+        if self.notify_custom {
+            NotifyOverride {
+                sound: Some(self.notify_sound),
+                methods: Some(self.notify_methods.clone()),
+            }
+        } else {
+            NotifyOverride::default()
+        }
     }
 
     pub fn cancel_focus(&self) -> &FocusHandle {
@@ -375,32 +506,55 @@ impl HudFormView {
         out.push(self.command.read(cx).focus_handle(cx));
         out.push(self.cwd.read(cx).focus_handle(cx));
         out.push(self.timeout.read(cx).focus_handle(cx));
+        out.extend(self.notify_mode_focus.iter().cloned());
+        if self.notify_custom {
+            out.push(self.notify_sound_focus.clone());
+            out.extend(self.notify_method_focus.iter().cloned());
+        }
         out.push(self.cancel_focus.clone());
         out.push(self.save_focus.clone());
         out
     }
 
-    /// 저장에 성공하면 타이머 id. 실패 시 해당 필드에 오류 표시 및 포커스 이동.
+    /// 저장에 성공하면 타이머 id와 승인 유지 여부. 실패 시 해당 필드에 오류 표시 및 포커스 이동.
     pub fn submit(
         &mut self,
         store: &Store,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<String> {
+    ) -> Option<FormSubmitOutcome> {
         let v = |s: &Entity<InputState>, cx: &App| s.read(cx).value().to_string();
         let command = self.command.read(cx).value().to_string();
         let (cwd, timeout) = (v(&self.cwd, cx), v(&self.timeout, cx));
-        let r = match &self.edit {
-            // 편집 = 명령 변경(editCommand). 제목·일정은 저장소 API가 없어 바꾸지 않는다.
+        let ov = self.effective_override();
+        let now = Timestamp::now();
+        let r: Result<FormSubmitOutcome, String> = match &self.edit {
+            // 편집: UC-21 알림 전용 변경은 Store::set_notify만 호출(승인 유지),
+            // 명령 편집(및 F9 동일 명령 저장)은 Store::set_command 호출(Pending 복귀).
             Some((id, t)) => {
-                model::build_spec(&command, &cwd, &timeout, model::period(&t.schedule)).and_then(
-                    |spec| {
+                let had_cmd = t.command.is_some();
+                let was_approved = t.state.approved.is_some();
+                plan_edit_save(t, &command, &cwd, &timeout, ov).and_then(|plan| match plan {
+                    EditPlan::NotifyOnly(notify) => store
+                        .set_notify(id, notify, now)
+                        .map(|_| FormSubmitOutcome {
+                            id: id.clone(),
+                            notify_only_kept_approval: had_cmd && was_approved,
+                        })
+                        .map_err(|e| e.to_string()),
+                    EditPlan::CommandAndNotify { spec, notify } => {
                         store
-                            .set_command(id, spec, Timestamp::now())
-                            .map(|_| id.clone())
-                            .map_err(|e| e.to_string())
-                    },
-                )
+                            .set_command(id, spec, now)
+                            .map_err(|e| e.to_string())?;
+                        if let Some(n) = notify {
+                            store.set_notify(id, n, now).map_err(|e| e.to_string())?;
+                        }
+                        Ok(FormSubmitOutcome {
+                            id: id.clone(),
+                            notify_only_kept_approval: false,
+                        })
+                    }
+                })
             }
             None => {
                 let days = (1..=7u8)
@@ -417,14 +571,21 @@ impl HudFormView {
                     timeout: &timeout,
                 })
                 .and_then(|(title, sched, spec)| {
-                    store
-                        .add(&title, sched, spec, Timestamp::now())
-                        .map_err(|e| e.to_string())
+                    let id = store
+                        .add(&title, sched, spec, now)
+                        .map_err(|e| e.to_string())?;
+                    if !ov.is_empty() {
+                        store.set_notify(&id, ov, now).map_err(|e| e.to_string())?;
+                    }
+                    Ok(FormSubmitOutcome {
+                        id,
+                        notify_only_kept_approval: false,
+                    })
                 })
             }
         };
         match r {
-            Ok(id) => Some(id),
+            Ok(outcome) => Some(outcome),
             Err(e) => {
                 let target = map_form_error(&e);
                 let focus_target = match target {
@@ -524,6 +685,12 @@ impl Render for HudFormView {
                                     if f.kind != k {
                                         f.kind = k;
                                         f.picker.open = false;
+                                        if !f.notify_custom {
+                                            let kn =
+                                                f.kind_defaults.for_kind(kind_to_schedule_kind(k));
+                                            f.notify_sound = kn.sound;
+                                            f.notify_methods = kn.methods.clone();
+                                        }
                                     }
                                     let hint = match k {
                                         Kind::Alarm => "예: 09:30",
@@ -713,12 +880,146 @@ impl Render for HudFormView {
             });
         body = body.child(form_field_row("제한", "TIMEOUT", true, to_box, &t));
 
-        // UC-04 편집: 재승인 경고 상자(F9/F10/F11).
+        // 알림 NOTIFY (UC-21 & UC-04 개별 알림 오버라이드)
+        let sched_kind = self.active_schedule_kind();
+        let base_kn = self.kind_defaults.for_kind(sched_kind);
+        let default_summary = kind_default_summary(sched_kind, base_kn);
+        let inherit_note = if self.edit.is_none() {
+            format!("현재 {default_summary} (timers.json에 notify 키 저장 안 함)")
+        } else {
+            default_summary
+        };
+        let is_cmd_edit = self.edit_has_command();
+        let notify_modes = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(dim::S2))
+            .child(
+                HudOption::new("form-notify-inherit", "종류 기본값 따름")
+                    .compact()
+                    .on(!self.notify_custom)
+                    .theme(t)
+                    .track_focus(&self.notify_mode_focus[0])
+                    .accessibility_id("form-notify-inherit")
+                    .on_click(cx.listener(|f, _, _, cx| {
+                        f.notify_custom = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                HudOption::new("form-notify-custom", "이 타이머만 따로 설정")
+                    .compact()
+                    .on(self.notify_custom)
+                    .theme(t)
+                    .track_focus(&self.notify_mode_focus[1])
+                    .accessibility_id("form-notify-custom")
+                    .on_click(cx.listener(|f, _, _, cx| {
+                        if !f.notify_custom {
+                            let kn = f.kind_defaults.for_kind(f.active_schedule_kind());
+                            f.notify_sound = kn.sound;
+                            f.notify_methods = kn.methods.clone();
+                            f.notify_custom = true;
+                        }
+                        cx.notify();
+                    })),
+            );
+        let mut notify_box = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(dim::S2))
+            .child(notify_modes);
+        if self.notify_custom {
+            let method_opts = NOTIFY_METHODS
+                .iter()
+                .enumerate()
+                .map(|(mi, (m, label, mslug))| {
+                    let m = *m;
+                    let on = self.notify_methods.contains(&m);
+                    HudOption::new(("form-notify-m", mi), *label)
+                        .compact()
+                        .on(on)
+                        .theme(t)
+                        .track_focus(&self.notify_method_focus[mi])
+                        .accessibility_id(format!("form-notify-method-{mslug}"))
+                        .on_click(cx.listener(move |f, _, _, cx| {
+                            if !f.notify_methods.remove(&m) {
+                                f.notify_methods.insert(m);
+                            }
+                            cx.notify();
+                        }))
+                });
+            let custom_panel = div()
+                .id("form-notify-custom-box")
+                .accessibility_id("form-notify-custom-box")
+                .w_full()
+                .p(px(dim::S3))
+                .border_1()
+                .border_color(t.line_sub)
+                .rounded(px(dim::RADIUS))
+                .flex()
+                .flex_col()
+                .gap(px(dim::S2))
+                .child(
+                    HudToggle::new("form-notify-sound", "소리 켜기")
+                        .checked(self.notify_sound)
+                        .theme(t)
+                        .track_focus(&self.notify_sound_focus)
+                        .accessibility_id("form-notify-sound")
+                        .on_click(cx.listener(|f, _, _, cx| {
+                            f.notify_sound = !f.notify_sound;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(dim::S2))
+                        .children(method_opts),
+                );
+            notify_box = notify_box.child(custom_panel);
+            if is_cmd_edit {
+                notify_box = notify_box.child(
+                    div()
+                        .id("form-notify-safe-band")
+                        .accessibility_id("form-notify-safe-band")
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(dim::S2))
+                        .px(px(dim::S3))
+                        .py(px(dim::S2))
+                        .border_1()
+                        .border_color(t.done)
+                        .rounded(px(dim::RADIUS))
+                        .child(div().size(px(8.)).flex_none().bg(t.done))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(t.ink)
+                                .hud_type(HudType::Caption)
+                                .child("알림 설정만 바꿔 저장하면 명령 승인 해시(SHA-256)는 그대로라 재승인 없이 승인이 유지됩니다."),
+                        ),
+                );
+            }
+        } else {
+            notify_box = notify_box.child(
+                div()
+                    .text_color(t.ink_soft)
+                    .hud_type(HudType::Note)
+                    .child(inherit_note),
+            );
+        }
+        body = body.child(form_field_row("알림", "NOTIFY", true, notify_box, &t));
+
+        // UC-04 편집: 재승인 경고 상자(F9/F10/F11 + UC-21 알림 전용 변경 예외 명시).
         if let Some((_, tm)) = &self.edit {
             let main_msg = if tm.command.is_some() {
-                "저장하면 승인 대기로 돌아갑니다. 내용이 같아도 다시 승인해야 실행됩니다. 명령은 비울 수 없습니다."
+                "명령·위치·제한을 바꿔 저장하면 승인 대기로 돌아갑니다(명령 편집 저장은 내용이 같아도 재승인 필요, 명령은 비울 수 없음). 알림 설정만 바꿀 때는 승인이 유지됩니다(UC-21)."
             } else {
-                "알림 전용 타이머에 명령을 붙이면 승인 대기로 바뀌고 GUI 승인 후 실행됩니다."
+                "알림 설정만 바꿔 저장하면 바로 적용됩니다. 알림 전용 타이머에 명령을 붙이면 승인 대기로 바뀌고 GUI 승인 후 실행됩니다."
             };
             body =
                 body.child(
@@ -2371,5 +2672,92 @@ mod tests {
         assert_eq!(picker_tab_slot_count(true, false, true), 8);
         // Alarm (24h): 2 mode + 2 wheels + cancel + apply = 6
         assert_eq!(picker_tab_slot_count(true, true, true), 6);
+    }
+
+    #[test]
+    fn edit_plan_distinguishes_uc21_notify_only_from_f9_command_reapproval_and_notify_only_timers()
+    {
+        let (dir, store) = temp_store("edit-plan");
+        let now = Timestamp::now();
+        let spec = CommandSpec {
+            command: "echo hi".into(),
+            cwd: None,
+            timeout_secs: 30,
+        };
+        let id = store
+            .add(
+                "명령 타이머",
+                Schedule::Interval { secs: 60 },
+                Some(spec.clone()),
+                now,
+            )
+            .unwrap();
+        let approved = store.approve(&id, &spec.hash(), &Zoned::now()).unwrap();
+        assert_eq!(approved.state.phase, Phase::Active);
+
+        // 1) F9 회귀: 명령·위치·제한·알림 모두 기존과 같아도 명령 편집 저장이면 CommandAndNotify → Pending!
+        let f9 = plan_edit_save(&approved, "echo hi", "", "30s", NotifyOverride::default())
+            .expect("F9 valid");
+        assert_eq!(
+            f9,
+            EditPlan::CommandAndNotify {
+                spec: spec.clone(),
+                notify: None,
+            }
+        );
+
+        // 2) UC-21: 명령·위치·제한 완전 동일 + 알림 오버라이드만 변경 → NotifyOnly → Store::set_notify만 호출, 승인 유지!
+        let ov = NotifyOverride {
+            sound: Some(false),
+            methods: Some([NotifyMethod::Banner, NotifyMethod::EdgeGlow].into()),
+        };
+        let uc21 =
+            plan_edit_save(&approved, "echo hi", "", "30s", ov.clone()).expect("UC-21 valid");
+        assert_eq!(uc21, EditPlan::NotifyOnly(ov.clone()));
+        let after_notify = store.set_notify(&id, ov.clone(), now).unwrap();
+        assert_eq!(after_notify.state.phase, Phase::Active);
+        assert_eq!(after_notify.state.approved, approved.state.approved);
+        assert_eq!(after_notify.approved_at, approved.approved_at);
+
+        // 3) 명령 변경 + 알림 변경 → CommandAndNotify (재승인 + 알림 동시 반영)
+        let both = plan_edit_save(
+            &after_notify,
+            "echo changed",
+            "",
+            "30s",
+            NotifyOverride::default(),
+        )
+        .expect("both valid");
+        assert_eq!(
+            both,
+            EditPlan::CommandAndNotify {
+                spec: CommandSpec {
+                    command: "echo changed".into(),
+                    cwd: None,
+                    timeout_secs: 30,
+                },
+                notify: Some(NotifyOverride::default()),
+            }
+        );
+
+        // 4) F11: 명령 타이머에서 명령을 비우면 알림을 바꿔도 오류
+        assert!(plan_edit_save(&approved, "   ", "", "30s", ov.clone()).is_err());
+
+        // 5) 알림 전용 타이머: 명령 비우고 알림 오버라이드만 편집 → NotifyOnly (활성 유지)
+        let nid = store
+            .add("알림 전용", Schedule::Interval { secs: 60 }, None, now)
+            .unwrap();
+        let notify_timer = store.get(&nid, now).unwrap().unwrap();
+        assert_eq!(
+            plan_edit_save(&notify_timer, "", "", "", ov.clone()).unwrap(),
+            EditPlan::NotifyOnly(ov.clone())
+        );
+        // 알림 전용 타이머에 명령을 붙이면 CommandAndNotify (Pending 전환)
+        assert!(matches!(
+            plan_edit_save(&notify_timer, "echo attach", "", "15s", ov).unwrap(),
+            EditPlan::CommandAndNotify { .. }
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

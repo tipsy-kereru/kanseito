@@ -2,11 +2,12 @@
 mod gallery;
 mod hud;
 mod model;
+mod sound;
 mod tray;
 mod window;
 
 pub use seal_timer::home;
-use seal_timer::scheduler::{self, Notice, NoticeKind};
+use seal_timer::scheduler::{self, Notice};
 use seal_timer::store::Store;
 use std::sync::Arc;
 
@@ -39,15 +40,12 @@ pub fn run(hidden: bool, auto_toast: bool) {
             std::process::exit(1);
         }
     };
-    // 알림은 토스트(창이 숨어 있어도 보임) + 발화·실패 일시정지는 GIF 팝업 창.
+    // 모든 발화·실패·놓침 알림을 UI 알림 파이프라인(종류별 소리·배너·테두리 빛·OS 토스트·앱 팝업)으로 전달한다.
     let (tx, notice_rx) = futures::channel::mpsc::unbounded::<Notice>();
     scheduler::spawn(
         store.clone(),
         Arc::new(move |n: Notice| {
-            window::toast(&n.title, &n.body);
-            if matches!(n.kind, NoticeKind::Fired | NoticeKind::Failed) {
-                let _ = tx.unbounded_send(n);
-            }
+            let _ = tx.unbounded_send(n);
         }),
     );
     let ctx = window::Ctx {
