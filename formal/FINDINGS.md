@@ -26,6 +26,7 @@
 | F20 | GUI 승인 대화상자의 "거부" | 그 타이머 삭제(모델 밖) | 사용자 확정(2026-12-10, 모델 해석) |
 | F21 | run 락 획득·해제 위치 | store 락 구간 안 | 사용자 확정(2026-12-10, 모델 해석) |
 | F22 | Pending·Paused 동안 지나간 회차 | 반복: 승인·재개 시점부터 다시 셈. 단발: 실행 없이 `missed` 기록 후 완료(모델 밖) | 사용자 확정(2026-12-10, missed 완료) |
+| F23 | 끝난 단발 타이머 재사용(N12) | 이벤트 `reuse`: Active에서만, `State.init`과 같되 `running` 유지(명령 타이머 Pending·승인 해제). 세부 해석 (a)~(e) | **사용자 결정 필요**(2026-12-12, 모델 해석으로 구현) |
 
 ## F1. 생성 시 상태
 
@@ -114,6 +115,7 @@
 - 대안: `done` 단계 추가.
 - 이유: 계획의 상태 목록에 없다. 스케줄은 모델 밖이다.
 - 덧붙임(N2/N5 규약): `next_due(timer, now) == None`이면 GUI·CLI가 "완료"로 표시한다.
+- 덧붙임(N12): 완료 단계는 여전히 없다. 끝난 타이머의 재사용은 Active에서 받는 이벤트 `reuse`로 모델링한다(F23).
 
 ## F15. 승인 해시에 들어가는 것
 
@@ -167,6 +169,19 @@
 - 대안: 단발 타이머는 승인·재개 즉시 1회 실행.
 - 이유: 승인 전 시각을 지나친 명령은 사용자가 의도한 시각이 이미 지난 것이고, 승인 클릭이 곧바로 명령 실행이 되면 승인 대화상자가 "내용 확인"이 아니라 "지금 실행" 버튼이 된다. 놓친 회차를 쌓지 않는 결정 5와도 같다.
 - 구현: `src/schedule.rs` `rearm`, `src/store.rs` `Store::release`(이력 `kind = missed`), `src/runner.rs` `due`. 테스트 `r1_03_*`.
+
+## F23. 끝난 단발 타이머 재사용 (N12 요구 4, 사용자 결정 필요)
+
+- 모델: 이벤트 `reuse`(GUI "다시 시작" 버튼). "끝남"(F14 완료 또는 F22 missed)은 스케줄 사실이라 모델 밖이다: Rust `schedule::finished` = 단발 스케줄 ∧ Active ∧ `next_due == None`(GUI `ui::model::done`과 같은 판정)을 `Store::reuse`가 먼저 확인하고 아니면 오류로 거부한다. 모델은 끝난 타이머가 있을 수 있는 유일한 단계인 Active에서만 `reuse`를 받고, 그 밖(Pending·Running·Retrying·Paused)에서는 변화가 없다. 결과는 같은 명령으로 다시 만든 `State.init s.command`와 같되 `running`을 유지한다: 명령 타이머는 Pending + `approved = none`(기존 승인 해시 무효, GUI 재승인 전 실행 불가), 알림 전용은 Active, `failures = 0`, `retryWait = 0`, `last = none`. Rust는 스케줄 기준점 `created_at`을 재사용 시각으로 옮기고 `last_due`·`approved_at`을 지우며, 실행 이력(`history.jsonl`)은 그대로 두고 `kind = reuse` 레코드(이전 기준점·마지막 회차·무효화한 승인 시각, 명령 해시)를 덧붙인다.
+- 정리: `reuse_only_when_active`, `reuse_keeps_command_running`, `reuse_command_pending`, `reuse_notify_active`, `no_spawn_without_approve`, `reuse_needs_new_approval`(명령 타이머를 재사용한 뒤 `approve`가 없는 어떤 이벤트 열도 프로세스를 늘리지 않음). 기존 불변식은 `inv_step`이 새 이벤트까지 덮고 `Reachable`에 포함된다.
+- 해석이 필요했던 점(모델이 택한 것 / 대안 / 이유):
+  - (a) `last`를 지운다 / 유지 / 재사용은 "새로 만든 것과 같음"이고, 상태 GIF가 이전 결과(success·fired)가 아닌 idle로 돌아가며 GUI의 missed 판정(`last == none`)이 새 타이머와 같게 동작한다. 이전 결과는 이력에 남는다.
+  - (b) 이전 명령의 고아 프로세스(F8)가 도는 중에도 재사용을 허용하고 `running`을 유지한다 / `running > 0`이면 거부 / GUI "완료" 표시가 `running`을 보지 않아 버튼이 보이는데 눌러도 안 되는 경우를 만들지 않는다. `running`을 유지하므로 I2와 run 락 동치(F21)가 깨지지 않고, 재승인 후에도 그 프로세스가 끝날 때까지 `fire`는 `skippedOverlap`이다(시나리오 `reuse-keeps-orphan-run`).
+  - (c) 스케줄 기준점 `created_at`을 재사용 시각으로 옮긴다(원래 생성 시각은 `reuse` 이력 note에) / 별도 기준점 필드 / "다음 회차는 지금 기준"을 스케줄 코드와 GUI 진행 막대 변경 없이 만족한다. CLI `show`의 "생성" 시각은 재사용 시각이 된다.
+  - (d) Active이고 `failures > 0`(`retryDue` 직후 재시도 `fire` 전)이어도 끝남 판정이면 재사용을 받는다 / 거부 / 그 사이에 오는 재시도 `fire`는 Pending이라 버려지고(F13) 알림 전용에는 재시도가 없다. 모델 가드를 GUI 판정과 같게 둔다.
+  - (e) 설정 `reuseFinished`(기본 true)는 GUI가 버튼 표시에만 쓴다 / `Store::reuse`가 검사 / 재사용은 승인을 해제할 뿐 보안 게이트가 아니라 코어를 설정 파일과 묶지 않는다.
+- CLI/MCP: 노출하지 않는다(계획 결정 22).
+- 구현: `formal/SealTimer/Model.lean` `step .reuse`, `src/model.rs` `Event::Reuse`, `src/schedule.rs` `finished`, `src/store.rs` `Store::reuse`. 테스트 `tests/reuse.rs`, fixture 시나리오 `reuse-*`.
 
 ## 로드 검증 규약 (리뷰 N1B-R1-05, 코디네이터 triage로 확정)
 

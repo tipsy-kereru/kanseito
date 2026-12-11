@@ -94,7 +94,11 @@ fn replay(t: &Trace, label: &str, reachable: bool) -> usize {
 fn conformance_lean_fixture() {
     let f = fixture();
     assert_eq!(f.schema, 2, "fixture schema");
-    assert_eq!(f.alphabet.len(), 12, "이벤트 알파벳");
+    assert_eq!(f.alphabet.len(), 13, "이벤트 알파벳(N12: reuse 추가)");
+    assert!(
+        f.alphabet.contains(&Event::Reuse),
+        "알파벳에 reuse가 있어야 재사용 전이를 전수 대조한다"
+    );
 
     for i in &f.inits {
         assert_eq!(TimerState::new(i.command.clone()), i.state, "inits");
@@ -105,6 +109,18 @@ fn conformance_lean_fixture() {
             c.state.normalize(),
             c.normalized,
             "loadChecks[{i}] normalize"
+        );
+    }
+    // N12 재사용 시나리오(F23)가 fixture에 있어야 한다(이름으로 확인해 빠지면 실패).
+    for name in [
+        "reuse-notify-only",
+        "reuse-command-needs-reapproval",
+        "reuse-refused-unless-active",
+        "reuse-keeps-orphan-run",
+    ] {
+        assert!(
+            f.scenarios.iter().any(|s| s.name.as_deref() == Some(name)),
+            "시나리오 {name} 없음"
         );
     }
     let mut steps = 0;

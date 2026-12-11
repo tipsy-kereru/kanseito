@@ -61,6 +61,9 @@ N2의 `transition()`은 Lean `step`과 1:1이다. 이름은 아래 표를 따르
 | `recover` | `"recover"` | `Event::Recover` | store 락 안에서 `running > 0`인 타이머의 run 락을 잡을 수 있을 때(러너가 exit 없이 사라짐, F18) |
 | `retryDue` | `"retryDue"` | `Event::RetryDue` | 백오프 대기 종료(그 뒤 스케줄러가 `fire`) |
 | `pause` / `resume` | `"pause"` / `"resume"` | `Event::Pause` / `Event::Resume` | 사용자 일시정지·재개 |
+| `reuse` | `"reuse"` | `Event::Reuse` | GUI 완료 보드 "다시 시작"(N12, F23). `Store::reuse`가 끝남(`schedule::finished`)을 먼저 확인. CLI/MCP 없음 |
+
+`reuse`의 결과(F23): Active가 아니면 변화 없음. Active면 `State.init command`와 같되 `running` 유지: 명령 타이머 → Pending·`approved = null`, 알림 전용 → Active, `failures = 0`, `retryWait = 0`, `last = null`.
 
 `fire`의 결과(F2): Pending·Paused → 변화 없음(F13), 재시도 대기 → `last = skippedRetrying`, 실행 중(`running > 0`) → `last = skippedOverlap`, 알림 전용 Active → `last = notified`, 명령 타이머 Active이고 승인 해시 = 명령 해시 → Running(spawn), 그 밖(변조된 저장 상태) → 변화 없음.
 
@@ -106,8 +109,9 @@ N2의 `transition()`은 Lean `step`과 1:1이다. 이름은 아래 표를 따르
 | I4 `editCommand`는 항상 Pending | `i4_edit_pending`, `i4_command_change_needs_reapproval`, `i4_approval_only_by_approve` |
 | 크래시 복구(F18) | `recover_clears`, `recover_counts_failure` |
 | 로드 검증 | `valid_iff_inv`, `inv_normalize`, `normalize_of_inv`, `load_normalizes`, `demote_needs_approval` |
+| 재사용(N12, F23) | `reuse_only_when_active`, `reuse_keeps_command_running`, `reuse_command_pending`, `reuse_notify_active`, `no_spawn_without_approve`, `reuse_needs_new_approval`(명령 타이머 재사용 후 `approve` 없는 어떤 이벤트 열도 프로세스를 늘리지 않음) |
 
-비공허성: `Theorems.lean`의 `example`이 성공 경로, 30/60/120초 재시도(유실 포함) 후 `paused(failed)`, 알림 전용 fire, 동시 fire의 `skippedOverlap`, 실행 중 편집 후 재승인, 이전 해시 승인 무시, 변조 상태의 강등을 `decide`로 보인다. 가드 하나씩을 깨뜨린 mutant 8개가 모두 증명을 실패시켰다. 기록: `D:\agent-workspace\workspaces\seal-timer\reports\N1a\r1fix\mutants.md`.
+비공허성: `Theorems.lean`의 `example`이 성공 경로, 30/60/120초 재시도(유실 포함) 후 `paused(failed)`, 알림 전용 fire, 동시 fire의 `skippedOverlap`, 실행 중 편집 후 재승인, 이전 해시 승인 무시, 변조 상태의 강등을 `decide`로 보인다. 가드 하나씩을 깨뜨린 mutant 8개가 모두 증명을 실패시켰다. 기록: `D:\agent-workspace\workspaces\seal-timer\reports\N1a\r1fix\mutants.md`. N12 재사용: `example`이 알림 전용 재사용 후 재발화, 명령 타이머 재사용 후 재승인 전 `fire` 무효·재승인 후 실행, 실행·재시도 대기·일시정지 중 거부, 고아 프로세스 유지를 보이고, `reuse`의 가드 하나씩을 깨뜨린 mutant 4개가 모두 증명을 실패시켰다(`reports\N12\a-core\mutants.md`).
 
 I1은 이중 가드다. `approve`가 현재 해시만 받고 `editCommand`가 승인을 지우므로 도달 가능한 상태에서는 `fire`의 해시 비교 없이도 `i1_armed_approved`가 성립한다. `fire`의 해시 비교를 지운 mutant는 전이 수준 정리 `i1_spawn_needs_approval`과 시나리오 `i1-tampered-store-fire-refused`로 잡히고, `approve`의 해시 비교를 지운 mutant는 도달 가능 정리 `i1_armed_approved`(귀납 불변식)로 잡힌다.
 
@@ -116,7 +120,7 @@ I1은 이중 가드다. `approve`가 현재 해시만 받고 `editCommand`가 �
 ```text
 {
   "schema": 2,
-  "alphabet": [Event, ...],                       // 생성에 쓴 이벤트 12개
+  "alphabet": [Event, ...],                       // 생성에 쓴 이벤트 13개(N12부터 reuse 포함)
   "inits": [{"command": Hash | null, "state": State}, ...],
                                                    // TimerState::new(command) == state 이어야 한다
   "loadChecks": [{"state": State, "valid": Bool, "normalized": State}, ...],
@@ -132,10 +136,10 @@ State = {"phase", "command", "approved", "running", "failures", "retryWait", "la
 
 ### 생성 범위와 크기 근거
 
-- 알파벳 12개: `approve 1`, `approve 2`, `editCommand 1`, `editCommand 2`, `fire`, `exit ok|fail|timeout`, `recover`, `retryDue`, `pause`, `resume`. 해시 두 개면 현재 명령과 이전 명령을 구별할 수 있다. 초기 상태 2개: 알림 전용(`command = null`), 명령 1 타이머.
-- 깊이 k 이하 모든 이벤트 열을 그대로 쓰면 깊이 6에서 2 × 12⁶ ≈ 600만 trace로 5MB를 크게 넘는다. 대신 상태로 몫을 취한 전수 탐색을 쓴다. 초기 상태에서 너비 우선 탐색을 하되 처음 도달한 상태만 확장하고, 도달 가능한 상태마다 최단 경로 + 이벤트 하나로 trace 하나를 만든다. 결과: 도달 가능 상태 254개 전부(탐색이 닫히는 깊이 = 최단 경로 최대 14), trace 254 × 12 = 3,048개, 이름 있는 시나리오 15개, 로드 검사 16개, 파일 3,601,436바이트(≤ 5MB).
+- 알파벳 13개: `approve 1`, `approve 2`, `editCommand 1`, `editCommand 2`, `fire`, `exit ok|fail|timeout`, `recover`, `retryDue`, `pause`, `resume`, `reuse`(N12). 해시 두 개면 현재 명령과 이전 명령을 구별할 수 있다. 초기 상태 2개: 알림 전용(`command = null`), 명령 1 타이머.
+- 깊이 k 이하 모든 이벤트 열을 그대로 쓰면 깊이 6에서 2 × 12⁶ ≈ 600만 trace로 5MB를 크게 넘는다. 대신 상태로 몫을 취한 전수 탐색을 쓴다. 초기 상태에서 너비 우선 탐색을 하되 처음 도달한 상태만 확장하고, 도달 가능한 상태마다 최단 경로 + 이벤트 하나로 trace 하나를 만든다. 결과(N12): 도달 가능 상태 254개 전부(`reuse`의 결과는 모두 이미 도달 가능한 상태라 수 불변, 탐색이 닫히는 깊이 = 최단 경로 최대 14), trace 254 × 13 = 3,302개, 이름 있는 시나리오 19개, 로드 검사 16개, 파일 3,903,825바이트(≤ 5MB).
 - 근거: `step`은 관찰 가능한 상태만의 함수다. Rust `transition()`이 같은 상태만의 순수 함수이고 모든 도달 가능 (상태, 이벤트) 쌍에서 일치하면, 이 알파벳 위의 어떤 길이의 이벤트 열에서도 모델과 일치한다. 따라서 깊이 제한보다 강한 덮음이다. 전제: Rust 상태에 비교되지 않는 숨은 필드가 전이에 영향을 주면 이 논증은 깨진다.
-- 이름 있는 시나리오: `success-path`, `notify-only`, `i1-fire-before-approval`, `i1-stale-approval-after-edit`, `i1-tampered-store-fire-refused`, `i2-concurrent-fire-skipped`, `i2-edit-during-run-blocks-restart`, `i2-fire-during-backoff-dropped`, `i3-backoff-then-paused`, `i3-success-resets-failures`, `i4-edit-from-every-phase`, `pause-during-run`, `crash-recover-running`, `crash-recover-orphan`, `spawn-failure`.
+- 이름 있는 시나리오: `success-path`, `notify-only`, `i1-fire-before-approval`, `i1-stale-approval-after-edit`, `i1-tampered-store-fire-refused`, `i2-concurrent-fire-skipped`, `i2-edit-during-run-blocks-restart`, `i2-fire-during-backoff-dropped`, `i3-backoff-then-paused`, `i3-success-resets-failures`, `i4-edit-from-every-phase`, `pause-during-run`, `crash-recover-running`, `crash-recover-orphan`, `spawn-failure`, `reuse-notify-only`, `reuse-command-needs-reapproval`, `reuse-refused-unless-active`, `reuse-keeps-orphan-run`.
 
 ## 한계
 
@@ -143,5 +147,5 @@ State = {"phase", "command", "approved", "running", "failures", "retryWait", "la
 - 타이머 하나만 모델링한다. 타이머 사이의 상호작용과 저장 파일의 원자적 쓰기는 다루지 않는다.
 - 해시는 라벨 두 개(1, 2)로만 생성한다. 해시 충돌·해시 함수 자체는 모델 밖이다.
 - 같은 사용자 권한의 프로세스는 저장 JSON을 직접 고칠 수 있다. GUI 승인 게이트의 보호 범위는 공식 CLI/MCP 경로이며 파일 직접 변조는 범위 밖이다(F16). 로드 검증은 일관성 없는 변조만 강등한다. `command`와 `approved`를 같은 값으로 맞춘 변조는 유효한 상태라 막지 못한다.
-- 단발 타이머(countdown, 요일 없는 alarm)의 "완료" 상태는 없다(F14).
+- 단발 타이머(countdown, 요일 없는 alarm)의 "완료" 상태는 없다(F14). "끝남" 판정은 스케줄(모델 밖)이고, 모델은 `reuse`를 Active에서만 받는다(F23).
 - 증명은 규칙이 서로 모순 없이 불변식을 강제함을 보일 뿐, Rust 구현이 이를 따르는지는 conformance 테스트와 리뷰가 확인한다.

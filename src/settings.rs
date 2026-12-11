@@ -1,0 +1,191 @@
+//! 앱 설정 `SEAL_TIMER_HOME/settings.json`(N12 요구 2·4·6). GUI만 읽고 쓴다(CLI/MCP 노출 없음).
+//!
+//! 규약:
+//! - 파일이 없거나 필드가 빠지면 기본값(`#[serde(default)]`). 기본값은 N12 이전 동작과 같다.
+//! - 알 수 없는 최상위 필드는 `extra`에 보존해 다시 저장할 때 그대로 쓴다(새 버전이 쓴 필드를 이전
+//!   버전이 지우지 않게). 종류별 알림 객체(`KindNotify`) 안의 알 수 없는 필드는 무시한다(저장 시 빠짐).
+//! - 읽기·파싱 실패는 기본값 + 오류 문자열(`Loaded::error`)이고 파일은 건드리지 않는다. 그 상태에서
+//!   `save`하면 읽을 수 없던 원본을 `settings.json.bad-<unix ms>`로 옮긴 뒤 쓴다(데이터 손실 없음).
+//! - 저장은 `timers.json`과 같은 임시 파일 → fsync → rename(`store::write_atomic`). 쓰는 쪽은 단일
+//!   인스턴스 GUI 하나라 store 락은 쓰지 않는다.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::schedule::Schedule;
+use crate::store::{Result, Timer, write_atomic};
+
+pub const FILE_NAME: &str = "settings.json";
+
+/// 창 닫기(X) 동작.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CloseAction {
+    /// 트레이로 숨기고 스케줄러는 계속.
+    #[default]
+    Tray,
+    /// 앱 종료.
+    Quit,
+}
+
+/// 알림 방식. 어떤 알림(알림 전용 발화·실패·missed)이 어느 방식으로 나가는지는 GUI(N12c)가 정한다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyMethod {
+    /// 상단 HUD 배너.
+    Banner,
+    /// 화면 테두리 글로우.
+    EdgeGlow,
+    /// OS 토스트.
+    OsToast,
+    /// 앱 팝업(GIF 창). N12 이전 동작: 알림 전용 발화와 실패에만 뜬다.
+    AppPopup,
+}
+
+pub type Methods = BTreeSet<NotifyMethod>;
+
+/// 타이머 종류 하나의 알림 설정.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KindNotify {
+    pub sound: bool,
+    pub methods: Methods,
+}
+
+impl Default for KindNotify {
+    /// N12 이전 동작: OS 토스트(시스템 알림음 포함, 결정 9) + 앱 팝업.
+    fn default() -> Self {
+        KindNotify {
+            sound: true,
+            methods: [NotifyMethod::OsToast, NotifyMethod::AppPopup].into(),
+        }
+    }
+}
+
+/// 종류별 알림 기본값. `interval`은 반복 타이머다.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KindDefaults {
+    pub countdown: KindNotify,
+    pub interval: KindNotify,
+    pub alarm: KindNotify,
+}
+
+impl KindDefaults {
+    pub fn for_schedule(&self, s: &Schedule) -> &KindNotify {
+        match s {
+            Schedule::Countdown { .. } => &self.countdown,
+            Schedule::Interval { .. } => &self.interval,
+            Schedule::Alarm { .. } => &self.alarm,
+        }
+    }
+}
+
+/// 타이머별 알림 오버라이드(`store::Timer::notify`). `None`인 항목은 종류 기본값을 따른다.
+/// 명령 승인 해시(F15)에 들어가지 않는다: 무엇을 실행하는지가 아니라 어떻게 알리는지라서다.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotifyOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sound: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub methods: Option<Methods>,
+}
+
+impl NotifyOverride {
+    /// 오버라이드가 없음 = 저장하지 않는다(이전 `timers.json`과 바이트 단위로 같게).
+    pub fn is_empty(&self) -> bool {
+        self.sound.is_none() && self.methods.is_none()
+    }
+
+    pub fn resolve(&self, base: &KindNotify) -> KindNotify {
+        KindNotify {
+            sound: self.sound.unwrap_or(base.sound),
+            methods: self.methods.clone().unwrap_or_else(|| base.methods.clone()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    pub close_action: CloseAction,
+    /// 끝난 단발 타이머의 "다시 시작(재사용)" 버튼을 보일지. GUI가 읽는다. `Store::reuse`는 이 값을
+    /// 보지 않는다(재사용은 승인을 해제할 뿐이라 보안 게이트가 아니다).
+    pub reuse_finished: bool,
+    pub notify: KindDefaults,
+    /// 알 수 없는 최상위 필드(보존).
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            close_action: CloseAction::default(),
+            reuse_finished: true,
+            notify: KindDefaults::default(),
+            extra: Map::new(),
+        }
+    }
+}
+
+impl Settings {
+    /// 타이머 하나에 실제로 적용할 알림: 종류 기본값 위에 타이머 오버라이드.
+    pub fn notify_for(&self, timer: &Timer) -> KindNotify {
+        timer
+            .notify
+            .resolve(self.notify.for_schedule(&timer.schedule))
+    }
+}
+
+/// `load` 결과. `error`가 있으면 `settings`는 기본값이고 파일은 그대로다.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Loaded {
+    pub settings: Settings,
+    pub error: Option<String>,
+}
+
+pub fn path(dir: &Path) -> PathBuf {
+    dir.join(FILE_NAME)
+}
+
+fn read(dir: &Path) -> std::result::Result<Option<Settings>, String> {
+    let p = path(dir);
+    match fs::read(&p) {
+        Ok(b) => serde_json::from_slice(&b)
+            .map(Some)
+            .map_err(|e| format!("{} 파싱 실패: {e}", p.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{} 읽기 실패: {e}", p.display())),
+    }
+}
+
+/// 설정 읽기. 실패해도 기본값으로 계속하고 오류를 돌려준다(파일은 바꾸지 않음).
+pub fn load(dir: &Path) -> Loaded {
+    match read(dir) {
+        Ok(s) => Loaded {
+            settings: s.unwrap_or_default(),
+            error: None,
+        },
+        Err(e) => Loaded {
+            settings: Settings::default(),
+            error: Some(e),
+        },
+    }
+}
+
+/// 원자적 저장. 기존 파일을 파싱할 수 없으면 먼저 `settings.json.bad-<unix ms>`로 옮겨 보존한다.
+pub fn save(dir: &Path, s: &Settings) -> Result<()> {
+    let p = path(dir);
+    if p.exists() && read(dir).is_err() {
+        let ms = jiff::Timestamp::now().as_millisecond();
+        fs::rename(&p, dir.join(format!("{FILE_NAME}.bad-{ms}")))?;
+    }
+    write_atomic(&p, &serde_json::to_vec_pretty(s)?)
+}

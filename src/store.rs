@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::model::{Event, Hash, Outcome, Phase, TimerState, transition};
-use crate::schedule::{Schedule, rearm};
+use crate::schedule::{Schedule, finished, rearm};
+use crate::settings::NotifyOverride;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -81,6 +82,10 @@ pub struct Timer {
     pub retry_at: Option<Timestamp>,
     /// 현재 명령을 승인한 시각(결정 14: GUI가 항상 표시).
     pub approved_at: Option<Timestamp>,
+    /// 타이머별 알림 오버라이드(N12 요구 6). 없으면 종류 기본값(`settings.json`)을 따른다. 승인 해시에
+    /// 들어가지 않고(F15는 명령·cwd·타임아웃만) 비어 있으면 저장하지 않는다(이전 파일 호환).
+    #[serde(default, skip_serializing_if = "NotifyOverride::is_empty")]
+    pub notify: NotifyOverride,
 }
 
 impl Timer {
@@ -114,6 +119,8 @@ pub enum Kind {
     Demote,
     /// Pending·Paused 동안 단발 타이머의 회차가 지나 실행 없이 완료(F22).
     Missed,
+    /// 끝난 단발 타이머를 GUI에서 재사용(N12, F23). `note`에 이전 기준점·회차·승인.
+    Reuse,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,7 +246,8 @@ impl Store {
             .max()
             .map_or(stored, |m| stored.max(m + 1));
         let id = format!("t{n}");
-        l.write_atomic(&counter, (n + 1).to_string().as_bytes())?;
+        // store 락을 쥐고 쓴다(`l`).
+        write_atomic(&counter, (n + 1).to_string().as_bytes())?;
         let state = TimerState::new(command.as_ref().map(CommandSpec::hash));
         timers.insert(
             id.clone(),
@@ -252,6 +260,7 @@ impl Store {
                 last_due: None,
                 retry_at: None,
                 approved_at: None,
+                notify: NotifyOverride::default(),
             },
         );
         l.save(&timers)?;
@@ -304,6 +313,47 @@ impl Store {
         let t = t.clone();
         l.save(&timers)?;
         Ok(t)
+    }
+
+    /// 끝난 단발 타이머 재사용(N12, F23). **GUI만 부른다**: CLI/MCP에 노출하지 않는다(계획 결정 22).
+    /// 끝남(`schedule::finished`: F14 완료 또는 F22 missed)이 아니면 오류다. 같은 설정으로 지금 다시
+    /// 만든 것과 같다: 모델 `reuse`(명령 타이머는 Pending·승인 해제, 알림 전용은 Active), 스케줄 기준점
+    /// `created_at`을 `now`로, `last_due` 없음. 이력(`history.jsonl`)은 그대로 두고 `reuse` 레코드를 덧붙인다.
+    pub fn reuse(&self, id: &str, now: &Zoned) -> Result<Timer> {
+        let ts = now.timestamp();
+        let l = self.lock()?;
+        let mut timers = l.load(ts)?;
+        let t = timers
+            .get_mut(id)
+            .ok_or_else(|| format!("타이머 없음: {id}"))?;
+        if !finished(t, now) {
+            return Err(format!("끝나지 않은 타이머는 재사용할 수 없음: {id}").into());
+        }
+        let mut e = HistoryEntry::new(id, Kind::Reuse, ts);
+        e.command_hash = t.state.command.clone();
+        e.note = Some(format!(
+            "재사용: 이전 기준점 {}, 마지막 회차 {}, 이전 승인 {}",
+            t.created_at,
+            t.last_due.map_or("없음".into(), |d| d.to_string()),
+            match (&t.state.approved, t.approved_at) {
+                (Some(_), Some(at)) => format!("{at}(무효화)"),
+                (Some(_), None) => "시각 없음(무효화)".into(),
+                (None, _) => "없음".into(),
+            }
+        ));
+        t.apply(&Event::Reuse, ts);
+        t.approved_at = None;
+        t.created_at = ts;
+        t.last_due = None;
+        let t = t.clone();
+        l.save(&timers)?;
+        l.append(&e)?;
+        Ok(t)
+    }
+
+    /// 타이머별 알림 오버라이드 설정(GUI). 상태 전이가 아니고 승인·명령 해시에 영향이 없다.
+    pub fn set_notify(&self, id: &str, notify: NotifyOverride, now: Timestamp) -> Result<Timer> {
+        self.update(id, now, |t| t.notify = notify)
     }
 
     /// 삭제(F11·F20). 실행 중 프로세스는 계속 돌고 그 결과는 이력에만 남는다.
@@ -394,19 +444,7 @@ impl Locked<'_> {
     }
 
     pub fn save(&self, timers: &Timers) -> Result<()> {
-        self.write_atomic(&self.data(), &serde_json::to_vec_pretty(timers)?)
-    }
-
-    /// 임시 파일에 쓰고 fsync 후 rename(원자적 교체).
-    fn write_atomic(&self, path: &Path, bytes: &[u8]) -> Result<()> {
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, path)?;
-        Ok(())
+        write_atomic(&self.data(), &serde_json::to_vec_pretty(timers)?)
     }
 
     pub fn append(&self, e: &HistoryEntry) -> Result<()> {
@@ -423,4 +461,16 @@ impl Locked<'_> {
     pub fn store(&self) -> &Store {
         self.store
     }
+}
+
+/// 임시 파일에 쓰고 fsync 후 rename(원자적 교체). `timers.json`·`next_id`·`settings.json`이 같이 쓴다.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let mut f = File::create(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, path)?;
+    Ok(())
 }

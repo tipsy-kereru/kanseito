@@ -10,6 +10,7 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp, Zoned};
 use serde::{Deserialize, Serialize};
 
+use crate::model::Phase;
 use crate::store::Timer;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +50,14 @@ impl Schedule {
             Schedule::Interval { .. } => false,
         }
     }
+}
+
+/// 끝난 타이머: Active인 단발 타이머의 회차가 소비됨(F14 완료, F22 missed 포함). GUI `ui::model::done`과
+/// 같은 판정이며 `Store::reuse`의 가드다(N12, F23).
+pub fn finished(timer: &Timer, now: &Zoned) -> bool {
+    timer.schedule.one_shot()
+        && timer.state.phase == Phase::Active
+        && next_due(timer, now).is_none()
 }
 
 /// 승인·재개로 Pending·Paused에서 Active가 될 때 부른다. 반복 타이머는 기준점을 `now`로 옮겨 즉시

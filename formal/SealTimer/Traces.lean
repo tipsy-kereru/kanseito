@@ -18,7 +18,7 @@ open Lean
 /-- Two command hashes suffice to tell the current command from a previous one. -/
 def alphabet : List Event :=
   [.approve 1, .approve 2, .editCommand 1, .editCommand 2, .fire, .exit .ok, .exit .fail,
-   .exit .timeout, .recover, .retryDue, .pause, .resume]
+   .exit .timeout, .recover, .retryDue, .pause, .resume, .reuse]
 
 /-- A notification-only timer and a timer created with command 1. -/
 def inits : List (Option Hash) := [none, some 1]
@@ -57,6 +57,7 @@ def Event.toJson : Event → Json
   | .retryDue => "retryDue"
   | .pause => "pause"
   | .resume => "resume"
+  | .reuse => "reuse"
 
 def optJson {α} (f : α → Json) : Option α → Json
   | some a => f a
@@ -129,7 +130,15 @@ def namedScenarios : List (String × Option Hash × List Event) :=
    ("pause-during-run", some 1, [.approve 1, .fire, .pause, .exit .fail, .resume, .fire]),
    ("crash-recover-running", some 1, [.approve 1, .fire, .recover, .recover, .retryDue, .fire]),
    ("crash-recover-orphan", some 1, [.approve 1, .fire, .editCommand 2, .recover, .approve 2, .fire]),
-   ("spawn-failure", some 1, [.approve 1, .fire, .exit .fail])]
+   ("spawn-failure", some 1, [.approve 1, .fire, .exit .fail]),
+   ("reuse-notify-only", none, [.fire, .reuse, .fire, .reuse, .pause, .reuse, .resume, .reuse]),
+   ("reuse-command-needs-reapproval", some 1,
+     [.approve 1, .fire, .exit .ok, .reuse, .fire, .approve 1, .fire, .exit .ok]),
+   ("reuse-refused-unless-active", some 1,
+     [.reuse, .approve 1, .fire, .reuse, .exit .fail, .reuse, .retryDue, .pause, .reuse, .resume,
+      .reuse]),
+   ("reuse-keeps-orphan-run", some 1,
+     [.approve 1, .fire, .editCommand 2, .approve 2, .reuse, .approve 2, .fire, .exit .ok, .fire])]
 
 def scenarios : List (String × State × List Event) :=
   namedScenarios.map (fun (n, c, es) => (n, State.init c, es)) ++

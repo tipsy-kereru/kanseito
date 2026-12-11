@@ -310,6 +310,7 @@ mod tests {
             last_due: None,
             retry_at: None,
             approved_at: None,
+            notify: Default::default(),
         }
     }
 
