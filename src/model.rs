@@ -58,6 +58,8 @@ pub enum Event {
     RetryDue,
     Pause,
     Resume,
+    /// 끝난 단발 타이머의 GUI 재사용(N12, F23). 끝났는지(스케줄)는 모델 밖이라 `Store::reuse`가 먼저 확인한다.
+    Reuse,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,6 +270,23 @@ pub fn transition(s: &TimerState, e: &Event) -> TimerState {
             Phase::Paused(_) => TimerState {
                 phase: Phase::Active,
                 failures: 0,
+                ..s.clone()
+            },
+            _ => s.clone(),
+        },
+        // 같은 명령으로 다시 만든 것과 같다(`TimerState::new`): 명령 타이머는 승인을 잃고 Pending,
+        // 실행 중인 프로세스 수는 그대로 센다(I2).
+        Event::Reuse => match s.phase {
+            Phase::Active => TimerState {
+                phase: if s.command.is_some() {
+                    Phase::Pending
+                } else {
+                    Phase::Active
+                },
+                approved: None,
+                failures: 0,
+                retry_wait: 0,
+                last: None,
                 ..s.clone()
             },
             _ => s.clone(),

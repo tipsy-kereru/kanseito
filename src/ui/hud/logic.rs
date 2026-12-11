@@ -449,6 +449,7 @@ pub fn history_chip(e: &HistoryEntry) -> (&'static str, ChipTone) {
         (HistoryKind::Recover, _) => ("복구", ChipTone::Danger),
         (HistoryKind::Fire, None) => ("발화", ChipTone::Ink),
         (HistoryKind::Run, None) => ("실행", ChipTone::Ink),
+        (HistoryKind::Reuse, _) => ("재사용", ChipTone::Ink),
     }
 }
 
@@ -806,6 +807,7 @@ mod tests {
                 last_due: None,
                 retry_at: None,
                 approved_at: None,
+                notify: Default::default(),
             }
         };
 

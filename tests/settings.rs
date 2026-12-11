@@ -1,0 +1,292 @@
+//! N12 `settings.json` 스키마와 타이머별 알림 오버라이드(`Timer::notify`) 테스트. 항상 임시 폴더.
+
+use std::fs;
+
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use seal_timer::model::Phase;
+use seal_timer::schedule::Schedule;
+use seal_timer::settings::{
+    self, CloseAction, KindNotify, Loaded, NotifyMethod, NotifyOverride, Settings,
+};
+use seal_timer::store::{CommandSpec, Store};
+use serde_json::{Value, json};
+
+fn dir() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
+}
+
+fn files(d: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(d)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn missing_file_gives_current_behavior_defaults() {
+    let d = dir();
+    let Loaded { settings: s, error } = settings::load(d.path());
+    assert_eq!(error, None);
+    assert_eq!(s, Settings::default());
+    assert_eq!(s.close_action, CloseAction::Tray);
+    assert!(s.reuse_finished);
+    let base = KindNotify {
+        sound: true,
+        methods: [NotifyMethod::OsToast, NotifyMethod::AppPopup].into(),
+    };
+    for k in [&s.notify.countdown, &s.notify.interval, &s.notify.alarm] {
+        assert_eq!(k, &base);
+    }
+    assert!(s.extra.is_empty());
+    assert!(files(d.path()).is_empty(), "읽기는 파일을 만들지 않음");
+}
+
+#[test]
+fn partial_file_fills_missing_fields_with_defaults() {
+    let d = dir();
+    fs::write(
+        settings::path(d.path()),
+        r#"{"closeAction": "quit", "notify": {"alarm": {"sound": false}, "interval": {"methods": ["banner", "edge_glow"]}}}"#,
+    )
+    .unwrap();
+    let Loaded { settings: s, error } = settings::load(d.path());
+    assert_eq!(error, None);
+    assert_eq!(s.close_action, CloseAction::Quit);
+    assert!(s.reuse_finished, "빠진 필드 = 기본값");
+    assert!(!s.notify.alarm.sound);
+    assert_eq!(s.notify.alarm.methods, KindNotify::default().methods);
+    assert!(s.notify.interval.sound);
+    assert_eq!(
+        s.notify.interval.methods,
+        [NotifyMethod::Banner, NotifyMethod::EdgeGlow].into()
+    );
+    assert_eq!(s.notify.countdown, KindNotify::default());
+}
+
+#[test]
+fn unknown_top_level_fields_survive_a_save() {
+    let d = dir();
+    fs::write(
+        settings::path(d.path()),
+        r#"{"reuseFinished": false, "futureThing": {"a": [1, 2]}, "notify": {"countdown": {"futureKnob": 3}}}"#,
+    )
+    .unwrap();
+    let mut s = settings::load(d.path()).settings;
+    assert!(!s.reuse_finished);
+    assert_eq!(s.extra.get("futureThing"), Some(&json!({"a": [1, 2]})));
+    s.close_action = CloseAction::Quit;
+    settings::save(d.path(), &s).unwrap();
+
+    let raw: Value = serde_json::from_slice(&fs::read(settings::path(d.path())).unwrap()).unwrap();
+    assert_eq!(
+        raw["futureThing"],
+        json!({"a": [1, 2]}),
+        "최상위 미지 필드 보존"
+    );
+    assert_eq!(raw["closeAction"], json!("quit"));
+    assert_eq!(raw["reuseFinished"], json!(false));
+    assert!(
+        raw["notify"]["countdown"].get("futureKnob").is_none(),
+        "중첩 미지 필드는 무시"
+    );
+    assert_eq!(settings::load(d.path()).settings, s);
+}
+
+#[test]
+fn corrupt_file_reports_error_keeps_file_and_backs_it_up_on_save() {
+    let d = dir();
+    let p = settings::path(d.path());
+    let bad = b"{\"closeAction\": \"tray\", oops";
+    fs::write(&p, bad).unwrap();
+    let Loaded { settings: s, error } = settings::load(d.path());
+    assert_eq!(s, Settings::default(), "읽기 실패 = 기본값");
+    assert!(error.unwrap().contains("파싱 실패"));
+    assert_eq!(fs::read(&p).unwrap(), bad, "load는 파일을 바꾸지 않음");
+
+    settings::save(d.path(), &s).unwrap();
+    let names = files(d.path());
+    let backup: Vec<_> = names
+        .iter()
+        .filter(|n| n.starts_with("settings.json.bad-"))
+        .collect();
+    assert_eq!(backup.len(), 1, "{names:?}");
+    assert_eq!(
+        fs::read(d.path().join(backup[0])).unwrap(),
+        bad,
+        "원본 보존"
+    );
+    assert_eq!(settings::load(d.path()).error, None);
+    assert!(!names.iter().any(|n| n.ends_with(".tmp")));
+}
+
+#[test]
+fn invalid_values_are_errors_not_silent_defaults() {
+    for text in [
+        r#"{"closeAction": "minimize"}"#,
+        r#"{"reuseFinished": "yes"}"#,
+        r#"{"notify": {"alarm": {"methods": ["siren"]}}}"#,
+        r#"[]"#,
+    ] {
+        let d = dir();
+        fs::write(settings::path(d.path()), text).unwrap();
+        let l = settings::load(d.path());
+        assert!(l.error.is_some(), "{text}");
+        assert_eq!(l.settings, Settings::default());
+    }
+}
+
+#[test]
+fn save_is_atomic_roundtrip_with_snake_case_methods() {
+    let d = dir();
+    let mut s = Settings::default();
+    s.notify.countdown.methods = [NotifyMethod::EdgeGlow, NotifyMethod::OsToast].into();
+    s.notify.alarm.sound = false;
+    settings::save(d.path(), &s).unwrap();
+    assert_eq!(
+        files(d.path()),
+        vec!["settings.json".to_string()],
+        "임시 파일 없음"
+    );
+    let raw: Value = serde_json::from_slice(&fs::read(settings::path(d.path())).unwrap()).unwrap();
+    assert_eq!(
+        raw["notify"]["countdown"]["methods"],
+        json!(["edge_glow", "os_toast"])
+    );
+    assert_eq!(raw["closeAction"], json!("tray"));
+    assert_eq!(settings::load(d.path()).settings, s);
+    // 덮어쓰기도 같은 경로.
+    s.close_action = CloseAction::Quit;
+    settings::save(d.path(), &s).unwrap();
+    assert_eq!(
+        settings::load(d.path()).settings.close_action,
+        CloseAction::Quit
+    );
+    assert_eq!(files(d.path()), vec!["settings.json".to_string()]);
+}
+
+// ---- 타이머별 오버라이드 + 이전 timers.json 호환 ----
+
+fn spec() -> CommandSpec {
+    CommandSpec {
+        command: "exit 0".into(),
+        cwd: None,
+        timeout_secs: 10,
+    }
+}
+
+/// N12 이전 형식(`notify` 필드 없음) 그대로의 `timers.json`.
+fn legacy_timers_json() -> String {
+    let h = spec().hash().0;
+    format!(
+        r#"{{
+  "t1": {{
+    "title": "old notify",
+    "schedule": {{ "countdown": {{ "secs": 60 }} }},
+    "command": null,
+    "state": {{ "phase": "active", "command": null, "approved": null, "running": 0, "failures": 0, "retryWait": 0, "last": null }},
+    "createdAt": "2026-12-10T00:00:00Z",
+    "lastDue": null,
+    "retryAt": null,
+    "approvedAt": null
+  }},
+  "t2": {{
+    "title": "old command",
+    "schedule": {{ "interval": {{ "secs": 600 }} }},
+    "command": {{ "command": "exit 0", "cwd": null, "timeoutSecs": 10 }},
+    "state": {{ "phase": "active", "command": "{h}", "approved": "{h}", "running": 0, "failures": 0, "retryWait": 0, "last": "success" }},
+    "createdAt": "2026-12-10T00:00:00Z",
+    "lastDue": "2026-12-10T00:10:00Z",
+    "retryAt": null,
+    "approvedAt": "2026-12-10T00:01:00Z"
+  }}
+}}"#
+    )
+}
+
+#[test]
+fn legacy_timers_json_loads_unchanged_and_saves_without_notify_key() {
+    let d = dir();
+    let p = d.path().join("timers.json");
+    fs::write(&p, legacy_timers_json()).unwrap();
+    let s = Store::open(d.path()).unwrap();
+    let now = Timestamp::now();
+    let timers = s.list(now).unwrap();
+    assert_eq!(timers.len(), 2);
+    for t in timers.values() {
+        assert!(t.notify.is_empty(), "오버라이드 없음 = 종류 기본값");
+    }
+    let t2 = &timers["t2"];
+    assert_eq!(t2.state.phase, Phase::Active, "강등 없음(승인 유지)");
+    assert_eq!(t2.state.approved, Some(spec().hash()));
+    assert!(s.history().unwrap().is_empty(), "로드 검증 강등 없음");
+
+    // 다른 필드 변경 후 저장해도 `notify` 키는 생기지 않는다(이전 버전이 읽는 형식 그대로).
+    s.pause("t1", now).unwrap();
+    let raw: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+    for id in ["t1", "t2"] {
+        assert!(raw[id].get("notify").is_none(), "{id}");
+    }
+}
+
+#[test]
+fn notify_override_does_not_touch_approval_and_resolves_over_kind_default() {
+    let d = dir();
+    let s = Store::open(d.path()).unwrap();
+    let c = spec();
+    let now = Timestamp::now();
+    let id = s
+        .add("c", Schedule::Interval { secs: 600 }, Some(c.clone()), now)
+        .unwrap();
+    let approved = s
+        .approve(&id, &c.hash(), &now.to_zoned(TimeZone::UTC))
+        .unwrap();
+    assert_eq!(approved.state.phase, Phase::Active);
+
+    let o = NotifyOverride {
+        sound: Some(false),
+        methods: Some([NotifyMethod::Banner].into()),
+    };
+    let t = s.set_notify(&id, o.clone(), now).unwrap();
+    assert_eq!(t.notify, o);
+    assert_eq!(t.state, approved.state, "상태·승인 해시 그대로");
+    assert_eq!(t.approved_at, approved.approved_at);
+    assert_eq!(
+        t.command.as_ref().map(CommandSpec::hash),
+        Some(c.hash()),
+        "승인 해시 입력 불변"
+    );
+    // 다시 로드해도 강등 없음(오버라이드는 로드 검증의 해시 재계산에 들어가지 않음).
+    let reloaded = s.get(&id, now).unwrap().unwrap();
+    assert_eq!(reloaded.state, approved.state);
+    assert_eq!(reloaded.notify, o);
+    let raw: Value =
+        serde_json::from_slice(&fs::read(d.path().join("timers.json")).unwrap()).unwrap();
+    assert_eq!(
+        raw[&id]["notify"],
+        json!({"sound": false, "methods": ["banner"]})
+    );
+
+    // 해석: 오버라이드 항목만 바뀌고 나머지는 종류(interval) 기본값.
+    let mut cfg = Settings::default();
+    cfg.notify.interval.methods = [NotifyMethod::EdgeGlow].into();
+    let eff = cfg.notify_for(&reloaded);
+    assert_eq!(
+        (eff.sound, eff.methods.clone()),
+        (false, [NotifyMethod::Banner].into())
+    );
+    let half = NotifyOverride {
+        sound: Some(false),
+        methods: None,
+    };
+    let t = s.set_notify(&id, half, now).unwrap();
+    assert_eq!(cfg.notify_for(&t).methods, [NotifyMethod::EdgeGlow].into());
+    // 지우면 키도 사라진다.
+    let t = s.set_notify(&id, NotifyOverride::default(), now).unwrap();
+    assert_eq!(cfg.notify_for(&t), cfg.notify.interval);
+    let raw: Value =
+        serde_json::from_slice(&fs::read(d.path().join("timers.json")).unwrap()).unwrap();
+    assert!(raw[&id].get("notify").is_none());
+}

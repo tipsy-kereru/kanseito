@@ -67,6 +67,10 @@ inductive Event where
   | retryDue
   | pause
   | resume
+  /-- GUI "reuse" of a finished one-shot timer (N12, F23). Whether the timer is finished (F14
+  completed or F22 missed) is a schedule fact outside the model: Rust checks it before this
+  event. The model takes it only from Active, the one phase a finished timer can be in. -/
+  | reuse
   deriving DecidableEq, Hashable, Repr, Inhabited
 
 structure State where
@@ -147,6 +151,13 @@ def step (s : State) : Event → State
     match s.phase with
     | .paused _ => { s with phase := .active, failures := 0 }
     | _ => s
+  | .reuse =>
+    -- Like a timer created again with the same command (`State.init`): a command timer goes
+    -- back to Pending and loses its approval; a process still in flight stays counted (I2).
+    if s.phase = .active then
+      { s with phase := match s.command with | some _ => .pending | none => .active,
+               approved := none, failures := 0, retryWait := 0, last := none }
+    else s
 
 def run (s : State) (es : List Event) : State :=
   es.foldl step s

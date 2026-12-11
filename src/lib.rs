@@ -1,5 +1,6 @@
 //! seal-timer 코어: Lean 모델 대응(`model`), 저장(`store`), 스케줄(`schedule`), 러너(`runner`),
-//! 앱 스케줄러(`scheduler`), CLI(`cli`), MCP(`mcp`), 단일 인스턴스(`instance`), 자동 시작(`autostart`).
+//! 앱 스케줄러(`scheduler`), CLI(`cli`), MCP(`mcp`), 단일 인스턴스(`instance`), 자동 시작(`autostart`),
+//! 앱 설정(`settings`).
 pub mod autostart;
 pub mod cli;
 pub mod gif;
@@ -9,6 +10,7 @@ pub mod model;
 pub mod runner;
 pub mod schedule;
 pub mod scheduler;
+pub mod settings;
 pub mod store;
 
 use std::path::PathBuf;

@@ -167,6 +167,62 @@ theorem demote_needs_approval {s : State} (hc : s.command ≠ none) :
     s.demote.phase = .pending ∧ s.demote.approved = none ∧ s.demote.running = 0 := by
   cases h : s.command <;> simp_all [State.demote]
 
+/-! ## Reuse of a finished timer (N12, F23) -/
+
+/-- Reuse is refused outside Active: a timer that is pending, running, retrying or paused is not
+finished, and the event leaves it unchanged. -/
+theorem reuse_only_when_active {s : State} (h : s.phase ≠ .active) : step s .reuse = s := by
+  simp [step, h]
+
+/-- Reuse keeps the command and the count of processes in flight (an orphan run stays counted,
+I2), and it never starts a process. -/
+theorem reuse_keeps_command_running {s : State} :
+    (step s .reuse).command = s.command ∧ (step s .reuse).running = s.running := by
+  simp only [step]; split <;> simp
+
+/-- Reusing a command timer withdraws its approval: it is Pending again and needs a new GUI
+approval of its command (decision 3). -/
+theorem reuse_command_pending {s : State} (ha : s.phase = .active) (hc : s.command ≠ none) :
+    (step s .reuse).phase = .pending ∧ (step s .reuse).approved = none := by
+  cases h : s.command <;> simp_all [step]
+
+/-- Reusing a notification-only timer makes it active again with a fresh history state, like
+`State.init none` apart from processes in flight. -/
+theorem reuse_notify_active {s : State} (ha : s.phase = .active) (hc : s.command = none) :
+    step s .reuse = { State.init none with running := s.running } := by
+  simp [step, ha, hc, State.init]
+
+/-- Without an `approve` event a timer without approval never gains one and never starts a
+process (processes in flight can only end). -/
+theorem no_spawn_without_approve {s : State} {es : List Event} (ha : s.approved = none)
+    (hes : ∀ h, Event.approve h ∉ es) :
+    (run s es).approved = none ∧ (run s es).running ≤ s.running := by
+  induction es generalizing s with
+  | nil => exact ⟨ha, Nat.le_refl _⟩
+  | cons e es ih =>
+    have he : ∀ h, e ≠ .approve h := fun h heq => hes h (by simp [heq])
+    have hes' : ∀ h, Event.approve h ∉ es := fun h hm => hes h (by simp [hm])
+    have ha' : (step s e).approved = none := by
+      cases hs : (step s e).approved with
+      | none => rfl
+      | some a =>
+        exact absurd (i4_approval_only_by_approve hs (by simp [ha])).1 (he a)
+    have hr' : (step s e).running ≤ s.running := by
+      apply Nat.le_of_not_lt
+      intro hlt
+      obtain ⟨_, _, c, _, hac⟩ := i1_spawn_needs_approval hlt
+      simp [ha] at hac
+    have := ih ha' hes'
+    exact ⟨this.1, Nat.le_trans this.2 hr'⟩
+
+/-- The safety property of reuse: after reusing a command timer, no event sequence without a
+new GUI `approve` starts its command. -/
+theorem reuse_needs_new_approval {s : State} {es : List Event} (ha : s.phase = .active)
+    (hc : s.command ≠ none) (hes : ∀ h, Event.approve h ∉ es) :
+    (run (step s .reuse) es).running ≤ s.running := by
+  have := no_spawn_without_approve (reuse_command_pending ha hc).2 hes
+  exact (reuse_keeps_command_running (s := s)).2 ▸ this.2
+
 /-! ## Non-vacuity -/
 
 /-- Success path: approve, fire, exit 0. -/
@@ -205,6 +261,33 @@ example : run (State.init (some 1)) [.editCommand 2, .approve 1, .fire] =
 
 /-- A tampered store (Active, approval of another command) is demoted to Pending on load. -/
 example : (State.mk .active (some 2) (some 1) 0 0 0 none).normalize = State.init (some 2) := by
+  decide
+
+/-- Reusing a fired notification-only timer gives a fresh active timer that fires again. -/
+example : run (State.init none) [.fire, .reuse] = State.init none ∧
+    (run (State.init none) [.fire, .reuse, .fire]).last = some .notified := by decide
+
+/-- Reusing a command timer after a successful run returns it to Pending: `fire` does nothing
+until the command is approved again, then it runs. -/
+example :
+    let s := run (State.init (some 1)) [.approve 1, .fire, .exit .ok, .reuse]
+    s = State.init (some 1) ∧ step s .fire = s ∧ (run s [.approve 1, .fire]).phase = .running := by
+  decide
+
+/-- Reuse is refused while the timer runs, waits for a retry or is paused. -/
+example :
+    let r := run (State.init (some 1)) [.approve 1, .fire]
+    let w := run r [.exit .fail]
+    let p := run (State.init (some 1)) [.approve 1, .pause]
+    step r .reuse = r ∧ step w .reuse = w ∧ step p .reuse = p ∧ p.approved = some 1 := by
+  decide
+
+/-- Reuse while an orphan process of the previous command runs: Pending, the orphan stays
+counted, and the next `fire` after approval is skipped until it exits (I2). -/
+example :
+    let s := run (State.init (some 1)) [.approve 1, .fire, .editCommand 2, .approve 2, .reuse]
+    s = { State.init (some 2) with running := 1 } ∧
+    (run s [.approve 2, .fire]).last = some .skippedOverlap := by
   decide
 
 end SealTimer
