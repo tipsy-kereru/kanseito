@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <title>seal-timer tray</title>
+  <!-- tray: no frame, glyph only on the ground tile so it reads on dark and light taskbars -->
+  <rect width="16" height="16" rx="2" fill="#080705"/>
+  <path fill="#e8652a" d="M4 2H11V4H6V7H11V14H4V12H9V9H4Z"/>
+</svg>
