@@ -1074,6 +1074,8 @@ pub fn run(
 ) {
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
+        // HUD 번들 폰트(N10a). 등록만 하고 지금 화면은 아직 쓰지 않는다(N10b에서 전환).
+        super::hud::fonts::register(cx);
         // Windows 기본(스크롤바 자동 숨김)은 마우스를 올려야 보인다. 승인 명령이 잘렸음을 늘 보이게(N5-R1-01).
         gpui_component::Theme::set_scrollbar_mode(
             gpui_component::scroll::ScrollbarMode::Always,
