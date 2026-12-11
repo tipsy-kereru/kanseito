@@ -29,6 +29,8 @@ pub struct BannerView {
     notice: Notice,
     ttl: BannerTtlState,
     close_focus: FocusHandle,
+    /// N12C-R1-4: 배너 루트 GPUI 포커스. 키 이벤트는 포커스 조상 체인으로만 전달되므로 없으면 Esc가 도달하지 않는다.
+    root_focus: FocusHandle,
     _ttl_task: Option<Task<()>>,
     _act_sub: Subscription,
 }
@@ -44,6 +46,9 @@ impl BannerView {
         let reduce = cx.reduce_motion();
         let ttl = BannerTtlState::new(reduce);
         let close_focus = cx.focus_handle().tab_stop(true);
+        let root_focus = cx.focus_handle();
+        // Window::focus는 GPUI 내부 포커스만 설정한다(OS 창 활성화·CLOSE 포커스 링 없음).
+        root_focus.focus(window, cx);
         let act_sub = cx.observe_window_activation(window, |v, w, cx| {
             v.set_focused(w.is_window_active(), cx);
         });
@@ -74,6 +79,7 @@ impl BannerView {
             notice,
             ttl,
             close_focus,
+            root_focus,
             _ttl_task: Some(ttl_task),
             _act_sub: act_sub,
         }
@@ -140,6 +146,7 @@ impl Render for BannerView {
             .border_color(t.ink)
             .rounded(px(dim::RADIUS))
             .text_color(t.ink)
+            .track_focus(&self.root_focus)
             .on_hover(cx.listener(|v, hovered, _, cx| v.set_hovered(*hovered, cx)))
             .on_key_down(cx.listener(Self::on_key_down))
             // 빈 배경 드래그 이동(#10); 닫기 버튼은 .occlude()로 보호.

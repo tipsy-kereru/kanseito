@@ -22,7 +22,7 @@ use gpui::{
 use gpui_component::Root;
 use gpui_component::scroll::ScrollableElement;
 use jiff::{Timestamp, Zoned};
-// Windows HWND 조회(`hwnd_of`)·macOS NSView 조회(`configure_edge_glow_window`)에서만 쓴다.
+// Windows HWND 조회(`hwnd_of`)·macOS NSView 조회(`with_ns_window`)에서만 쓴다.
 #[cfg(any(windows, target_os = "macos"))]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use seal_timer::gif::THEME_NAMES;
@@ -38,8 +38,9 @@ use super::hud::dialogs::{
 };
 use super::hud::fonts::{HudText, HudType};
 use super::hud::logic::{
-    BANNER_H, BANNER_SLOT_GAP, BANNER_TOP_OFFSET, BANNER_W, COMPACT_HEADER_WIDTH, COMPACT_WIDTH,
-    MAX_BANNER_SLOTS, resolve_notify_dispatch, should_auto_open_finished, window_live_gate,
+    BANNER_H, BANNER_SLOT_GAP, BANNER_TOP_OFFSET, BANNER_W, BannerSlotTable, COMPACT_HEADER_WIDTH,
+    COMPACT_WIDTH, MAX_BANNER_SLOTS, resolve_notify_dispatch, should_auto_open_finished,
+    window_live_gate,
 };
 use super::hud::overlays::{BannerView, EdgeGlowView};
 use super::hud::parts::{
@@ -999,6 +1000,14 @@ impl Main {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // N12C-R1-8: settings.json 외부 갱신을 폼의 종류 기본값에 반영한다(읽기 오류면 캐시 유지).
+        let loaded = settings::load(self.ctx.store.dir());
+        if loaded.error.is_none() {
+            self.settings = loaded.settings.clone();
+            self.settings_err = None;
+            self.close_action.set(self.settings.close_action);
+            *self.shared_settings.borrow_mut() = loaded.settings;
+        }
         let kind_defaults = self.settings.notify.clone();
         let form = cx.new(|cx| HudFormView::new(edit, kind_defaults, window, cx));
         self.modals.push(Modal::Form(form));
@@ -1773,7 +1782,7 @@ fn primary_work_bounds(cx: &App) -> Bounds<gpui::Pixels> {
         .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.))))
 }
 
-type BannerSlots = Rc<RefCell<Vec<Option<AnyWindowHandle>>>>;
+type BannerSlots = Rc<RefCell<BannerSlotTable<AnyWindowHandle>>>;
 type EdgeGlowSlot = Rc<RefCell<Option<AnyWindowHandle>>>;
 
 #[cfg(windows)]
@@ -1804,7 +1813,30 @@ fn configure_banner_window(window: &Window) {
     }
 }
 
-#[cfg(not(windows))]
+/// macOS: GPUI가 `WindowKind::PopUp`을 `NSPanel`(`hidesOnDeactivate`·`canHide` 기본 YES)로 만들므로
+/// 다른 앱 사용 중이거나 `cx.hide()`(NSApp.hide)로 숨긴 동안에도 배너·글로우가 보이게 두 값을 끈다(`N12C-R1-3`).
+#[cfg(target_os = "macos")]
+fn with_ns_window(window: &Window, f: impl FnOnce(&objc2_app_kit::NSWindow)) {
+    use objc2_app_kit::NSView;
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::AppKit(h) = handle.as_raw()
+    {
+        // SAFETY: AppKitWindowHandle::ns_view는 메인 스레드에서 GPUI가 소유한 유효한 NSView다.
+        let view = unsafe { h.ns_view.cast::<NSView>().as_ref() };
+        if let Some(ns_window) = view.window() {
+            ns_window.setHidesOnDeactivate(false);
+            ns_window.setCanHide(false);
+            f(&ns_window);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn configure_banner_window(window: &Window) {
+    with_ns_window(window, |_| {});
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn configure_banner_window(_window: &Window) {}
 
 #[cfg(windows)]
@@ -1846,17 +1878,10 @@ fn configure_edge_glow_window(window: &Window) {
 
 #[cfg(target_os = "macos")]
 fn configure_edge_glow_window(window: &Window) {
-    use objc2_app_kit::NSView;
-    if let Ok(handle) = HasWindowHandle::window_handle(window)
-        && let RawWindowHandle::AppKit(h) = handle.as_raw()
-    {
-        // SAFETY: AppKitWindowHandle::ns_view는 메인 스레드에서 GPUI가 소유한 유효한 NSView다.
-        let view = unsafe { h.ns_view.cast::<NSView>().as_ref() };
-        if let Some(ns_window) = view.window() {
-            ns_window.setIgnoresMouseEvents(true);
-            ns_window.setHasShadow(false);
-        }
-    }
+    with_ns_window(window, |ns_window| {
+        ns_window.setIgnoresMouseEvents(true);
+        ns_window.setHasShadow(false);
+    });
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -1866,24 +1891,11 @@ fn configure_edge_glow_window(_window: &Window) {}
 /// 동시 발화 시 최대 4단 세로 오프셋 스택, 가득 차면 가장 오래된 슬롯을 닫고 교체한다.
 fn open_banner(ctx: &Ctx, notice: Notice, slots: &BannerSlots, cx: &mut App) {
     let open_windows = cx.windows();
-    let slot_idx = {
-        let mut s = slots.borrow_mut();
-        for entry in s.iter_mut() {
-            if let Some(h) = *entry
-                && !open_windows.contains(&h)
-            {
-                *entry = None;
-            }
-        }
-        if let Some(idx) = s.iter().position(Option::is_none) {
-            idx
-        } else {
-            if let Some(oldest) = s[0].take() {
-                let _ = oldest.update(cx, |_, w, _| w.remove_window());
-            }
-            0
-        }
-    };
+    let pick = slots.borrow_mut().reserve(|h| open_windows.contains(h));
+    if let Some(oldest) = pick.evict {
+        let _ = oldest.update(cx, |_, w, _| w.remove_window());
+    }
+    let (slot_idx, slot_seq) = (pick.idx, pick.seq);
 
     let vis = primary_work_bounds(cx);
     let x = vis.origin.x + ((vis.size.width - px(BANNER_W)) / 2.0).max(px(0.));
@@ -1917,7 +1929,9 @@ fn open_banner(ctx: &Ctx, notice: Notice, slots: &BannerSlots, cx: &mut App) {
         },
         move |window, cx| {
             configure_banner_window(window);
-            slots_c.borrow_mut()[slot_idx] = Some(Window::window_handle(window));
+            slots_c
+                .borrow_mut()
+                .fill(slot_idx, slot_seq, Window::window_handle(window));
             let v = cx.new(|cx| BannerView::new(theme_dir, have_gif, notice, window, cx));
             cx.new(|cx| Root::new(v, window, cx))
         },
@@ -2215,7 +2229,8 @@ pub fn run(
         let tray_for_notice = tray.clone();
         let notice_ctx = ctx.clone();
         let notice_settings = shared_settings.clone();
-        let banner_slots: BannerSlots = Rc::new(RefCell::new(vec![None; MAX_BANNER_SLOTS]));
+        let banner_slots: BannerSlots =
+            Rc::new(RefCell::new(BannerSlotTable::new(MAX_BANNER_SLOTS)));
         let edge_glow_slot: EdgeGlowSlot = Rc::new(RefCell::new(None));
         cx.spawn(async move |cx| {
             while let Some(n) = notice_rx.next().await {

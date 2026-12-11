@@ -259,19 +259,20 @@ fn cached_wav_bytes(kind: ScheduleKind) -> &'static [u8] {
 
 #[cfg(target_os = "macos")]
 fn play_blocking(kind: ScheduleKind) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = std::env::temp_dir().join(format!(
-        "seal-timer-sound-{}-{}-{seq}.wav",
-        std::process::id(),
-        kind_slug(kind)
-    ));
-    if std::fs::write(&tmp, cached_wav_bytes(kind)).is_ok() {
+    use std::io::Write;
+    // `tempfile`은 난수 이름 + `O_CREAT|O_EXCL` + `0o600`으로 만들어 심볼릭 링크를
+    // 따라가지 않고(CWE-377/59), `NamedTempFile` Drop 시 자동 삭제한다.
+    let Ok(mut tmp) = tempfile::Builder::new()
+        .prefix("seal-timer-sound-")
+        .suffix(".wav")
+        .tempfile()
+    else {
+        return;
+    };
+    if tmp.write_all(cached_wav_bytes(kind)).is_ok() && tmp.flush().is_ok() {
         let _ = std::process::Command::new("/usr/bin/afplay")
-            .arg(&tmp)
+            .arg(tmp.path())
             .status();
-        let _ = std::fs::remove_file(&tmp);
     }
 }
 

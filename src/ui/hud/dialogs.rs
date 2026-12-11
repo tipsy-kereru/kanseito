@@ -229,6 +229,34 @@ pub fn plan_edit_save(
     }
 }
 
+/// 폼이 저장할 개별 알림 오버라이드(순수 함수, `N12C-R1-6`):
+/// - 편집 중 알림 UI를 조작하지 않았으면 원본 `timer.notify`를 그대로 돌려준다. 부분 오버라이드
+///   (예: `sound=Some(false)`, `methods=None`)를 폼 값으로 다시 만들어 "알림 변경"으로 오인해 F9 재승인을
+///   건너뛰는 일을 막는다.
+/// - 그 외에는 폼 값(`이 타이머만 따로 설정`이면 소리·방식 모두 명시, 아니면 빈 오버라이드).
+fn form_notify_override(
+    orig: Option<&NotifyOverride>,
+    dirty: bool,
+    custom: bool,
+    sound: bool,
+    methods: &Methods,
+) -> NotifyOverride {
+    match orig {
+        Some(o) if !dirty => o.clone(),
+        _ if custom => NotifyOverride {
+            sound: Some(sound),
+            methods: Some(methods.clone()),
+        },
+        _ => NotifyOverride::default(),
+    }
+}
+
+/// UC-21 승인 유지 토스트 판정: `Store::set_notify`가 돌려준 저장 후 타이머가 명령을 갖고
+/// 여전히 승인 상태일 때만 참(`N12C-R1-6`).
+fn notify_only_kept_approval(saved: &Timer) -> bool {
+    saved.command.is_some() && saved.state.approved.is_some()
+}
+
 fn kind_to_schedule_kind(kind: Kind) -> ScheduleKind {
     match kind {
         Kind::Countdown => ScheduleKind::Countdown,
@@ -250,6 +278,8 @@ pub struct HudFormView {
     notify_custom: bool,
     notify_sound: bool,
     notify_methods: Methods,
+    /// N12C-R1-6: 알림 UI를 실제로 조작했는지. 아니면 편집 시 원본 `timer.notify`를 그대로 돌려준다.
+    notify_dirty: bool,
     error: Option<String>,
     picker: PickerSession,
     kind_focus: [FocusHandle; 3],
@@ -361,6 +391,7 @@ impl HudFormView {
             notify_custom,
             notify_sound: resolved_notify.sound,
             notify_methods: resolved_notify.methods,
+            notify_dirty: false,
             error: None,
             picker: PickerSession::default(),
             kind_focus,
@@ -399,14 +430,13 @@ impl HudFormView {
     }
 
     fn effective_override(&self) -> NotifyOverride {
-        if self.notify_custom {
-            NotifyOverride {
-                sound: Some(self.notify_sound),
-                methods: Some(self.notify_methods.clone()),
-            }
-        } else {
-            NotifyOverride::default()
-        }
+        form_notify_override(
+            self.edit.as_ref().map(|(_, t)| &t.notify),
+            self.notify_dirty,
+            self.notify_custom,
+            self.notify_sound,
+            &self.notify_methods,
+        )
     }
 
     pub fn cancel_focus(&self) -> &FocusHandle {
@@ -532,14 +562,13 @@ impl HudFormView {
             // 편집: UC-21 알림 전용 변경은 Store::set_notify만 호출(승인 유지),
             // 명령 편집(및 F9 동일 명령 저장)은 Store::set_command 호출(Pending 복귀).
             Some((id, t)) => {
-                let had_cmd = t.command.is_some();
-                let was_approved = t.state.approved.is_some();
                 plan_edit_save(t, &command, &cwd, &timeout, ov).and_then(|plan| match plan {
+                    // N12C-R1-6: 열 때의 스냅샷이 아니라 set_notify가 돌려준 현재 타이머 상태로 판정한다.
                     EditPlan::NotifyOnly(notify) => store
                         .set_notify(id, notify, now)
-                        .map(|_| FormSubmitOutcome {
+                        .map(|saved| FormSubmitOutcome {
                             id: id.clone(),
-                            notify_only_kept_approval: had_cmd && was_approved,
+                            notify_only_kept_approval: notify_only_kept_approval(&saved),
                         })
                         .map_err(|e| e.to_string()),
                     EditPlan::CommandAndNotify { spec, notify } => {
@@ -902,7 +931,10 @@ impl Render for HudFormView {
                     .track_focus(&self.notify_mode_focus[0])
                     .accessibility_id("form-notify-inherit")
                     .on_click(cx.listener(|f, _, _, cx| {
-                        f.notify_custom = false;
+                        if f.notify_custom {
+                            f.notify_custom = false;
+                            f.notify_dirty = true;
+                        }
                         cx.notify();
                     })),
             )
@@ -919,6 +951,7 @@ impl Render for HudFormView {
                             f.notify_sound = kn.sound;
                             f.notify_methods = kn.methods.clone();
                             f.notify_custom = true;
+                            f.notify_dirty = true;
                         }
                         cx.notify();
                     })),
@@ -946,6 +979,7 @@ impl Render for HudFormView {
                             if !f.notify_methods.remove(&m) {
                                 f.notify_methods.insert(m);
                             }
+                            f.notify_dirty = true;
                             cx.notify();
                         }))
                 });
@@ -968,6 +1002,7 @@ impl Render for HudFormView {
                         .accessibility_id("form-notify-sound")
                         .on_click(cx.listener(|f, _, _, cx| {
                             f.notify_sound = !f.notify_sound;
+                            f.notify_dirty = true;
                             cx.notify();
                         })),
                 )
@@ -2757,6 +2792,88 @@ mod tests {
             plan_edit_save(&notify_timer, "echo attach", "", "15s", ov).unwrap(),
             EditPlan::CommandAndNotify { .. }
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn untouched_partial_notify_override_keeps_f9_reapproval_and_toast_uses_saved_state() {
+        let (dir, store) = temp_store("partial-override");
+        let now = Timestamp::now();
+        let spec = CommandSpec {
+            command: "echo hi".into(),
+            cwd: None,
+            timeout_secs: 30,
+        };
+        let id = store
+            .add(
+                "부분 오버라이드",
+                Schedule::Interval { secs: 60 },
+                Some(spec.clone()),
+                now,
+            )
+            .unwrap();
+        // settings.rs가 허용하는 부분 오버라이드(소리만 지정, 방식은 종류 기본값).
+        let partial = NotifyOverride {
+            sound: Some(false),
+            methods: None,
+        };
+        store.set_notify(&id, partial.clone(), now).unwrap();
+        let approved = store.approve(&id, &spec.hash(), &Zoned::now()).unwrap();
+        assert!(notify_only_kept_approval(&approved));
+
+        // 폼이 그리는 값: 소리 끔 + 종류 기본 방식(OS 알림 + 앱 팝업).
+        let shown_methods: Methods = [NotifyMethod::OsToast, NotifyMethod::AppPopup].into();
+
+        // 1) 알림 UI 미조작 저장 → 원본 그대로 → F9(CommandAndNotify, notify 무변경) → 재승인.
+        let untouched =
+            form_notify_override(Some(&approved.notify), false, true, false, &shown_methods);
+        assert_eq!(untouched, partial);
+        let plan = plan_edit_save(&approved, "echo hi", "", "30s", untouched).unwrap();
+        assert_eq!(
+            plan,
+            EditPlan::CommandAndNotify {
+                spec: spec.clone(),
+                notify: None,
+            }
+        );
+        let reset = store.set_command(&id, spec.clone(), now).unwrap();
+        assert_eq!(reset.state.phase, Phase::Pending);
+        // 외부에서 강등된 뒤의 저장 결과로는 승인 유지 토스트를 띄우지 않는다.
+        assert!(!notify_only_kept_approval(&reset));
+
+        // 2) 같은 화면에서 알림 UI를 실제로 조작하면(dirty) 명시 오버라이드로 UC-21 NotifyOnly.
+        let touched =
+            form_notify_override(Some(&approved.notify), true, true, false, &shown_methods);
+        assert_eq!(
+            touched,
+            NotifyOverride {
+                sound: Some(false),
+                methods: Some(shown_methods.clone()),
+            }
+        );
+        assert_eq!(
+            plan_edit_save(&approved, "echo hi", "", "30s", touched.clone()).unwrap(),
+            EditPlan::NotifyOnly(touched)
+        );
+
+        // 3) 추가 폼(원본 없음): 기본값 따름이면 빈 오버라이드, 따로 설정이면 명시값.
+        assert_eq!(
+            form_notify_override(None, false, false, true, &shown_methods),
+            NotifyOverride::default()
+        );
+        assert_eq!(
+            form_notify_override(None, true, true, true, &shown_methods),
+            NotifyOverride {
+                sound: Some(true),
+                methods: Some(shown_methods),
+            }
+        );
+        // 4) 편집 중 '종류 기본값 따름'으로 되돌리면(dirty) 빈 오버라이드.
+        assert_eq!(
+            form_notify_override(Some(&partial), true, false, false, &Methods::new()),
+            NotifyOverride::default()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

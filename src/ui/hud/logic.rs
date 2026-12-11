@@ -693,6 +693,68 @@ pub const BANNER_SLOT_GAP: f32 = 10.0;
 pub const MAX_BANNER_SLOTS: usize = 4;
 pub const BANNER_TTL_SECS: u8 = 8;
 
+/// UC-19 배너 스택 슬롯 표. 각 슬롯은 `(열린 순서 시퀀스, 창 핸들)`을 담는다.
+/// 빈 슬롯(또는 이미 닫힌 창의 슬롯)을 먼저 쓰고, 만석이면 시퀀스가 가장 작은(가장 오래된)
+/// 슬롯을 비워 교체한다(`N12C-R1-7`).
+#[derive(Debug)]
+pub struct BannerSlotTable<H> {
+    next_seq: u64,
+    slots: Vec<Option<(u64, H)>>,
+}
+
+/// `BannerSlotTable::reserve` 결과: 쓸 슬롯·그 슬롯에 기록할 시퀀스·닫아야 할 기존 창.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BannerSlotPick<H> {
+    pub idx: usize,
+    pub seq: u64,
+    pub evict: Option<H>,
+}
+
+impl<H: Copy + PartialEq> BannerSlotTable<H> {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            next_seq: 0,
+            slots: (0..capacity.max(1)).map(|_| None).collect(),
+        }
+    }
+
+    /// `is_open`이 거짓인 핸들의 슬롯을 비운 뒤 새 배너용 슬롯을 고른다.
+    pub fn reserve(&mut self, is_open: impl Fn(&H) -> bool) -> BannerSlotPick<H> {
+        for entry in self.slots.iter_mut() {
+            if let Some((_, h)) = entry
+                && !is_open(h)
+            {
+                *entry = None;
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        if let Some(idx) = self.slots.iter().position(Option::is_none) {
+            return BannerSlotPick {
+                idx,
+                seq,
+                evict: None,
+            };
+        }
+        let idx = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| e.map(|(s, _)| (s, i)))
+            .min()
+            .map_or(0, |(_, i)| i);
+        let evict = self.slots[idx].take().map(|(_, h)| h);
+        BannerSlotPick { idx, seq, evict }
+    }
+
+    /// `reserve`가 고른 슬롯에 실제로 열린 창을 기록한다.
+    pub fn fill(&mut self, idx: usize, seq: u64, handle: H) {
+        if let Some(slot) = self.slots.get_mut(idx) {
+            *slot = Some((seq, handle));
+        }
+    }
+}
+
 /// UC-19 상단 배너 영문 부제(`FIRED · ALARM`, 호버/포커스 시 `· PAUSED`).
 pub fn banner_subtitle(kind: Option<ScheduleKind>, paused: bool) -> String {
     let k = match kind {
@@ -801,6 +863,37 @@ pub fn kind_default_summary(kind: ScheduleKind, kn: &KindNotify) -> String {
 mod tests {
     use super::*;
     use seal_timer::model::PauseReason;
+
+    #[test]
+    fn banner_slots_reuse_free_then_evict_oldest_by_sequence() {
+        let mut t: BannerSlotTable<u32> = BannerSlotTable::new(MAX_BANNER_SLOTS);
+        let open = |_: &u32| true;
+        // 빈 슬롯 0..3을 차례로 채운다(handle = 100 + 열린 순서).
+        for n in 0..4u32 {
+            let p = t.reserve(open);
+            assert_eq!((p.idx, p.evict), (n as usize, None));
+            t.fill(p.idx, p.seq, 100 + n);
+        }
+        // 5번째: 가장 오래된 100(슬롯 0)을 교체한다.
+        let p = t.reserve(open);
+        assert_eq!((p.idx, p.evict), (0, Some(100)));
+        t.fill(p.idx, p.seq, 104);
+        // 6번째: 직전 104가 아니라 그다음 오래된 101(슬롯 1)을 교체한다.
+        let p = t.reserve(open);
+        assert_eq!((p.idx, p.evict), (1, Some(101)));
+        t.fill(p.idx, p.seq, 105);
+        // 7번째: 102(슬롯 2).
+        let p = t.reserve(open);
+        assert_eq!((p.idx, p.evict), (2, Some(102)));
+        t.fill(p.idx, p.seq, 106);
+        // 닫힌 창(103) 슬롯은 교체 없이 재사용한다.
+        let p = t.reserve(|h| *h != 103);
+        assert_eq!((p.idx, p.evict), (3, None));
+        t.fill(p.idx, p.seq, 107);
+        // 다시 만석: 남은 것 중 가장 오래된 104(슬롯 0).
+        let p = t.reserve(open);
+        assert_eq!((p.idx, p.evict), (0, Some(104)));
+    }
 
     #[test]
     fn fmt_rem_switches_at_five_minutes() {
