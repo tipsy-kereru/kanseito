@@ -14,16 +14,16 @@ use futures::StreamExt;
 use futures::channel::mpsc::{Receiver, UnboundedReceiver};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, IntoElement, KeyBinding,
-    KeyDownEvent, ParentElement, Render, Styled, Subscription, Task, TitlebarOptions, Window,
-    WindowBounds, WindowControlArea, WindowDecorations, WindowOptions, actions, div, point, px,
-    size,
+    AnyElement, AnyWindowHandle, App, Bounds, Context, Div, Entity, FocusHandle, IntoElement,
+    KeyBinding, KeyDownEvent, ParentElement, Render, Styled, Subscription, Task, TitlebarOptions,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations,
+    WindowKind, WindowOptions, actions, div, point, px, size,
 };
 use gpui_component::Root;
 use gpui_component::scroll::ScrollableElement;
 use jiff::{Timestamp, Zoned};
-// HWND 조회(`hwnd_of`)에서만 쓴다. 다른 OS에서는 미사용 import 경고(-D warnings)가 되므로 같은 cfg.
-#[cfg(windows)]
+// Windows HWND 조회(`hwnd_of`)·macOS NSView 조회(`with_ns_window`)에서만 쓴다.
+#[cfg(any(windows, target_os = "macos"))]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use seal_timer::gif::THEME_NAMES;
 use seal_timer::model::Phase;
@@ -38,8 +38,11 @@ use super::hud::dialogs::{
 };
 use super::hud::fonts::{HudText, HudType};
 use super::hud::logic::{
-    COMPACT_HEADER_WIDTH, COMPACT_WIDTH, should_auto_open_finished, window_live_gate,
+    BANNER_H, BANNER_SLOT_GAP, BANNER_TOP_OFFSET, BANNER_W, BannerSlotTable, COMPACT_HEADER_WIDTH,
+    COMPACT_WIDTH, MAX_BANNER_SLOTS, resolve_notify_dispatch, should_auto_open_finished,
+    window_live_gate,
 };
+use super::hud::overlays::{BannerView, EdgeGlowView};
 use super::hud::parts::{
     HudButton, HudDialogFrame, HudIcon, HudIconButton, HudNotice, NoticeTone, hazard,
 };
@@ -49,6 +52,7 @@ use super::hud::views::{
     render_history, step_selection,
 };
 use super::model::{self, Done};
+use super::sound;
 use super::tray::{TrayCmd, TrayController, compute_tray_state};
 
 const REFRESH: Duration = Duration::from_millis(500);
@@ -140,12 +144,14 @@ struct NoticeItem {
 const MAX_NOTICES: usize = 4;
 
 type SharedTray = Rc<RefCell<Option<TrayController>>>;
+type SharedSettings = Rc<RefCell<Settings>>;
 
 pub struct Main {
     ctx: Ctx,
     timers: Timers,
     settings: Settings,
     settings_err: Option<String>,
+    shared_settings: SharedSettings,
     close_action: Rc<Cell<CloseAction>>,
     tray: SharedTray,
     load_err: Option<String>,
@@ -185,6 +191,7 @@ impl Main {
     fn new(
         ctx: Ctx,
         hidden: bool,
+        shared_settings: SharedSettings,
         close_action: Rc<Cell<CloseAction>>,
         tray: SharedTray,
         window: &mut Window,
@@ -208,6 +215,7 @@ impl Main {
         });
 
         let loaded_cfg = settings::load(ctx.store.dir());
+        *shared_settings.borrow_mut() = loaded_cfg.settings.clone();
         close_action.set(loaded_cfg.settings.close_action);
         let reuse_finished = loaded_cfg.settings.reuse_finished;
 
@@ -244,6 +252,7 @@ impl Main {
             timers: Timers::new(),
             settings: loaded_cfg.settings,
             settings_err: loaded_cfg.error,
+            shared_settings,
             close_action,
             tray,
             load_err: None,
@@ -925,6 +934,7 @@ impl Main {
         }
         let loaded = settings::load(self.ctx.store.dir());
         self.settings = loaded.settings.clone();
+        *self.shared_settings.borrow_mut() = loaded.settings.clone();
         self.settings_err = loaded.error.clone();
         self.close_action.set(self.settings.close_action);
         let dlg = cx.new(|cx| SettingsDialogView::new(loaded.settings, loaded.error, window, cx));
@@ -990,7 +1000,16 @@ impl Main {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let form = cx.new(|cx| HudFormView::new(edit, window, cx));
+        // N12C-R1-8: settings.json 외부 갱신을 폼의 종류 기본값에 반영한다(읽기 오류면 캐시 유지).
+        let loaded = settings::load(self.ctx.store.dir());
+        if loaded.error.is_none() {
+            self.settings = loaded.settings.clone();
+            self.settings_err = None;
+            self.close_action.set(self.settings.close_action);
+            *self.shared_settings.borrow_mut() = loaded.settings;
+        }
+        let kind_defaults = self.settings.notify.clone();
+        let form = cx.new(|cx| HudFormView::new(edit, kind_defaults, window, cx));
         self.modals.push(Modal::Form(form));
         debug_notify::inc_main();
         cx.notify();
@@ -1051,11 +1070,17 @@ impl Main {
                 let (title_ko, title_en, aria, with_hazard, cancel_fh, save_fh) = {
                     let f = form.read(cx);
                     if let Some(id) = f.edit_id() {
+                        let has_cmd = f.edit_has_command();
+                        let sub = if has_cmd {
+                            format!("EDIT COMMAND · {}", id.to_ascii_uppercase())
+                        } else {
+                            format!("EDIT NOTIFY · {}", id.to_ascii_uppercase())
+                        };
                         (
                             "편집",
-                            format!("EDIT COMMAND · {}", id.to_ascii_uppercase()),
+                            sub,
                             "타이머 편집",
-                            true,
+                            has_cmd,
                             f.cancel_focus().clone(),
                             f.save_focus().clone(),
                         )
@@ -1085,10 +1110,21 @@ impl Main {
                         .accessibility_id("form-save")
                         .on_click(cx.listener(move |m, _, w, cx| {
                             let saved = form_save.update(cx, |f, cx| f.submit(&m.ctx.store, w, cx));
-                            if let Some(id) = saved {
+                            if let Some(outcome) = saved {
                                 m.close_top_modal(w, cx);
-                                m.selected = Some(id);
+                                m.selected = Some(outcome.id);
                                 m.view_mode = ViewMode::Hud;
+                                if outcome.notify_only_kept_approval {
+                                    m.push_notice(
+                                        NoticeData {
+                                            title_ko: "알림 설정 저장됨".into(),
+                                            title_en: "NOTIFY SAVED · APPROVAL KEPT".into(),
+                                            body: "명령 승인 해시가 유지되어 재승인 없이 알림 설정만 반영했습니다.".into(),
+                                            tone: NoticeTone::Success,
+                                        },
+                                        cx,
+                                    );
+                                }
                                 m.reload(cx);
                             }
                         }))
@@ -1165,7 +1201,8 @@ impl Main {
                         .on_click(cx.listener(move |m, _, w, cx| {
                             let dir = m.ctx.store.dir().to_path_buf();
                             if let Some(saved) = dlg_save.update(cx, |s, cx| s.save(&dir, cx)) {
-                                m.settings = saved;
+                                m.settings = saved.clone();
+                                *m.shared_settings.borrow_mut() = saved;
                                 m.settings_err = None;
                                 m.close_action.set(m.settings.close_action);
                                 m.close_top_modal(w, cx);
@@ -1739,6 +1776,210 @@ impl Render for Main {
     }
 }
 
+fn primary_work_bounds(cx: &App) -> Bounds<gpui::Pixels> {
+    cx.primary_display()
+        .map(|d| d.visible_bounds())
+        .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.))))
+}
+
+type BannerSlots = Rc<RefCell<BannerSlotTable<AnyWindowHandle>>>;
+type EdgeGlowSlot = Rc<RefCell<Option<AnyWindowHandle>>>;
+
+#[cfg(windows)]
+fn configure_banner_window(window: &Window) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongW, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SetWindowLongW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    };
+    let Some(hwnd) = hwnd_of(window) else {
+        return;
+    };
+    // SAFETY: 이 프로세스가 소유한 유효한 HWND.
+    unsafe {
+        let cur = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let next =
+            (cur & !WS_EX_APPWINDOW.0) | WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0;
+        SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+/// macOS: GPUI가 `WindowKind::PopUp`을 `NSPanel`(`hidesOnDeactivate`·`canHide` 기본 YES)로 만들므로
+/// 다른 앱 사용 중이거나 `cx.hide()`(NSApp.hide)로 숨긴 동안에도 배너·글로우가 보이게 두 값을 끈다(`N12C-R1-3`).
+#[cfg(target_os = "macos")]
+fn with_ns_window(window: &Window, f: impl FnOnce(&objc2_app_kit::NSWindow)) {
+    use objc2_app_kit::NSView;
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::AppKit(h) = handle.as_raw()
+    {
+        // SAFETY: AppKitWindowHandle::ns_view는 메인 스레드에서 GPUI가 소유한 유효한 NSView다.
+        let view = unsafe { h.ns_view.cast::<NSView>().as_ref() };
+        if let Some(ns_window) = view.window() {
+            ns_window.setHidesOnDeactivate(false);
+            ns_window.setCanHide(false);
+            f(&ns_window);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn configure_banner_window(window: &Window) {
+    with_ns_window(window, |_| {});
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn configure_banner_window(_window: &Window) {}
+
+#[cfg(windows)]
+fn configure_edge_glow_window(window: &Window) {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongW, HWND_TOPMOST, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos,
+        WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    };
+    let Some(hwnd) = hwnd_of(window) else {
+        return;
+    };
+    // SAFETY: 이 프로세스가 소유한 유효한 HWND.
+    unsafe {
+        let cur = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let next = (cur & !WS_EX_APPWINDOW.0)
+            | WS_EX_LAYERED.0
+            | WS_EX_TRANSPARENT.0
+            | WS_EX_NOACTIVATE.0
+            | WS_EX_TOPMOST.0
+            | WS_EX_TOOLWINDOW.0;
+        SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
+        if (cur & WS_EX_NOREDIRECTIONBITMAP.0) == 0 {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn configure_edge_glow_window(window: &Window) {
+    with_ns_window(window, |ns_window| {
+        ns_window.setIgnoresMouseEvents(true);
+        ns_window.setHasShadow(false);
+    });
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn configure_edge_glow_window(_window: &Window) {}
+
+/// UC-19 상단 HUD 배너: 560×88, 프레임리스, 최상위·비활성(`WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`).
+/// 동시 발화 시 최대 4단 세로 오프셋 스택, 가득 차면 가장 오래된 슬롯을 닫고 교체한다.
+fn open_banner(ctx: &Ctx, notice: Notice, slots: &BannerSlots, cx: &mut App) {
+    let open_windows = cx.windows();
+    let pick = slots.borrow_mut().reserve(|h| open_windows.contains(h));
+    if let Some(oldest) = pick.evict {
+        let _ = oldest.update(cx, |_, w, _| w.remove_window());
+    }
+    let (slot_idx, slot_seq) = (pick.idx, pick.seq);
+
+    let vis = primary_work_bounds(cx);
+    let x = vis.origin.x + ((vis.size.width - px(BANNER_W)) / 2.0).max(px(0.));
+    let y = vis.origin.y + px(BANNER_TOP_OFFSET + (slot_idx as f32) * (BANNER_H + BANNER_SLOT_GAP));
+    let bounds = Bounds::new(point(x, y), size(px(BANNER_W), px(BANNER_H)));
+    let have_gif = THEME_NAMES.map(|n| ctx.gif_path(n).is_file());
+    let theme_dir = ctx.theme.clone();
+    let slots_c = slots.clone();
+
+    #[cfg(windows)]
+    let titlebar = Some(TitlebarOptions {
+        title: Some(format!("seal-timer banner · {}", notice.title).into()),
+        appears_transparent: true,
+        traffic_light_position: None,
+    });
+    #[cfg(not(windows))]
+    let titlebar = None;
+
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_decorations: Some(WindowDecorations::Client),
+            kind: WindowKind::PopUp,
+            focus: false,
+            show: true,
+            is_resizable: false,
+            is_minimizable: false,
+            is_movable: true,
+            titlebar,
+            ..Default::default()
+        },
+        move |window, cx| {
+            configure_banner_window(window);
+            slots_c
+                .borrow_mut()
+                .fill(slot_idx, slot_seq, Window::window_handle(window));
+            let v = cx.new(|cx| BannerView::new(theme_dir, have_gif, notice, window, cx));
+            cx.new(|cx| Root::new(v, window, cx))
+        },
+    )
+    .detach();
+}
+
+/// UC-20 화면 테두리 글로우 오버레이: 투명·클릭 통과·최상위·비활성 프레임리스 창(6초 후 자동 소멸).
+fn open_edge_glow(slot: &EdgeGlowSlot, cx: &mut App) {
+    if let Some(prev) = slot.borrow_mut().take() {
+        let _ = prev.update(cx, |_, w, _| w.remove_window());
+    }
+    let bounds = primary_work_bounds(cx);
+    let slot_c = slot.clone();
+
+    #[cfg(windows)]
+    let titlebar = Some(TitlebarOptions {
+        title: Some("seal-timer edge-glow".into()),
+        appears_transparent: true,
+        traffic_light_position: None,
+    });
+    #[cfg(not(windows))]
+    let titlebar = None;
+
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_decorations: Some(WindowDecorations::Client),
+            window_background: WindowBackgroundAppearance::Transparent,
+            kind: WindowKind::PopUp,
+            focus: false,
+            show: true,
+            is_resizable: false,
+            is_minimizable: false,
+            is_movable: false,
+            titlebar,
+            ..Default::default()
+        },
+        move |window, cx| {
+            configure_edge_glow_window(window);
+            *slot_c.borrow_mut() = Some(Window::window_handle(window));
+            // Root를 감싸지 않아 창 중앙 배경이 불투명하게 칠해지지 않고 완전 투명을 유지한다.
+            cx.new(|cx| EdgeGlowView::new(window, cx))
+        },
+    )
+    .detach();
+}
+
 fn open_popup(ctx: &Ctx, notice: Notice, cx: &mut App) {
     let have_gif = THEME_NAMES.map(|n| ctx.gif_path(n).is_file());
     let theme_dir = ctx.theme.clone();
@@ -1919,10 +2160,11 @@ pub fn run(
         })
         .detach();
 
-        let close_action = Rc::new(Cell::new(
-            settings::load(ctx.store.dir()).settings.close_action,
-        ));
+        let init_settings = settings::load(ctx.store.dir()).settings;
+        let close_action = Rc::new(Cell::new(init_settings.close_action));
+        let shared_settings: SharedSettings = Rc::new(RefCell::new(init_settings));
         let main_ctx = ctx.clone();
+        let main_settings = shared_settings.clone();
         let main_close = close_action.clone();
         let main_tray = tray.clone();
         let main_slot: Rc<RefCell<Option<Entity<Main>>>> = Default::default();
@@ -1949,7 +2191,15 @@ pub fn run(
             },
             move |window, cx| {
                 let view = cx.new(|cx| {
-                    Main::new(main_ctx, hidden, main_close.clone(), main_tray, window, cx)
+                    Main::new(
+                        main_ctx,
+                        hidden,
+                        main_settings,
+                        main_close.clone(),
+                        main_tray,
+                        window,
+                        cx,
+                    )
                 });
                 *main_slot.borrow_mut() = Some(view.clone());
                 let view_for_close = view.clone();
@@ -1978,12 +2228,40 @@ pub fn run(
         }
         let tray_for_notice = tray.clone();
         let notice_ctx = ctx.clone();
+        let notice_settings = shared_settings.clone();
+        let banner_slots: BannerSlots =
+            Rc::new(RefCell::new(BannerSlotTable::new(MAX_BANNER_SLOTS)));
+        let edge_glow_slot: EdgeGlowSlot = Rc::new(RefCell::new(None));
         cx.spawn(async move |cx| {
             while let Some(n) = notice_rx.next().await {
                 cx.update(|cx| {
-                    // 창이 숨어 있는 동안 실패 정지·발화가 발생해도 UI notify 없이 트레이 상태만 즉시 갱신.
+                    // 창이 숨어 있는 동안 실패 정지·발화가 발생해도 메인 창을 띄우거나 UI notify 없이 트레이 상태만 갱신.
                     refresh_tray_from_store(&notice_ctx.store, &tray_for_notice);
-                    open_popup(&notice_ctx, n, cx);
+                    let loaded = settings::load(notice_ctx.store.dir());
+                    let cfg = if loaded.error.is_none() {
+                        *notice_settings.borrow_mut() = loaded.settings.clone();
+                        loaded.settings
+                    } else {
+                        notice_settings.borrow().clone()
+                    };
+                    let dispatch = resolve_notify_dispatch(&n, &cfg);
+                    if let Some((sk, sound_on)) = dispatch.sound_event {
+                        sound::handle_fired(sk, sound_on);
+                    }
+                    if dispatch.os_toast {
+                        let title = n.title.clone();
+                        let body = n.body.clone();
+                        std::thread::spawn(move || toast(&title, &body));
+                    }
+                    if dispatch.banner {
+                        open_banner(&notice_ctx, n.clone(), &banner_slots, cx);
+                    }
+                    if dispatch.edge_glow {
+                        open_edge_glow(&edge_glow_slot, cx);
+                    }
+                    if dispatch.app_popup {
+                        open_popup(&notice_ctx, n, cx);
+                    }
                 });
             }
         })

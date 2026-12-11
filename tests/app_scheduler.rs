@@ -39,9 +39,41 @@ fn due_notify_only_timer_fires_once_and_notifies() {
         (n.title.as_str(), n.body.as_str(), n.kind),
         ("점심", FIRED_BODY, NoticeKind::Fired)
     );
+    assert_eq!(
+        n.schedule_kind,
+        Some(seal_timer::schedule::ScheduleKind::Countdown)
+    );
+    assert!(n.notify_override.is_empty());
     // 단발이라 다음 박자에는 아무것도 하지 않는다.
     assert!(tick(&store, &Zoned::now(), &notify).is_empty());
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn fired_notice_carries_schedule_kind_and_notify_override() {
+    use seal_timer::schedule::ScheduleKind;
+    use seal_timer::settings::{NotifyMethod, NotifyOverride};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let past = Timestamp::now() - SignedDuration::from_secs(10);
+    let id = store
+        .add("반복 알림", Schedule::Interval { secs: 5 }, None, past)
+        .unwrap();
+    let ov = NotifyOverride {
+        sound: Some(false),
+        methods: Some([NotifyMethod::Banner, NotifyMethod::EdgeGlow].into()),
+    };
+    store.set_notify(&id, ov.clone(), Timestamp::now()).unwrap();
+
+    let (notify, rx) = notifier();
+    for h in tick(&store, &Zoned::now(), &notify) {
+        h.join().unwrap();
+    }
+    let n = rx.try_recv().unwrap();
+    assert_eq!(n.kind, NoticeKind::Fired);
+    assert_eq!(n.schedule_kind, Some(ScheduleKind::Interval));
+    assert_eq!(n.notify_override, ov);
 }
 
 #[test]

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::schedule::Schedule;
+use crate::schedule::{Schedule, ScheduleKind};
 use crate::store::{Result, Timer, write_atomic};
 
 pub const FILE_NAME: &str = "settings.json";
@@ -77,12 +77,16 @@ pub struct KindDefaults {
 }
 
 impl KindDefaults {
-    pub fn for_schedule(&self, s: &Schedule) -> &KindNotify {
-        match s {
-            Schedule::Countdown { .. } => &self.countdown,
-            Schedule::Interval { .. } => &self.interval,
-            Schedule::Alarm { .. } => &self.alarm,
+    pub fn for_kind(&self, kind: ScheduleKind) -> &KindNotify {
+        match kind {
+            ScheduleKind::Countdown => &self.countdown,
+            ScheduleKind::Interval => &self.interval,
+            ScheduleKind::Alarm => &self.alarm,
         }
+    }
+
+    pub fn for_schedule(&self, s: &Schedule) -> &KindNotify {
+        self.for_kind(s.kind())
     }
 }
 
@@ -136,11 +140,14 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// 종류와 개별 오버라이드를 합쳐 실제 적용할 알림을 해석한다.
+    pub fn notify_for_kind(&self, kind: ScheduleKind, ov: &NotifyOverride) -> KindNotify {
+        ov.resolve(self.notify.for_kind(kind))
+    }
+
     /// 타이머 하나에 실제로 적용할 알림: 종류 기본값 위에 타이머 오버라이드.
     pub fn notify_for(&self, timer: &Timer) -> KindNotify {
-        timer
-            .notify
-            .resolve(self.notify.for_schedule(&timer.schedule))
+        self.notify_for_kind(timer.schedule.kind(), &timer.notify)
     }
 }
 

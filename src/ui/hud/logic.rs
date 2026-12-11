@@ -4,13 +4,15 @@ use std::ops::Range;
 
 use jiff::Zoned;
 use seal_timer::model::{Hash, MAX_RETRIES, Outcome, Phase};
-use seal_timer::schedule::{Schedule, next_due};
+use seal_timer::schedule::{Schedule, ScheduleKind, next_due};
 use seal_timer::scheduler::{self, Notice, NoticeKind};
+use seal_timer::settings::{KindNotify, NotifyMethod, Settings};
 use seal_timer::store::{CommandSpec, HistoryEntry, Kind as HistoryKind, Timer};
 
 use super::super::model::{self, Done};
 use super::fonts::HudType;
 use super::parts::ChevronKind;
+use super::theme::opacity;
 
 /// 남은 시간 표기 단위(UC-14) 및 실행 중 경과(UC-08).
 pub const UNIT_MS: &str = "분 · 초";
@@ -636,10 +638,262 @@ pub fn popup_meta(notice: &Notice) -> PopupMeta {
     }
 }
 
+// ───── N12c 발화 알림 라우팅·상단 배너·테두리 글로우·개별 오버라이드 순수 규칙 ─────
+
+/// 발화·실패·놓침 알림 하나에 대해 실제로 실행할 알림 채널 조합.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotifyDispatch {
+    /// `Fired`일 때만 `Some((종류, 소리 켜짐 여부))`. `Failed`/`Missed`는 `None`.
+    pub sound_event: Option<(ScheduleKind, bool)>,
+    pub banner: bool,
+    pub edge_glow: bool,
+    pub os_toast: bool,
+    pub app_popup: bool,
+}
+
+/// N12c 발화 알림 라우팅(순수 함수):
+/// - `Fired`: 현재 설정의 종류 기본값 + 타이머 개별 오버라이드를 조합(0~4종 모두 지원).
+/// - `Failed`(실패 정지·결과 유실): 설정·오버라이드와 무관하게 **항상 OS 토스트 + 앱 팝업**(변경 불가).
+/// - `Missed`(놓침): 설정·오버라이드와 무관하게 **항상 OS 알림 + 완료 보드**(변경 불가).
+pub fn resolve_notify_dispatch(notice: &Notice, settings: &Settings) -> NotifyDispatch {
+    match notice.kind {
+        NoticeKind::Fired => {
+            let sk = notice.schedule_kind.unwrap_or(ScheduleKind::Countdown);
+            let eff = settings.notify_for_kind(sk, &notice.notify_override);
+            NotifyDispatch {
+                sound_event: Some((sk, eff.sound)),
+                banner: eff.methods.contains(&NotifyMethod::Banner),
+                edge_glow: eff.methods.contains(&NotifyMethod::EdgeGlow),
+                os_toast: eff.methods.contains(&NotifyMethod::OsToast),
+                app_popup: eff.methods.contains(&NotifyMethod::AppPopup),
+            }
+        }
+        NoticeKind::Failed => NotifyDispatch {
+            sound_event: None,
+            banner: false,
+            edge_glow: false,
+            os_toast: true,
+            app_popup: true,
+        },
+        NoticeKind::Missed => NotifyDispatch {
+            sound_event: None,
+            banner: false,
+            edge_glow: false,
+            os_toast: true,
+            app_popup: false,
+        },
+    }
+}
+
+/// UC-19 상단 HUD 배너 치수·수명 상수.
+pub const BANNER_W: f32 = 560.0;
+pub const BANNER_H: f32 = 88.0;
+pub const BANNER_TOP_OFFSET: f32 = 20.0;
+pub const BANNER_SLOT_GAP: f32 = 10.0;
+pub const MAX_BANNER_SLOTS: usize = 4;
+pub const BANNER_TTL_SECS: u8 = 8;
+
+/// UC-19 배너 스택 슬롯 표. 각 슬롯은 `(열린 순서 시퀀스, 창 핸들)`을 담는다.
+/// 빈 슬롯(또는 이미 닫힌 창의 슬롯)을 먼저 쓰고, 만석이면 시퀀스가 가장 작은(가장 오래된)
+/// 슬롯을 비워 교체한다(`N12C-R1-7`).
+#[derive(Debug)]
+pub struct BannerSlotTable<H> {
+    next_seq: u64,
+    slots: Vec<Option<(u64, H)>>,
+}
+
+/// `BannerSlotTable::reserve` 결과: 쓸 슬롯·그 슬롯에 기록할 시퀀스·닫아야 할 기존 창.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BannerSlotPick<H> {
+    pub idx: usize,
+    pub seq: u64,
+    pub evict: Option<H>,
+}
+
+impl<H: Copy + PartialEq> BannerSlotTable<H> {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            next_seq: 0,
+            slots: (0..capacity.max(1)).map(|_| None).collect(),
+        }
+    }
+
+    /// `is_open`이 거짓인 핸들의 슬롯을 비운 뒤 새 배너용 슬롯을 고른다.
+    pub fn reserve(&mut self, is_open: impl Fn(&H) -> bool) -> BannerSlotPick<H> {
+        for entry in self.slots.iter_mut() {
+            if let Some((_, h)) = entry
+                && !is_open(h)
+            {
+                *entry = None;
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        if let Some(idx) = self.slots.iter().position(Option::is_none) {
+            return BannerSlotPick {
+                idx,
+                seq,
+                evict: None,
+            };
+        }
+        let idx = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| e.map(|(s, _)| (s, i)))
+            .min()
+            .map_or(0, |(_, i)| i);
+        let evict = self.slots[idx].take().map(|(_, h)| h);
+        BannerSlotPick { idx, seq, evict }
+    }
+
+    /// `reserve`가 고른 슬롯에 실제로 열린 창을 기록한다.
+    pub fn fill(&mut self, idx: usize, seq: u64, handle: H) {
+        if let Some(slot) = self.slots.get_mut(idx) {
+            *slot = Some((seq, handle));
+        }
+    }
+}
+
+/// UC-19 상단 배너 영문 부제(`FIRED · ALARM`, 호버/포커스 시 `· PAUSED`).
+pub fn banner_subtitle(kind: Option<ScheduleKind>, paused: bool) -> String {
+    let k = match kind {
+        Some(ScheduleKind::Countdown) => "COUNTDOWN",
+        Some(ScheduleKind::Interval) => "INTERVAL",
+        Some(ScheduleKind::Alarm) => "ALARM",
+        None => "TIMER",
+    };
+    if paused {
+        format!("FIRED · {k} · PAUSED")
+    } else {
+        format!("FIRED · {k}")
+    }
+}
+
+/// UC-19 상단 배너 8초 분절 TTL 상태(순수 상태 머신).
+/// - 기본: 1초마다 1칸씩 감소(8→7→…→1→0 자동 닫힘).
+/// - 호버 또는 포커스 중: 감소 일시정지, 벗어나면 재개.
+/// - `reduce_motion`: 막대 8칸 정적 유지 후 8초 뒤 자동 닫힘.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BannerTtlState {
+    pub remaining: u8,
+    pub hovered: bool,
+    pub focused: bool,
+    pub reduce_motion: bool,
+}
+
+impl BannerTtlState {
+    pub fn new(reduce_motion: bool) -> Self {
+        BannerTtlState {
+            remaining: BANNER_TTL_SECS,
+            hovered: false,
+            focused: false,
+            reduce_motion,
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.hovered || self.focused
+    }
+
+    /// 1초 경과. 창을 닫아야 하면 `true`.
+    pub fn tick_1s(&mut self) -> bool {
+        if self.is_paused() {
+            return false;
+        }
+        self.remaining = self.remaining.saturating_sub(1);
+        self.remaining == 0
+    }
+
+    /// 하단 8칸 막대 중 켜져 있어야 하는 칸 수.
+    pub fn lit_cells(&self) -> usize {
+        if self.reduce_motion {
+            usize::from(BANNER_TTL_SECS)
+        } else {
+            usize::from(self.remaining.min(BANNER_TTL_SECS))
+        }
+    }
+}
+
+/// UC-20 화면 테두리 글로우 상수: 0.5Hz(2초 주기: 1초 옅어짐·1초 밝아짐) × 3회 = 6초.
+pub const EDGE_GLOW_PERIOD_MS: u64 = 2_000;
+pub const EDGE_GLOW_CYCLES: u64 = 3;
+pub const EDGE_GLOW_DURATION_MS: u64 = EDGE_GLOW_PERIOD_MS * EDGE_GLOW_CYCLES;
+pub const EDGE_GLOW_TICK_MS: u64 = 33;
+
+/// UC-20 테두리 글로우 불투명도(순수 함수):
+/// - `reduce_motion`: 숨쉬기 없이 정적 `1.0` 유지(6초 뒤 자동 닫힘).
+/// - 일반: `0.5Hz` 코사인 숨쉬기(`1.0` ↔ `opacity::DIM(0.28)`), 급격한 점멸 없음(`<= 3Hz`).
+pub fn edge_glow_opacity(elapsed_ms: u64, reduce_motion: bool) -> f32 {
+    if reduce_motion {
+        return 1.0;
+    }
+    let phase = (elapsed_ms % EDGE_GLOW_PERIOD_MS) as f32 / EDGE_GLOW_PERIOD_MS as f32;
+    let wave = 0.5 * (1.0 + (phase * std::f32::consts::TAU).cos());
+    opacity::DIM + (1.0 - opacity::DIM) * wave
+}
+
+/// UC-04/UC-21 폼의 현재 종류 기본값 요약 문구(예: `"반복 기본값: 소리 켬 · OS 알림 + 앱 팝업"`).
+pub fn kind_default_summary(kind: ScheduleKind, kn: &KindNotify) -> String {
+    let kind_ko = match kind {
+        ScheduleKind::Countdown => "한 번",
+        ScheduleKind::Interval => "반복",
+        ScheduleKind::Alarm => "알람",
+    };
+    let sound_ko = if kn.sound { "소리 켬" } else { "소리 끔" };
+    let methods: Vec<&'static str> = [
+        (NotifyMethod::Banner, "상단 배너"),
+        (NotifyMethod::EdgeGlow, "테두리 빛"),
+        (NotifyMethod::OsToast, "OS 알림"),
+        (NotifyMethod::AppPopup, "앱 팝업"),
+    ]
+    .into_iter()
+    .filter(|(m, _)| kn.methods.contains(m))
+    .map(|(_, l)| l)
+    .collect();
+    let methods_ko = if methods.is_empty() {
+        "알림 방식 없음".to_string()
+    } else {
+        methods.join(" + ")
+    };
+    format!("{kind_ko} 기본값: {sound_ko} · {methods_ko}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use seal_timer::model::PauseReason;
+
+    #[test]
+    fn banner_slots_reuse_free_then_evict_oldest_by_sequence() {
+        let mut t: BannerSlotTable<u32> = BannerSlotTable::new(MAX_BANNER_SLOTS);
+        let open = |_: &u32| true;
+        // 빈 슬롯 0..3을 차례로 채운다(handle = 100 + 열린 순서).
+        for n in 0..4u32 {
+            let p = t.reserve(open);
+            assert_eq!((p.idx, p.evict), (n as usize, None));
+            t.fill(p.idx, p.seq, 100 + n);
+        }
+        // 5번째: 가장 오래된 100(슬롯 0)을 교체한다.
+        let p = t.reserve(open);
+        assert_eq!((p.idx, p.evict), (0, Some(100)));
+        t.fill(p.idx, p.seq, 104);
+        // 6번째: 직전 104가 아니라 그다음 오래된 101(슬롯 1)을 교체한다.
+        let p = t.reserve(open);
+        assert_eq!((p.idx, p.evict), (1, Some(101)));
+        t.fill(p.idx, p.seq, 105);
+        // 7번째: 102(슬롯 2).
+        let p = t.reserve(open);
+        assert_eq!((p.idx, p.evict), (2, Some(102)));
+        t.fill(p.idx, p.seq, 106);
+        // 닫힌 창(103) 슬롯은 교체 없이 재사용한다.
+        let p = t.reserve(|h| *h != 103);
+        assert_eq!((p.idx, p.evict), (3, None));
+        t.fill(p.idx, p.seq, 107);
+        // 다시 만석: 남은 것 중 가장 오래된 104(슬롯 0).
+        let p = t.reserve(open);
+        assert_eq!((p.idx, p.evict), (0, Some(104)));
+    }
 
     #[test]
     fn fmt_rem_switches_at_five_minutes() {
@@ -1153,6 +1407,8 @@ mod tests {
             title: "아침알림".into(),
             body: scheduler::FIRED_BODY.into(),
             kind: NoticeKind::Fired,
+            schedule_kind: Some(ScheduleKind::Alarm),
+            notify_override: Default::default(),
         };
         assert_eq!(
             popup_meta(&fired),
@@ -1168,6 +1424,8 @@ mod tests {
             title: "백업".into(),
             body: scheduler::FAILED_BODY.into(),
             kind: NoticeKind::Failed,
+            schedule_kind: Some(ScheduleKind::Interval),
+            notify_override: Default::default(),
         };
         assert_eq!(
             popup_meta(&failed),
@@ -1183,6 +1441,8 @@ mod tests {
             title: "상태확인".into(),
             body: scheduler::LOST_BODY.into(),
             kind: NoticeKind::Failed,
+            schedule_kind: Some(ScheduleKind::Interval),
+            notify_override: Default::default(),
         };
         assert_eq!(
             popup_meta(&lost),
@@ -1192,6 +1452,197 @@ mod tests {
                 chevron: ChevronKind::Fail,
                 body_type: HudType::Ui,
             }
+        );
+    }
+
+    #[test]
+    fn notify_dispatch_combines_methods_and_preserves_failed_missed_invariants() {
+        use seal_timer::settings::NotifyOverride;
+
+        let mut cfg = Settings::default();
+        cfg.notify.countdown.sound = true;
+        cfg.notify.countdown.methods = [
+            NotifyMethod::Banner,
+            NotifyMethod::EdgeGlow,
+            NotifyMethod::OsToast,
+            NotifyMethod::AppPopup,
+        ]
+        .into();
+        cfg.notify.interval.sound = false;
+        cfg.notify.interval.methods.clear();
+
+        // 4종 모두 조합
+        let all4 = Notice {
+            title: "카운트다운".into(),
+            body: scheduler::FIRED_BODY.into(),
+            kind: NoticeKind::Fired,
+            schedule_kind: Some(ScheduleKind::Countdown),
+            notify_override: NotifyOverride::default(),
+        };
+        assert_eq!(
+            resolve_notify_dispatch(&all4, &cfg),
+            NotifyDispatch {
+                sound_event: Some((ScheduleKind::Countdown, true)),
+                banner: true,
+                edge_glow: true,
+                os_toast: true,
+                app_popup: true,
+            }
+        );
+
+        // 0종(무음 + 무알림)
+        let none0 = Notice {
+            title: "조용한 반복".into(),
+            body: scheduler::FIRED_BODY.into(),
+            kind: NoticeKind::Fired,
+            schedule_kind: Some(ScheduleKind::Interval),
+            notify_override: NotifyOverride::default(),
+        };
+        assert_eq!(
+            resolve_notify_dispatch(&none0, &cfg),
+            NotifyDispatch {
+                sound_event: Some((ScheduleKind::Interval, false)),
+                banner: false,
+                edge_glow: false,
+                os_toast: false,
+                app_popup: false,
+            }
+        );
+
+        // 개별 오버라이드가 종류 기본값을 덮어씀
+        let ov = Notice {
+            title: "반복 오버라이드".into(),
+            body: scheduler::FIRED_BODY.into(),
+            kind: NoticeKind::Fired,
+            schedule_kind: Some(ScheduleKind::Interval),
+            notify_override: NotifyOverride {
+                sound: Some(true),
+                methods: Some([NotifyMethod::Banner, NotifyMethod::EdgeGlow].into()),
+            },
+        };
+        assert_eq!(
+            resolve_notify_dispatch(&ov, &cfg),
+            NotifyDispatch {
+                sound_event: Some((ScheduleKind::Interval, true)),
+                banner: true,
+                edge_glow: true,
+                os_toast: false,
+                app_popup: false,
+            }
+        );
+
+        // 보안 불변식: Failed는 설정/오버라이드가 모두 꺼져 있어도 항상 OS 토스트 + 앱 팝업!
+        let silent_ov = NotifyOverride {
+            sound: Some(false),
+            methods: Some(Default::default()),
+        };
+        for body in [scheduler::FAILED_BODY, scheduler::LOST_BODY] {
+            let failed = Notice {
+                title: "실패".into(),
+                body: body.into(),
+                kind: NoticeKind::Failed,
+                schedule_kind: Some(ScheduleKind::Interval),
+                notify_override: silent_ov.clone(),
+            };
+            assert_eq!(
+                resolve_notify_dispatch(&failed, &cfg),
+                NotifyDispatch {
+                    sound_event: None,
+                    banner: false,
+                    edge_glow: false,
+                    os_toast: true,
+                    app_popup: true,
+                }
+            );
+        }
+
+        // 보안 불변식: Missed는 설정/오버라이드와 무관하게 항상 OS 토스트!
+        let missed = Notice {
+            title: "놓침".into(),
+            body: scheduler::MISSED_BODY.into(),
+            kind: NoticeKind::Missed,
+            schedule_kind: Some(ScheduleKind::Interval),
+            notify_override: silent_ov,
+        };
+        assert_eq!(
+            resolve_notify_dispatch(&missed, &cfg),
+            NotifyDispatch {
+                sound_event: None,
+                banner: false,
+                edge_glow: false,
+                os_toast: true,
+                app_popup: false,
+            }
+        );
+    }
+
+    #[test]
+    fn banner_ttl_ticks_pauses_on_hover_or_focus_and_respects_reduce_motion() {
+        let mut s = BannerTtlState::new(false);
+        assert_eq!(s.lit_cells(), 8);
+        assert!(!s.tick_1s());
+        assert_eq!(s.lit_cells(), 7);
+
+        // 호버 중 일시정지
+        s.hovered = true;
+        assert!(s.is_paused());
+        assert!(!s.tick_1s());
+        assert_eq!(s.lit_cells(), 7);
+
+        // 호버 해제 + 포커스 중에도 일시정지 유지
+        s.hovered = false;
+        s.focused = true;
+        assert!(s.is_paused());
+        assert!(!s.tick_1s());
+        assert_eq!(s.lit_cells(), 7);
+
+        // 둘 다 해제 후 7초 뒤 닫힘
+        s.focused = false;
+        for rem in (1..=6).rev() {
+            assert!(!s.tick_1s());
+            assert_eq!(s.lit_cells(), rem);
+        }
+        assert!(s.tick_1s(), "8초 소진 시 자동 닫힘");
+        assert_eq!(s.lit_cells(), 0);
+
+        // reduce_motion: 8칸 정적 유지 후 8초 뒤 닫힘
+        let mut r = BannerTtlState::new(true);
+        for _ in 0..7 {
+            assert!(!r.tick_1s());
+            assert_eq!(r.lit_cells(), 8, "reduce_motion은 분절 감소 없음");
+        }
+        assert!(r.tick_1s(), "reduce_motion도 8초 뒤 자동 닫힘");
+    }
+
+    #[test]
+    fn edge_glow_breathes_at_half_hz_for_six_seconds_and_is_static_on_reduce_motion() {
+        assert_eq!(EDGE_GLOW_DURATION_MS, 6_000);
+        // 일반: t=0s 밝음(1.0), t=1s 옅음(opacity::DIM), t=2s 밝음(1.0)
+        assert!((edge_glow_opacity(0, false) - 1.0).abs() < 1e-4);
+        assert!((edge_glow_opacity(1_000, false) - opacity::DIM).abs() < 1e-4);
+        assert!((edge_glow_opacity(2_000, false) - 1.0).abs() < 1e-4);
+        assert!((edge_glow_opacity(3_000, false) - opacity::DIM).abs() < 1e-4);
+        assert!((edge_glow_opacity(5_000, false) - opacity::DIM).abs() < 1e-4);
+        // reduce_motion: 전 구간 정적 1.0
+        for ms in [0, 500, 1_000, 2_500, 5_999] {
+            assert_eq!(edge_glow_opacity(ms, true), 1.0);
+        }
+    }
+
+    #[test]
+    fn kind_default_summary_formats_korean_labels() {
+        let kn = KindNotify::default();
+        assert_eq!(
+            kind_default_summary(ScheduleKind::Interval, &kn),
+            "반복 기본값: 소리 켬 · OS 알림 + 앱 팝업"
+        );
+        let silent = KindNotify {
+            sound: false,
+            methods: Default::default(),
+        };
+        assert_eq!(
+            kind_default_summary(ScheduleKind::Alarm, &silent),
+            "알람 기본값: 소리 끔 · 알림 방식 없음"
         );
     }
 }

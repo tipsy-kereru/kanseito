@@ -13,6 +13,13 @@ use serde::{Deserialize, Serialize};
 use crate::model::Phase;
 use crate::store::Timer;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScheduleKind {
+    Countdown,
+    Interval,
+    Alarm,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Schedule {
@@ -28,6 +35,14 @@ pub enum Schedule {
 pub const MAX_SECS: u64 = 100 * 365 * 86_400;
 
 impl Schedule {
+    pub fn kind(&self) -> ScheduleKind {
+        match self {
+            Schedule::Countdown { .. } => ScheduleKind::Countdown,
+            Schedule::Interval { .. } => ScheduleKind::Interval,
+            Schedule::Alarm { .. } => ScheduleKind::Alarm,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         match self {
             Schedule::Countdown { secs } | Schedule::Interval { secs }
