@@ -3,6 +3,7 @@
 //! (Spec·토큰 / Spec·글자 / Spec·부품 상태 / Spec·GPUI 아트보드, Motion 보드).
 //! N10b(메인 창)·N10c(대화상자·팝업)가 이 모듈을 쓴다. 지금 창 동작은 바꾸지 않는다.
 
+pub mod dialogs;
 pub mod fonts;
 pub mod geom;
 pub mod logic;
