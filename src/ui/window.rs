@@ -941,10 +941,12 @@ impl Main {
                 self.view_mode = ViewMode::Hud;
                 if t.command.is_some() {
                     self.push_notice(
-                        NoticeData::missed(
-                            "승인 대기로 복귀",
-                            "재사용되었습니다. 명령이 달린 타이머는 이 창에서 다시 승인하기 전에는 실행되지 않습니다.",
-                        ),
+                        NoticeData {
+                            title_ko: "승인 대기로 복귀".into(),
+                            title_en: "RE-APPROVAL".into(),
+                            body: "재사용되었습니다. 명령이 달린 타이머는 이 창에서 다시 승인하기 전에는 실행되지 않습니다.".into(),
+                            tone: NoticeTone::Missed,
+                        },
                         cx,
                     );
                 } else {

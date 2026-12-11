@@ -800,7 +800,7 @@ impl HudFormView {
                     .accessibility_id(SharedString::from(format!("{id_prefix}-{suffix}")))
                     .aria_label(aria)
                     .w(px(72.))
-                    .h(px(28.))
+                    .h(px(22.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -813,7 +813,7 @@ impl HudFormView {
                     .on_click(cx.listener(move |f, _, w, cx| {
                         cb(f, delta, w, cx);
                     }))
-                    .child(hud_icon(icon, 16.0, t.ink))
+                    .child(hud_icon(icon, 14.0, t.ink))
             };
 
         let win_box = div()
@@ -824,11 +824,11 @@ impl HudFormView {
             .tab_stop(true)
             .relative()
             .w(px(72.))
-            .py(px(dim::S2))
+            .py(px(4.))
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(dim::S1))
+            .gap(px(2.))
             .border_2()
             .border_color(if focused { t.ink } else { t.ink_soft })
             .rounded(px(dim::RADIUS))
@@ -878,13 +878,13 @@ impl HudFormView {
             .child(
                 div()
                     .opacity(opacity::DIM)
-                    .child(seg7(&format!("{prev_v:02}"), 16.0, t.ink)),
+                    .child(seg7(&format!("{prev_v:02}"), 12.0, t.ink)),
             )
-            .child(seg7(&format!("{cur_v:02}"), 24.0, t.ink))
+            .child(seg7(&format!("{cur_v:02}"), 22.0, t.ink))
             .child(
                 div()
                     .opacity(opacity::DIM)
-                    .child(seg7(&format!("{next_v:02}"), 16.0, t.ink)),
+                    .child(seg7(&format!("{next_v:02}"), 12.0, t.ink)),
             );
 
         div()
@@ -893,7 +893,7 @@ impl HudFormView {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(dim::S1))
+            .gap(px(2.))
             .child(mk_wb(
                 "up",
                 HudIcon::Up,
@@ -912,8 +912,8 @@ impl HudFormView {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .items_center()
+                    .items_baseline()
+                    .gap(px(4.))
                     .child(
                         div()
                             .text_color(t.ink_soft)
@@ -944,17 +944,16 @@ impl HudFormView {
             })
             .occlude()
             .w_full()
-            .mt(px(dim::S2))
-            .pt(px(dim::S3))
-            .px(px(dim::S4))
-            .pb(px(dim::S4))
+            .mt(px(dim::S1))
+            .py(px(dim::S2))
+            .px(px(dim::S3))
             .bg(t.ground)
             .border_2()
             .border_color(t.ink)
             .rounded(px(dim::RADIUS))
             .flex()
             .flex_col()
-            .gap(px(dim::S3))
+            .gap(px(dim::S2))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|f, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "enter" {
@@ -1166,14 +1165,9 @@ impl HudFormView {
             pop = pop
                 .child(header)
                 .child(wheels)
-                .child(
-                    div()
-                        .text_color(t.ink_soft)
-                        .hud_type(HudType::Note)
-                        .child(
-                            "휠·↑↓·▲▼·오전/오후 조작은 미리보기만 갱신, 적용/Enter 시 24시간 HH:MM 확정 후 닫힘(폼 저장 아님). 취소/Esc/바깥 클릭은 초기값 복원.",
-                        ),
-                )
+                .child(div().text_color(t.ink_soft).hud_type(HudType::Note).child(
+                    "휠·↑↓·▲▼·오전/오후 미리보기 · 적용/Enter 24시간 HH:MM 확정 · 취소/Esc 복원",
+                ))
                 .child(footer);
         } else {
             let d = self.picker.duration;
@@ -1319,7 +1313,9 @@ impl HudFormView {
                 } else {
                     div()
                         .id("picker-zero-err")
+                        .role(Role::Alert)
                         .accessibility_id("picker-zero-err")
+                        .aria_label("1초 이상 선택")
                         .text_color(t.danger)
                         .hud_type(HudType::Caption)
                         .child("1초 이상 선택")
@@ -1354,14 +1350,9 @@ impl HudFormView {
                 .child(header)
                 .child(presets)
                 .child(wheels)
-                .child(
-                    div()
-                        .text_color(t.ink_soft)
-                        .hud_type(HudType::Note)
-                        .child(
-                            "휠·↑↓·▲▼·프리셋은 미리보기만 갱신, 적용/Enter 시 입력 칸 확정 후 닫힘(폼 저장 아님). 취소/Esc/바깥 클릭은 초기값 복원.",
-                        ),
-                )
+                .child(div().text_color(t.ink_soft).hud_type(HudType::Note).child(
+                    "휠·↑↓·▲▼·프리셋 미리보기 · 적용/Enter 확정(폼 저장 아님) · 취소/Esc 복원",
+                ))
                 .child(footer);
         }
 

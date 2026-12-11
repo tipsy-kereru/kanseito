@@ -283,7 +283,9 @@ fn row_command_block(
 pub fn reuse_command_warning(t: &HudTheme) -> impl IntoElement {
     div()
         .id("reuse-command-warning")
+        .role(Role::Alert)
         .accessibility_id("reuse-command-warning")
+        .aria_label("명령이 달린 타이머를 다시 시작하면 승인 대기로 돌아갑니다")
         .w_full()
         .flex()
         .items_stretch()
