@@ -132,6 +132,31 @@ fn error_caption(msg: &str, t: &HudTheme) -> Div {
 
 // ───── 추가·편집 폼 (UC-03, UC-04) ─────
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickerEnterAction {
+    Apply,
+    Cancel,
+}
+
+fn picker_enter_action(cancel_focused: bool) -> PickerEnterAction {
+    if cancel_focused {
+        PickerEnterAction::Cancel
+    } else {
+        PickerEnterAction::Apply
+    }
+}
+
+#[cfg(test)]
+fn picker_tab_slot_count(is_alarm: bool, mode24: bool, duration_valid: bool) -> usize {
+    let body = if is_alarm {
+        2 + if mode24 { 0 } else { 2 } + 2
+    } else {
+        DURATION_PRESETS.len() + 3
+    };
+    let apply = usize::from(is_alarm || duration_valid);
+    body + 1 + apply
+}
+
 pub struct HudFormView {
     edit: Option<(String, Timer)>,
     title: Entity<InputState>,
@@ -145,6 +170,9 @@ pub struct HudFormView {
     picker: PickerSession,
     kind_focus: [FocusHandle; 3],
     picker_btn_focus: FocusHandle,
+    preset_focus: [FocusHandle; 6],
+    alarm_mode_focus: [FocusHandle; 2],
+    alarm_ampm_focus: [FocusHandle; 2],
     wheel_focus: [FocusHandle; 3],
     picker_cancel_focus: FocusHandle,
     picker_apply_focus: FocusHandle,
@@ -203,6 +231,9 @@ impl HudFormView {
 
         let kind_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let picker_btn_focus = cx.focus_handle().tab_stop(true);
+        let preset_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        let alarm_mode_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        let alarm_ampm_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let wheel_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let picker_cancel_focus = cx.focus_handle().tab_stop(true);
         let picker_apply_focus = cx.focus_handle().tab_stop(true);
@@ -230,6 +261,9 @@ impl HudFormView {
             picker: PickerSession::default(),
             kind_focus,
             picker_btn_focus,
+            preset_focus,
+            alarm_mode_focus,
+            alarm_ampm_focus,
             wheel_focus,
             picker_cancel_focus,
             picker_apply_focus,
@@ -318,8 +352,17 @@ impl HudFormView {
             out.push(self.when.read(cx).focus_handle(cx));
             out.push(self.picker_btn_focus.clone());
             if self.picker.open {
-                let wheels = if self.kind == Kind::Alarm { 2 } else { 3 };
-                out.extend(self.wheel_focus[..wheels].iter().cloned());
+                // N12B-R1-6: 프리셋 칩 6종·알람 12/24h·오전/오후도 Tab 순회로 도달 가능하게 포함.
+                if self.kind == Kind::Alarm {
+                    out.extend(self.alarm_mode_focus.iter().cloned());
+                    if !self.picker.alarm.mode24 {
+                        out.extend(self.alarm_ampm_focus.iter().cloned());
+                    }
+                    out.extend(self.wheel_focus[..2].iter().cloned());
+                } else {
+                    out.extend(self.preset_focus.iter().cloned());
+                    out.extend(self.wheel_focus[..3].iter().cloned());
+                }
                 out.push(self.picker_cancel_focus.clone());
                 if self.kind == Kind::Alarm || self.picker.duration.is_valid() {
                     out.push(self.picker_apply_focus.clone());
@@ -916,7 +959,11 @@ impl HudFormView {
             .on_key_down(cx.listener(|f, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "enter" {
                     cx.stop_propagation();
-                    f.apply_picker(w, cx);
+                    // N12B-R1-6: picker-cancel에 포커스가 있을 때 Enter는 확정(apply)이 아니라 취소로 처리.
+                    match picker_enter_action(f.picker_cancel_focus.is_focused(w)) {
+                        PickerEnterAction::Cancel => f.cancel_picker(w, cx),
+                        PickerEnterAction::Apply => f.apply_picker(w, cx),
+                    }
                 } else if e.keystroke.key == "escape" {
                     cx.stop_propagation();
                     f.cancel_picker(w, cx);
@@ -963,6 +1010,7 @@ impl HudFormView {
                                 .compact()
                                 .on(!a.mode24)
                                 .theme(t)
+                                .track_focus(&self.alarm_mode_focus[0])
                                 .accessibility_id("picker-mode-12")
                                 .on_click(cx.listener(|f, _, _, cx| {
                                     f.picker.alarm.mode24 = false;
@@ -974,6 +1022,7 @@ impl HudFormView {
                                 .compact()
                                 .on(a.mode24)
                                 .theme(t)
+                                .track_focus(&self.alarm_mode_focus[1])
                                 .accessibility_id("picker-mode-24")
                                 .on_click(cx.listener(|f, _, _, cx| {
                                     f.picker.alarm.mode24 = true;
@@ -994,6 +1043,7 @@ impl HudFormView {
                             .compact()
                             .on(!a.is_pm())
                             .theme(t)
+                            .track_focus(&self.alarm_ampm_focus[0])
                             .accessibility_id("picker-am")
                             .on_click(cx.listener(|f, _, _, cx| {
                                 f.picker.alarm.set_pm(false);
@@ -1005,6 +1055,7 @@ impl HudFormView {
                             .compact()
                             .on(a.is_pm())
                             .theme(t)
+                            .track_focus(&self.alarm_ampm_focus[1])
                             .accessibility_id("picker-pm")
                             .on_click(cx.listener(|f, _, _, cx| {
                                 f.picker.alarm.set_pm(true);
@@ -1177,6 +1228,7 @@ impl HudFormView {
                     HudPresetChip::new(("picker-pre", i), *lbl)
                         .on(total == secs)
                         .theme(t)
+                        .track_focus(&self.preset_focus[i])
                         .accessibility_id(format!("picker-preset-{secs}"))
                         .on_click(cx.listener(move |f, _, _, cx| {
                             f.picker.duration = super::picker::DurationDraft::from_secs(secs);
@@ -2160,8 +2212,11 @@ impl Render for PopupView {
                         &t,
                     ))
                     .child(
+                        // N12B-R1-2: 뒤쪽 전체 배경 WindowControlArea::Drag(HTCAPTION)가
+                        // 스크롤바 드래그·닫기 버튼 마우스 클릭을 가로채지 않도록 .occlude()로 차단.
                         div()
                             .id("popup-body-scroll")
+                            .occlude()
                             .flex_1()
                             .min_h_0()
                             .w_full()
@@ -2204,7 +2259,7 @@ impl Render for PopupView {
                             .overflow_y_scrollbar(),
                     )
                     .child(
-                        div().flex_none().mt(px(btn_mt)).child(
+                        div().flex_none().mt(px(btn_mt)).occlude().child(
                             HudButton::new("popup-close", "닫기", "CLOSE")
                                 .theme(t)
                                 .track_focus(&self.close_focus)
@@ -2307,5 +2362,23 @@ mod tests {
         assert!(missed.body.contains(MISSED_MSG));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picker_enter_on_cancel_cancels_instead_of_applying() {
+        assert_eq!(picker_enter_action(true), PickerEnterAction::Cancel);
+        assert_eq!(picker_enter_action(false), PickerEnterAction::Apply);
+    }
+
+    #[test]
+    fn picker_tab_slots_cover_presets_modes_ampm_and_zero_guard() {
+        // Duration (valid): 6 presets + 3 wheels + cancel + apply = 11
+        assert_eq!(picker_tab_slot_count(false, false, true), 11);
+        // Duration (0s invalid): apply excluded -> 10
+        assert_eq!(picker_tab_slot_count(false, false, false), 10);
+        // Alarm (12h): 2 mode + 2 am/pm + 2 wheels + cancel + apply = 8
+        assert_eq!(picker_tab_slot_count(true, false, true), 8);
+        // Alarm (24h): 2 mode + 2 wheels + cancel + apply = 6
+        assert_eq!(picker_tab_slot_count(true, true, true), 6);
     }
 }

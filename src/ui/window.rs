@@ -531,7 +531,8 @@ impl Main {
     }
 
     fn sync_tray(&self) {
-        let (state, tip) = compute_tray_state(&self.timers);
+        let now = Zoned::now();
+        let (state, tip) = compute_tray_state(&self.timers, &now);
         if let Some(tray) = self.tray.borrow_mut().as_mut() {
             tray.update(state, &tip);
         }
@@ -1739,6 +1740,16 @@ impl Render for Main {
 fn open_popup(ctx: &Ctx, notice: Notice, cx: &mut App) {
     let have_gif = THEME_NAMES.map(|n| ctx.gif_path(n).is_file());
     let theme_dir = ctx.theme.clone();
+    // N12B-R1-5: macOS에서 titlebar: Some(...)은 NSWindowStyleMask::Closable을 추가해 OS 신호등을 노출하므로
+    // 비-Windows에서는 titlebar: None으로 완전 프레임리스 팝업을 띄운다(Windows는 UIA 제목 식별을 위해 유지).
+    #[cfg(windows)]
+    let titlebar = Some(TitlebarOptions {
+        title: Some(format!("seal-timer · {}", notice.title).into()),
+        appears_transparent: true,
+        traffic_light_position: None,
+    });
+    #[cfg(not(windows))]
+    let titlebar = None;
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -1748,11 +1759,7 @@ fn open_popup(ctx: &Ctx, notice: Notice, cx: &mut App) {
             ))),
             window_decorations: Some(WindowDecorations::Client),
             is_resizable: false,
-            titlebar: Some(TitlebarOptions {
-                title: Some(format!("seal-timer · {}", notice.title).into()),
-                appears_transparent: true,
-                traffic_light_position: None,
-            }),
+            titlebar,
             ..Default::default()
         },
         move |window, cx| {
@@ -1846,9 +1853,23 @@ fn set_visible(window: &Window, visible: bool, _cx: &mut App) {
     }
 }
 
+/// N12B-R1-5: Windows `--hidden`(show: false) 첫 복원 시 `gpui-pre-windows`가 `activate()`에서
+/// `initial_placement`(중앙 1100×720)를 적용하므로 `activate_window()`를 먼저 호출해 `CW_USEDEFAULT` 순간 점프를 막고,
+/// 이어서 `set_visible(true)`로 최소화(`SW_RESTORE`)·숨김(`SW_SHOW`) 해제를 보장한다.
+fn show_and_activate(window: &mut Window, cx: &mut App) {
+    window.activate_window();
+    set_visible(window, true, cx);
+}
+
+fn timers_file_sig(store: &Store) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(store.dir().join("timers.json")).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
 fn refresh_tray_from_store(store: &Store, tray: &SharedTray) {
     if let Ok(timers) = store.list(Timestamp::now()) {
-        let (state, tip) = compute_tray_state(&timers);
+        let now = Zoned::now();
+        let (state, tip) = compute_tray_state(&timers, &now);
         if let Some(t) = tray.borrow_mut().as_mut() {
             t.update(state, &tip);
         }
@@ -1879,7 +1900,7 @@ pub fn run(
 
         // 요구 1(UC-22): 시스템 트레이 상주 + 네이티브 우클릭 메뉴(열기 / 설정… / 종료).
         let init_timers = ctx.store.list(Timestamp::now()).unwrap_or_default();
-        let (init_tray_state, init_tray_tip) = compute_tray_state(&init_timers);
+        let (init_tray_state, init_tray_tip) = compute_tray_state(&init_timers, &Zoned::now());
         let (tray_ctrl, mut tray_rx) = match TrayController::new(init_tray_state, &init_tray_tip) {
             Ok((ctrl, rx)) => (Some(ctrl), Some(rx)),
             Err(e) => {
@@ -1905,6 +1926,7 @@ pub fn run(
         let main_slot: Rc<RefCell<Option<Entity<Main>>>> = Default::default();
         let main_for_show = main_slot.clone();
         let main_for_tray = main_slot.clone();
+        let main_for_mtime = main_slot.clone();
         let opening = cx.open_window(
             WindowOptions {
                 show: !hidden,
@@ -1964,6 +1986,48 @@ pub fn run(
             }
         })
         .detach();
+        // N12B-R1-8: 창이 숨어 있는 동안 외부 CLI/MCP가 timers.json을 바꿔도 UI cx.notify()/poll 카운터는 0을 유지한 채
+        // 저빈도(2s) 메타데이터 stat 변화 감지 시에만 트레이 아이콘·툴팁을 갱신한다.
+        let tray_for_mtime = tray.clone();
+        let mtime_store = ctx.store.clone();
+        cx.spawn(async move |cx| {
+            let mut last_sig = timers_file_sig(&mtime_store);
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let store_chk = mtime_store.clone();
+                let sig = cx
+                    .background_spawn(async move { timers_file_sig(&store_chk) })
+                    .await;
+                if sig == last_sig {
+                    continue;
+                }
+                last_sig = sig;
+                let is_live = cx.update(|cx| {
+                    main_for_mtime
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|m| m.read(cx).live)
+                });
+                if is_live {
+                    continue;
+                }
+                let store_read = mtime_store.clone();
+                let next_tray = cx
+                    .background_spawn(async move {
+                        let timers = store_read.list(Timestamp::now()).ok()?;
+                        Some(compute_tray_state(&timers, &Zoned::now()))
+                    })
+                    .await;
+                if let Some((state, tip)) = next_tray {
+                    cx.update(|_| {
+                        if let Some(t) = tray_for_mtime.borrow_mut().as_mut() {
+                            t.update(state, &tip);
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
         cx.spawn(async move |cx| {
             let Ok(handle) = opening.await else {
                 return eprintln!("창 열기 실패");
@@ -1977,8 +2041,7 @@ pub fn run(
                             TrayCmd::Open => {
                                 handle_tray
                                     .update(cx, |_, window, cx| {
-                                        set_visible(window, true, cx);
-                                        window.activate_window();
+                                        show_and_activate(window, cx);
                                         if let Some(m) = &main_opt {
                                             m.update(cx, |m, cx| m.set_live(true, cx));
                                         }
@@ -1988,8 +2051,7 @@ pub fn run(
                             TrayCmd::Settings => {
                                 handle_tray
                                     .update(cx, |_, window, cx| {
-                                        set_visible(window, true, cx);
-                                        window.activate_window();
+                                        show_and_activate(window, cx);
                                         if let Some(m) = &main_opt {
                                             m.update(cx, |m, cx| {
                                                 m.set_live(true, cx);
@@ -2013,8 +2075,7 @@ pub fn run(
                 cx.update(|cx| {
                     handle
                         .update(cx, |_, window, cx| {
-                            set_visible(window, true, cx);
-                            window.activate_window();
+                            show_and_activate(window, cx);
                             if let Some(m) = &main_opt {
                                 m.update(cx, |m, cx| m.set_live(true, cx));
                             }

@@ -5,8 +5,11 @@
 //! - 좌클릭·더블클릭 → `TrayCmd::Open`
 //! - Windows/macOS 컴파일 호환, 그 외 OS에서는 안전한 no-op.
 
+use jiff::Zoned;
 use seal_timer::model::{PauseReason, Phase};
 use seal_timer::store::Timers;
+
+use super::model::Done;
 
 #[cfg(any(windows, target_os = "macos"))]
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
@@ -35,11 +38,15 @@ const PNG_PENDING: &[u8] = include_bytes!("../../assets/icons/tray-pending-32.pn
 const PNG_FAILED: &[u8] = include_bytes!("../../assets/icons/tray-failed-32.png");
 
 /// 타이머 목록에서 트레이 상태(우선순위: 실패 정지 > 승인 대기 > 평소)와 툴팁을 계산한다.
-pub fn compute_tray_state(timers: &Timers) -> (TrayState, String) {
+/// N12B-R1-4: 끝난 단발 타이머(완료/missed)는 `active` 집계에서 제외한다.
+pub fn compute_tray_state(timers: &Timers, now: &Zoned) -> (TrayState, String) {
     let mut failed = 0usize;
     let mut pending = 0usize;
     let mut active = 0usize;
     for t in timers.values() {
+        if super::model::done(t, now) != Done::No {
+            continue;
+        }
         match t.state.phase {
             Phase::Paused(PauseReason::Failed) => failed += 1,
             Phase::Pending => pending += 1,
@@ -249,9 +256,10 @@ mod tests {
 
     #[test]
     fn tray_state_priority_failed_over_pending_over_normal() {
+        let now = Zoned::now();
         let mut map = Timers::new();
         assert_eq!(
-            compute_tray_state(&map),
+            compute_tray_state(&map, &now),
             (TrayState::Normal, "seal-timer · 활성 0".into())
         );
 
@@ -259,20 +267,55 @@ mod tests {
         map.insert("t2".into(), mk_timer(Phase::Running));
         map.insert("t3".into(), mk_timer(Phase::Paused(PauseReason::User)));
         assert_eq!(
-            compute_tray_state(&map),
+            compute_tray_state(&map, &now),
             (TrayState::Normal, "seal-timer · 활성 2".into())
         );
 
         map.insert("t4".into(), mk_timer(Phase::Pending));
         assert_eq!(
-            compute_tray_state(&map),
+            compute_tray_state(&map, &now),
             (TrayState::Pending, "seal-timer · 승인 대기 1".into())
         );
 
         map.insert("t5".into(), mk_timer(Phase::Paused(PauseReason::Failed)));
         assert_eq!(
-            compute_tray_state(&map),
+            compute_tray_state(&map, &now),
             (TrayState::Failed, "seal-timer · 실패 정지 1".into())
+        );
+    }
+
+    #[test]
+    fn tray_state_excludes_completed_and_missed_one_shot_timers() {
+        use jiff::SignedDuration;
+        use seal_timer::model::Outcome;
+
+        let now = Zoned::now();
+        let past = now.timestamp() - SignedDuration::from_secs(120);
+        let mut completed = mk_timer(Phase::Active);
+        completed.schedule = Schedule::Countdown { secs: 10 };
+        completed.created_at = past;
+        completed.last_due = Some(past + SignedDuration::from_secs(10));
+        completed.state.last = Some(Outcome::Notified);
+
+        let mut missed = mk_timer(Phase::Active);
+        missed.schedule = Schedule::Countdown { secs: 10 };
+        missed.created_at = past;
+        missed.last_due = Some(past + SignedDuration::from_secs(10));
+        missed.state.last = None;
+
+        let mut map = Timers::new();
+        map.insert("done1".into(), completed);
+        map.insert("miss1".into(), missed);
+        assert_eq!(
+            compute_tray_state(&map, &now),
+            (TrayState::Normal, "seal-timer · 활성 0".into())
+        );
+
+        // 실행 중인 일반 타이머 1개를 추가하면 끝난 2개를 제외한 1만 집계.
+        map.insert("live1".into(), mk_timer(Phase::Active));
+        assert_eq!(
+            compute_tray_state(&map, &now),
+            (TrayState::Normal, "seal-timer · 활성 1".into())
         );
     }
 

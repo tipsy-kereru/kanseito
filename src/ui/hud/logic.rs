@@ -142,9 +142,10 @@ pub fn hot_flash_on(elapsed_ms: u64, animate: bool) -> bool {
 /// 깜빡임 타이머를 해제해도 되는 시각(ms).
 pub const HOT_FLASH_END_MS: u64 = 2 * HOT_FLASH_MS;
 
-/// UC-14: 5:00 경계를 위에서 아래로 넘었는지(100ms 비움 계기).
-pub fn crossed_five_min(prev_secs: Option<u64>, cur_secs: Option<u64>) -> bool {
-    matches!((prev_secs, cur_secs), (Some(p), Some(c)) if p > 300 && c <= 300)
+/// UC-14 / N12B-R1-7: 5:00(300_000ms) 경계를 위에서 아래로 넘었는지(100ms 비움 계기).
+/// `fmt_rem_ms`·`TimerDisplay::needs_1s`·`desired_tick_mode`와 단일 경계(`> 300_000` vs `<= 300_000`)로 통일.
+pub fn crossed_five_min(prev_ms: Option<u64>, cur_ms: Option<u64>) -> bool {
+    matches!((prev_ms, cur_ms), (Some(p), Some(c)) if p > 300_000 && c <= 300_000)
 }
 
 /// 진행 막대 기준 주기(초). 카운트다운·반복은 설정 초, 알람은 이전 회차(또는 생성 시각)부터 다음 회차 간격.
@@ -380,14 +381,13 @@ pub fn timer_display(id: &str, t: &Timer, now: &Zoned) -> TimerDisplay {
             done: Done::No,
         },
         Phase::Retrying(_) => {
-            let (rem, rem_ms, unit, secs_opt, next_hms) = match t.retry_at {
+            let (rem, rem_ms, unit, next_hms) = match t.retry_at {
                 Some(r) => {
                     let ms = r.duration_since(ts).as_millis().max(0) as u64;
-                    let s = ms / 1000;
                     let (v, _, u) = fmt_rem_ms(ms);
-                    (Some(v), Some(ms), u, Some(s), fmt_hms(r))
+                    (Some(v), Some(ms), u, fmt_hms(r))
                 }
-                None => (Some("--:--".into()), None, "", None, "--:--:--".into()),
+                None => (Some("--:--".into()), None, "", "--:--:--".into()),
             };
             TimerDisplay {
                 rem,
@@ -395,7 +395,7 @@ pub fn timer_display(id: &str, t: &Timer, now: &Zoned) -> TimerDisplay {
                 unit,
                 secs_to_fire: None,
                 hot: false,
-                needs_1s: secs_opt.is_some_and(|s| s <= 300),
+                needs_1s: rem_ms.is_some_and(|ms| ms <= 300_000),
                 next_hms,
                 sub_line: format!("{id} · {sched} · {}", model::next_text(t, now)),
                 status_tab,
@@ -855,11 +855,14 @@ mod tests {
 
     #[test]
     fn five_min_crossing_and_retries_left() {
-        assert!(crossed_five_min(Some(301), Some(300)));
-        assert!(crossed_five_min(Some(305), Some(299)));
-        assert!(!crossed_five_min(Some(300), Some(299)));
-        assert!(!crossed_five_min(Some(310), Some(305)));
-        assert!(!crossed_five_min(None, Some(300)));
+        // N12B-R1-7: rem_ms > 300_000 → <= 300_000 단일 경계.
+        assert!(crossed_five_min(Some(300_500), Some(299_900)));
+        assert!(crossed_five_min(Some(300_500), Some(300_000)));
+        assert!(crossed_five_min(Some(301_000), Some(300_000)));
+        assert!(!crossed_five_min(Some(301_000), Some(300_500)));
+        assert!(!crossed_five_min(Some(300_000), Some(299_900)));
+        assert!(!crossed_five_min(Some(310_000), Some(305_000)));
+        assert!(!crossed_five_min(None, Some(300_000)));
         assert_eq!(retries_left(Phase::Retrying(1)), Some(2));
         assert_eq!(retries_left(Phase::Retrying(2)), Some(1));
         assert_eq!(retries_left(Phase::Retrying(3)), Some(0));

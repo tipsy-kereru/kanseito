@@ -412,7 +412,7 @@ fn desired_tick_mode(disp: &TimerDisplay, blink_500ms: bool, wants_ms: bool) -> 
         TickMode::Blink500
     } else if disp.needs_1s {
         TickMode::Every1s
-    } else if disp.secs_to_fire.is_some_and(|s| s > 300) {
+    } else if disp.rem_ms.is_some_and(|ms| ms > 300_000) {
         TickMode::Minute
     } else {
         TickMode::Off
@@ -430,13 +430,15 @@ fn next_wait(disp: &TimerDisplay, blink_500ms: bool, wants_ms: bool) -> Option<D
     if disp.needs_1s {
         return Some(Duration::from_secs(1));
     }
-    if let Some(s) = disp.secs_to_fire
-        && s > 300
+    if let Some(ms) = disp.rem_ms
+        && ms > 300_000
     {
-        // 예: 361s(0:07) -> 360s(0:06)까지 1s; 360s(0:06) -> 300s(5:00)까지 60s.
-        let rem = s % 60;
-        let wait = if rem == 0 { 60 } else { rem };
-        return Some(Duration::from_secs(wait.min(s - 300).max(1)));
+        // N12B-R1-7: rem_ms > 300_000 단일 경계.
+        // 예: 361_000ms(0:07) -> 360_000ms(0:06)까지 1s; 300_500ms(0:06) -> 300_000ms(05:00)까지 500ms.
+        let rem_min = ms % 60_000;
+        let wait_min = if rem_min == 0 { 60_000 } else { rem_min };
+        let wait_ms = wait_min.min(ms - 300_000).max(50);
+        return Some(Duration::from_millis(wait_ms));
     }
     None
 }
@@ -455,7 +457,7 @@ pub struct RowView {
     reuse_finished: bool,
     live: bool,
     display: TimerDisplay,
-    last_secs: Option<u64>,
+    last_rem_ms: Option<u64>,
     last_compact_lit: Option<usize>,
     blank_5m: bool,
     head_off: bool,
@@ -509,7 +511,7 @@ impl RowView {
     ) -> Self {
         let now = Zoned::now();
         let display = timer_display(&id, &timer, &now);
-        let last_secs = display.secs_to_fire;
+        let last_rem_ms = display.rem_ms;
         let last_compact_lit =
             compact_row_lit(&timer, &display, compact, selected, compact_width, &now);
         let mut r = RowView {
@@ -524,7 +526,7 @@ impl RowView {
             reuse_finished,
             live,
             display,
-            last_secs,
+            last_rem_ms,
             last_compact_lit,
             blank_5m: false,
             head_off: false,
@@ -574,12 +576,12 @@ impl RowView {
             || !self.display.visually_eq(&next_disp)
             || self.last_compact_lit != next_lit;
         if !changed {
-            self.last_secs = next_disp.secs_to_fire;
+            self.last_rem_ms = next_disp.rem_ms;
             return;
         }
         let was_hot = self.display.hot;
         let was_sel = self.selected;
-        let crossed = self.live && crossed_five_min(self.last_secs, next_disp.secs_to_fire);
+        let crossed = self.live && crossed_five_min(self.last_rem_ms, next_disp.rem_ms);
         self.timer = timer.clone();
         self.have_gif = *have_gif;
         self.selected = selected;
@@ -587,7 +589,7 @@ impl RowView {
         self.compact_width = compact_width;
         self.reuse_finished = reuse_finished;
         self.focus = self.focus.clone().tab_stop(selected);
-        self.last_secs = next_disp.secs_to_fire;
+        self.last_rem_ms = next_disp.rem_ms;
         self.last_compact_lit = next_lit;
         self.display = next_disp;
         if timer_changed && self.tick_mode == TickMode::Minute {
@@ -628,7 +630,7 @@ impl RowView {
             self.compact_width,
             &now,
         );
-        self.last_secs = next_disp.secs_to_fire;
+        self.last_rem_ms = next_disp.rem_ms;
         if !self.display.visually_eq(&next_disp) || self.last_compact_lit != next_lit {
             self.display = next_disp;
             self.last_compact_lit = next_lit;
@@ -735,13 +737,13 @@ impl RowView {
                         r.compact_width,
                         &now,
                     );
-                    let crossed = crossed_five_min(r.last_secs, next_disp.secs_to_fire);
+                    let crossed = crossed_five_min(r.last_rem_ms, next_disp.rem_ms);
                     let hot_changed = r.display.hot != next_disp.hot;
                     let ms_changed = r.wants_compact_ms(cx) && r.display.rem_ms != next_disp.rem_ms;
                     let vis_changed = !r.display.visually_eq(&next_disp)
                         || r.last_compact_lit != next_lit
                         || ms_changed;
-                    r.last_secs = next_disp.secs_to_fire;
+                    r.last_rem_ms = next_disp.rem_ms;
                     r.display = next_disp;
                     r.last_compact_lit = next_lit;
                     if vis_changed {
@@ -1051,7 +1053,7 @@ pub struct DetailView {
     reuse_finished: bool,
     detail_width: f32,
     display: Option<TimerDisplay>,
-    last_secs: Option<u64>,
+    last_rem_ms: Option<u64>,
     last_lit: Option<usize>,
     blank_5m: bool,
     head_off: bool,
@@ -1094,7 +1096,7 @@ impl DetailView {
             reuse_finished,
             detail_width: 664.0,
             display: None,
-            last_secs: None,
+            last_rem_ms: None,
             last_lit: None,
             blank_5m: false,
             head_off: false,
@@ -1128,7 +1130,7 @@ impl DetailView {
             if self.timer.is_some() {
                 self.timer = None;
                 self.display = None;
-                self.last_secs = None;
+                self.last_rem_ms = None;
                 self.last_lit = None;
                 self.hot = false;
                 self.flash_on = true;
@@ -1147,7 +1149,7 @@ impl DetailView {
             self.timer = Some((id, timer));
             if !same_id {
                 self.display = None;
-                self.last_secs = None;
+                self.last_rem_ms = None;
                 self.last_lit = None;
             }
             return;
@@ -1160,14 +1162,13 @@ impl DetailView {
             && self.display.as_ref().is_some_and(|d| d.visually_eq(&disp))
             && self.last_lit == Some(lit)
         {
-            self.last_secs = disp.secs_to_fire;
+            self.last_rem_ms = disp.rem_ms;
             return;
         }
         let was_hot = self.hot;
-        let crossed_5m =
-            same_id && self.live && crossed_five_min(self.last_secs, disp.secs_to_fire);
+        let crossed_5m = same_id && self.live && crossed_five_min(self.last_rem_ms, disp.rem_ms);
         self.timer = Some((id.clone(), timer));
-        self.last_secs = disp.secs_to_fire;
+        self.last_rem_ms = disp.rem_ms;
         self.last_lit = Some(lit);
         self.display = Some(disp.clone());
 
@@ -1228,7 +1229,7 @@ impl DetailView {
             let now = Zoned::now();
             let disp = timer_display(&id, &timer, &now);
             let lit = detail_meter_lit(self.detail_width, &timer, &disp, &now);
-            self.last_secs = disp.secs_to_fire;
+            self.last_rem_ms = disp.rem_ms;
             self.last_lit = Some(lit);
             // 숨김 중 이미 1분 이하가 됐으면 지난 깜빡임을 재생하지 않고 바로 최종 상태(Motion 보드).
             if self.hot != disp.hot {
@@ -1379,7 +1380,7 @@ impl DetailView {
                     let now = Zoned::now();
                     let next_disp = timer_display(&id, &timer, &now);
                     let next_lit = detail_meter_lit(d.detail_width, &timer, &next_disp, &now);
-                    let crossed = crossed_five_min(d.last_secs, next_disp.secs_to_fire);
+                    let crossed = crossed_five_min(d.last_rem_ms, next_disp.rem_ms);
                     let was_hot = d.hot;
                     let ms_changed = next_disp.wants_ms(cx.reduce_motion())
                         && d.display.as_ref().and_then(|cur| cur.rem_ms) != next_disp.rem_ms;
@@ -1389,7 +1390,7 @@ impl DetailView {
                         .is_some_and(|cur| cur.visually_eq(&next_disp))
                         || d.last_lit != Some(next_lit)
                         || ms_changed;
-                    d.last_secs = next_disp.secs_to_fire;
+                    d.last_rem_ms = next_disp.rem_ms;
                     d.last_lit = Some(next_lit);
                     d.display = Some(next_disp.clone());
                     if vis_changed {
@@ -2986,5 +2987,44 @@ mod tests {
         assert_eq!(step_selection(&ids, Some("t3"), -1).as_deref(), Some("t2"));
         assert_eq!(step_selection(&ids, None, 1).as_deref(), Some("t2"));
         assert_eq!(step_selection(&[], Some("t1"), 1), None);
+    }
+
+    #[test]
+    fn five_min_boundary_300_500_to_299_900_is_unified() {
+        let mk_disp = |ms: u64| TimerDisplay {
+            rem: Some(fmt_rem_ms(ms).0),
+            rem_ms: Some(ms),
+            unit: fmt_rem_ms(ms).2,
+            secs_to_fire: Some(ms / 1000),
+            hot: false,
+            needs_1s: ms <= 300_000,
+            next_hms: "12:00:00".into(),
+            sub_line: String::new(),
+            status_tab: 1,
+            done: Done::No,
+        };
+
+        // 300_500ms: secs_to_fire=300 내림이어도 rem_ms > 300_000이므로 Minute 모드 유지 + 500ms 대기.
+        let above = mk_disp(300_500);
+        assert_eq!(desired_tick_mode(&above, false, false), TickMode::Minute);
+        assert_eq!(
+            next_wait(&above, false, false),
+            Some(Duration::from_millis(500))
+        );
+        assert!(!crossed_five_min(Some(301_000), above.rem_ms));
+
+        // 299_900ms: 5:00 이하로 전환 → 100ms 비움 발화 + Every1s(비선택) / Ms33(선택 상세).
+        let below = mk_disp(299_900);
+        assert!(crossed_five_min(above.rem_ms, below.rem_ms));
+        assert_eq!(desired_tick_mode(&below, false, false), TickMode::Every1s);
+        assert_eq!(desired_tick_mode(&below, false, true), TickMode::Ms33);
+        assert_eq!(
+            next_wait(&below, false, false),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            next_wait(&below, false, true),
+            Some(Duration::from_millis(MS_TICK_MS))
+        );
     }
 }
