@@ -6,13 +6,15 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, Render,
-    SharedString, Task, Window, div, px,
+    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    Render, Role, ScrollDelta, ScrollEvent, SharedString, Subscription, Task, Window,
+    WindowControlArea, div, px,
 };
-use gpui_component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
 use jiff::{Timestamp, Zoned};
 use seal_timer::scheduler::Notice;
+use seal_timer::settings::{self, CloseAction, KindNotify, NotifyMethod, Settings};
 use seal_timer::store::{CommandSpec, Store, Timer};
 
 use super::super::model::{self, Done, Kind};
@@ -23,9 +25,11 @@ use super::logic::{
     popup_meta,
 };
 use super::parts::{
-    ChevronKind, HudButton, HudDay, HudDialogFrame, HudField, HudTab, NoticeTone, chevron, hazard,
+    ChevronKind, HudButton, HudDay, HudDialogFrame, HudField, HudIcon, HudIconButton, HudOption,
+    HudPresetChip, HudTab, HudToggle, NoticeTone, chevron, hazard, hud_icon, seg7,
 };
-use super::theme::{HudTheme, dim};
+use super::picker::{DURATION_PRESETS, PickerSession};
+use super::theme::{HudTheme, dim, opacity};
 use super::views::{hud_gif, visible_mono, warning_line};
 
 pub const MISSED_MSG: &str = "회차가 이미 지나 실행 없이 완료했습니다(missed)";
@@ -138,10 +142,16 @@ pub struct HudFormView {
     kind: Kind,
     days: [bool; 7],
     error: Option<String>,
+    picker: PickerSession,
     kind_focus: [FocusHandle; 3],
+    picker_btn_focus: FocusHandle,
+    wheel_focus: [FocusHandle; 3],
+    picker_cancel_focus: FocusHandle,
+    picker_apply_focus: FocusHandle,
     day_focus: [FocusHandle; 7],
     cancel_focus: FocusHandle,
     save_focus: FocusHandle,
+    _when_sub: Subscription,
 }
 
 impl HudFormView {
@@ -156,7 +166,7 @@ impl HudFormView {
 
         let title = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("예: PP A팀 확인")
+                .placeholder("예: 물 마시기")
                 .default_value(title_val)
         });
         let when = cx.new(|cx| InputState::new(window, cx).placeholder("예: 10m, 1h30m, 30s"));
@@ -164,9 +174,9 @@ impl HudFormView {
             TextareaState::new(window, cx)
                 .auto_grow(3, 8)
                 .placeholder(if editing {
-                    "명령(비울 수 없음). 예: orca terminal send ..."
+                    "명령(비울 수 없음). 예: notepad.exe 오늘할일.txt"
                 } else {
-                    "비우면 알림 전용. 예: orca terminal send ..."
+                    "비우면 알림 전용. 예: notepad.exe 오늘할일.txt"
                 })
                 .default_value(cmd_val)
         });
@@ -181,7 +191,21 @@ impl HudFormView {
                 .default_value(timeout_val)
         });
 
+        let when_sub = cx.subscribe(&when, |f, inp, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let text = inp.read(cx).value().to_string();
+                f.picker.sync_from_text(&text, f.kind == Kind::Alarm);
+                if f.picker.open {
+                    cx.notify();
+                }
+            }
+        });
+
         let kind_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        let picker_btn_focus = cx.focus_handle().tab_stop(true);
+        let wheel_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        let picker_cancel_focus = cx.focus_handle().tab_stop(true);
+        let picker_apply_focus = cx.focus_handle().tab_stop(true);
         let day_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let cancel_focus = cx.focus_handle().tab_stop(true);
         let save_focus = cx.focus_handle().tab_stop(true);
@@ -203,10 +227,16 @@ impl HudFormView {
             kind: Kind::Interval,
             days: [false; 7],
             error: None,
+            picker: PickerSession::default(),
             kind_focus,
+            picker_btn_focus,
+            wheel_focus,
+            picker_cancel_focus,
+            picker_apply_focus,
             day_focus,
             cancel_focus,
             save_focus,
+            _when_sub: when_sub,
         }
     }
 
@@ -222,12 +252,79 @@ impl HudFormView {
         &self.save_focus
     }
 
+    pub fn is_picker_open(&self) -> bool {
+        self.picker.open
+    }
+
+    /// 팝오버 열기/닫기(닫을 때는 초기값 복원).
+    fn toggle_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.open {
+            self.cancel_picker(window, cx);
+        } else {
+            let cur = self.when.read(cx).value().to_string();
+            self.picker.open_with(&cur, self.kind == Kind::Alarm);
+            self.wheel_focus[0].focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// `적용`/`Enter`: 유효하면 입력 칸 확정 후 피커만 닫는다(폼 전체 저장 금지).
+    fn apply_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(val) = self.picker.commit(self.kind == Kind::Alarm) {
+            self.when.update(cx, |s, cx| s.set_value(val, window, cx));
+            if self
+                .error
+                .as_deref()
+                .is_some_and(|e| map_form_error(e) == FormErrorField::When)
+            {
+                self.error = None;
+            }
+            self.picker_btn_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// `취소`/`Esc`/바깥 클릭: 열 때의 초기값으로 복원 후 피커만 닫는다.
+    pub fn cancel_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.picker.open {
+            return;
+        }
+        let restored = self.picker.cancel(self.kind == Kind::Alarm);
+        self.when
+            .update(cx, |s, cx| s.set_value(restored, window, cx));
+        self.picker_btn_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn scroll_step(e: &ScrollEvent) -> i32 {
+        let dy = match e.delta {
+            ScrollDelta::Lines(p) => p.y,
+            ScrollDelta::Pixels(p) => p.y.as_f32(),
+        };
+        if dy > 0.0 {
+            1
+        } else if dy < 0.0 {
+            -1
+        } else {
+            0
+        }
+    }
+
     pub fn focus_order(&self, cx: &App) -> Vec<FocusHandle> {
-        let mut out = Vec::with_capacity(16);
+        let mut out = Vec::with_capacity(24);
         if self.edit.is_none() {
             out.extend(self.kind_focus.iter().cloned());
             out.push(self.title.read(cx).focus_handle(cx));
             out.push(self.when.read(cx).focus_handle(cx));
+            out.push(self.picker_btn_focus.clone());
+            if self.picker.open {
+                let wheels = if self.kind == Kind::Alarm { 2 } else { 3 };
+                out.extend(self.wheel_focus[..wheels].iter().cloned());
+                out.push(self.picker_cancel_focus.clone());
+                if self.kind == Kind::Alarm || self.picker.duration.is_valid() {
+                    out.push(self.picker_apply_focus.clone());
+                }
+            }
             if self.kind == Kind::Alarm {
                 out.extend(self.day_focus.iter().cloned());
             }
@@ -381,7 +478,10 @@ impl Render for HudFormView {
                                 .track_focus(&self.kind_focus[i])
                                 .accessibility_id(aid)
                                 .on_click(cx.listener(move |f, _, window, cx| {
-                                    f.kind = k;
+                                    if f.kind != k {
+                                        f.kind = k;
+                                        f.picker.open = false;
+                                    }
                                     let hint = match k {
                                         Kind::Alarm => "예: 09:30",
                                         _ => "예: 10m, 1h30m, 30s",
@@ -411,11 +511,11 @@ impl Render for HudFormView {
                     .when(title_bad, |d| d.child(error_caption(err_str.unwrap(), &t)));
                 body = body.child(form_field_row("제목", "TITLE", true, title_box, &t));
 
-                // 시간 / 간격 / 시각
-                let (when_ko, when_en, when_hint) = match kind {
-                    Kind::Countdown => ("시간", "DURATION", "예: 10m, 1h30m, 30s"),
-                    Kind::Interval => ("간격", "INTERVAL", "예: 10m, 1h30m, 30s"),
-                    Kind::Alarm => ("시각", "TIME", "HH:MM, 예: 09:30"),
+                // 시간 / 간격 / 시각 + 시계 아이콘 시간 피커 버튼(UC-18, UC-18b)
+                let (when_ko, when_en, when_hint, picker_aria) = match kind {
+                    Kind::Countdown => ("시간", "DURATION", "예: 10m, 1h30m, 30s", "시간 고르기"),
+                    Kind::Interval => ("간격", "INTERVAL", "예: 10m, 1h30m, 30s", "시간 고르기"),
+                    Kind::Alarm => ("시각", "TIME", "HH:MM, 예: 09:30", "시각 고르기"),
                 };
                 let when_bad = err_target == Some(FormErrorField::When);
                 let when_box = div()
@@ -424,7 +524,7 @@ impl Render for HudFormView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(dim::S3))
+                            .gap(px(dim::S2))
                             .child(
                                 div().w(px(140.)).flex_none().child(
                                     HudField::new(
@@ -439,6 +539,17 @@ impl Render for HudFormView {
                                 ),
                             )
                             .child(
+                                HudIconButton::new("form-when-picker", HudIcon::Clock, picker_aria)
+                                    .active_bg(self.picker.open)
+                                    .theme(t)
+                                    .track_focus(&self.picker_btn_focus)
+                                    .accessibility_id("form-when-picker")
+                                    .on_click(cx.listener(|f, _, w, cx| {
+                                        cx.stop_propagation();
+                                        f.toggle_picker(w, cx);
+                                    })),
+                            )
+                            .child(
                                 div()
                                     .text_color(t.ink_soft)
                                     .hud_type(HudType::Note)
@@ -446,7 +557,22 @@ impl Render for HudFormView {
                             ),
                     )
                     .when(when_bad, |d| d.child(error_caption(err_str.unwrap(), &t)));
-                body = body.child(form_field_row(when_ko, when_en, true, when_box, &t));
+                // 시간 / 간격 / 시각 + 시계 아이콘 + 팝오버를 한 래퍼로 묶어
+                // 직접 타이핑·토글 클릭은 유지하고 그 바깥 클릭에서만 초기값 복원 후 피커를 닫는다(N12D-R1-4).
+                let when_group = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down_out(cx.listener(|f, _, w, cx| {
+                        if f.picker.open {
+                            f.cancel_picker(w, cx);
+                        }
+                    }))
+                    .child(form_field_row(when_ko, when_en, true, when_box, &t))
+                    .when(self.picker.open, |d| {
+                        d.child(self.render_picker_popover(window, cx))
+                    });
+                body = body.child(when_group);
 
                 // 알람 요일 토글
                 if kind == Kind::Alarm {
@@ -593,6 +719,987 @@ impl Render for HudFormView {
         }
 
         body
+    }
+}
+
+impl HudFormView {
+    #[allow(clippy::too_many_arguments)]
+    fn render_wheel(
+        &self,
+        id_prefix: &'static str,
+        label_ko: &'static str,
+        range_en: &'static str,
+        prev_v: u8,
+        cur_v: u8,
+        next_v: u8,
+        focus: &FocusHandle,
+        on_step: impl Fn(&mut Self, i32, &mut Window, &mut Context<Self>) + Clone + 'static,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = HudTheme::normal();
+        let focused = focus.is_focused(window);
+        let up_step = on_step.clone();
+        let dn_step = on_step.clone();
+        let wheel_step = on_step.clone();
+        let key_step = on_step;
+        let focus_c = focus.clone();
+
+        type WheelStepFn =
+            Box<dyn Fn(&mut HudFormView, i32, &mut Window, &mut Context<HudFormView>)>;
+        let mk_wb =
+            |suffix: &'static str, icon: HudIcon, aria: String, delta: i32, cb: WheelStepFn| {
+                let press = t.press;
+                let ink = t.ink;
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-{suffix}")))
+                    .role(Role::Button)
+                    .accessibility_id(SharedString::from(format!("{id_prefix}-{suffix}")))
+                    .aria_label(aria)
+                    .w(px(72.))
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_1()
+                    .border_color(t.line_sub)
+                    .rounded(px(dim::RADIUS))
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(ink))
+                    .active(move |s| s.bg(press))
+                    .on_click(cx.listener(move |f, _, w, cx| {
+                        cb(f, delta, w, cx);
+                    }))
+                    .child(hud_icon(icon, 16.0, t.ink))
+            };
+
+        let win_box = div()
+            .id(SharedString::from(format!("{id_prefix}-win")))
+            .accessibility_id(SharedString::from(format!("{id_prefix}-win")))
+            .aria_label(format!("{label_ko} 휠"))
+            .track_focus(focus)
+            .tab_stop(true)
+            .relative()
+            .w(px(72.))
+            .py(px(dim::S2))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(dim::S1))
+            .border_2()
+            .border_color(if focused { t.ink } else { t.ink_soft })
+            .rounded(px(dim::RADIUS))
+            .cursor_ns_resize()
+            .when(focused, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(-5.))
+                        .left(px(-5.))
+                        .right(px(-5.))
+                        .bottom(px(-5.))
+                        .border_2()
+                        .border_color(t.done),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |_, _, w, cx| {
+                    focus_c.focus(w, cx);
+                }),
+            )
+            .on_scroll(cx.listener(move |f, e: &ScrollEvent, w, cx| {
+                let d = Self::scroll_step(e);
+                if d != 0 {
+                    cx.stop_propagation();
+                    wheel_step(f, d, w, cx);
+                }
+            }))
+            .on_key_down(cx.listener(move |f, e: &KeyDownEvent, w, cx| {
+                match e.keystroke.key.as_str() {
+                    "up" => {
+                        cx.stop_propagation();
+                        key_step(f, 1, w, cx);
+                    }
+                    "down" => {
+                        cx.stop_propagation();
+                        key_step(f, -1, w, cx);
+                    }
+                    "enter" => {
+                        cx.stop_propagation();
+                        f.apply_picker(w, cx);
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .opacity(opacity::DIM)
+                    .child(seg7(&format!("{prev_v:02}"), 16.0, t.ink)),
+            )
+            .child(seg7(&format!("{cur_v:02}"), 24.0, t.ink))
+            .child(
+                div()
+                    .opacity(opacity::DIM)
+                    .child(seg7(&format!("{next_v:02}"), 16.0, t.ink)),
+            );
+
+        div()
+            .w(px(72.))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(dim::S1))
+            .child(mk_wb(
+                "up",
+                HudIcon::Up,
+                format!("{label_ko} 1 올리기"),
+                1,
+                Box::new(up_step),
+            ))
+            .child(win_box)
+            .child(mk_wb(
+                "down",
+                HudIcon::Down,
+                format!("{label_ko} 1 내리기"),
+                -1,
+                Box::new(dn_step),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_color(t.ink_soft)
+                            .hud_type(HudType::Caption)
+                            .child(label_ko),
+                    )
+                    .child(
+                        div()
+                            .text_color(t.ink_soft)
+                            .hud_type(HudType::EnMicro)
+                            .child(range_en),
+                    ),
+            )
+    }
+
+    fn render_picker_popover(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = HudTheme::normal();
+        let is_alarm = self.kind == Kind::Alarm;
+
+        let mut pop = div()
+            .id("time-picker-popover")
+            .role(Role::Dialog)
+            .accessibility_id("time-picker-popover")
+            .aria_label(if is_alarm {
+                "알람 시각 고르기"
+            } else {
+                "시간 고르기"
+            })
+            .occlude()
+            .w_full()
+            .mt(px(dim::S2))
+            .pt(px(dim::S3))
+            .px(px(dim::S4))
+            .pb(px(dim::S4))
+            .bg(t.ground)
+            .border_2()
+            .border_color(t.ink)
+            .rounded(px(dim::RADIUS))
+            .flex()
+            .flex_col()
+            .gap(px(dim::S3))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(|f, e: &KeyDownEvent, w, cx| {
+                if e.keystroke.key == "enter" {
+                    cx.stop_propagation();
+                    f.apply_picker(w, cx);
+                } else if e.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    f.cancel_picker(w, cx);
+                }
+            }));
+
+        if is_alarm {
+            let a = self.picker.alarm;
+            let (hp, hc, hn) = a.hour_wheel();
+            let (mp, mc, mn) = a.min_wheel();
+            let preview = a.format();
+            let h_range = if a.mode24 { "00–23" } else { "01–12" };
+
+            let header = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(dim::S2))
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(dim::S2))
+                        .child(
+                            div()
+                                .text_color(t.ink)
+                                .hud_type(HudType::Sub)
+                                .child("시각 고르기"),
+                        )
+                        .child(
+                            div()
+                                .text_color(t.ink_soft)
+                                .hud_type(HudType::EnMicro)
+                                .child("TIME PICKER · ALARM"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(dim::S2))
+                        .child(
+                            HudOption::new("picker-mode-12", "오전·오후")
+                                .compact()
+                                .on(!a.mode24)
+                                .theme(t)
+                                .accessibility_id("picker-mode-12")
+                                .on_click(cx.listener(|f, _, _, cx| {
+                                    f.picker.alarm.mode24 = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            HudOption::new("picker-mode-24", "24시간")
+                                .compact()
+                                .on(a.mode24)
+                                .theme(t)
+                                .accessibility_id("picker-mode-24")
+                                .on_click(cx.listener(|f, _, _, cx| {
+                                    f.picker.alarm.mode24 = true;
+                                    cx.notify();
+                                })),
+                        ),
+                );
+
+            let ampm = (!a.mode24).then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(dim::S2))
+                    .pb(px(dim::S5))
+                    .child(
+                        HudOption::new("picker-am", "오전")
+                            .compact()
+                            .on(!a.is_pm())
+                            .theme(t)
+                            .accessibility_id("picker-am")
+                            .on_click(cx.listener(|f, _, _, cx| {
+                                f.picker.alarm.set_pm(false);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        HudOption::new("picker-pm", "오후")
+                            .compact()
+                            .on(a.is_pm())
+                            .theme(t)
+                            .accessibility_id("picker-pm")
+                            .on_click(cx.listener(|f, _, _, cx| {
+                                f.picker.alarm.set_pm(true);
+                                cx.notify();
+                            })),
+                    )
+            });
+
+            let h_wheel = self.render_wheel(
+                "picker-ah",
+                "시",
+                h_range,
+                hp,
+                hc,
+                hn,
+                &self.wheel_focus[0],
+                |f, d, _, cx| {
+                    f.picker.alarm.step_hour(d);
+                    cx.notify();
+                },
+                window,
+                cx,
+            );
+            let m_wheel = self.render_wheel(
+                "picker-am",
+                "분",
+                "00–59",
+                mp,
+                mc,
+                mn,
+                &self.wheel_focus[1],
+                |f, d, _, cx| {
+                    f.picker.alarm.step_min(d);
+                    cx.notify();
+                },
+                window,
+                cx,
+            );
+
+            let wheels = div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(dim::S4))
+                .children(ampm)
+                .child(h_wheel)
+                .child(
+                    div()
+                        .pb(px(dim::S5))
+                        .text_color(t.ink_soft)
+                        .hud_type(HudType::Title)
+                        .child(":"),
+                )
+                .child(m_wheel);
+
+            let footer = div()
+                .pt(px(dim::S2))
+                .border_t_1()
+                .border_color(t.line)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(dim::S3))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(24.))
+                        .px(px(dim::S2))
+                        .border_2()
+                        .border_color(t.ink_soft)
+                        .rounded(px(dim::RADIUS))
+                        .child(div().size(px(8.)).bg(t.ink))
+                        .child(
+                            div()
+                                .id("picker-preview")
+                                .accessibility_id("picker-preview")
+                                .text_color(t.ink)
+                                .hud_type(HudType::Caption)
+                                .child(preview),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(dim::S3))
+                        .child(
+                            HudButton::new("picker-cancel", "취소", "ESC")
+                                .small()
+                                .theme(t)
+                                .track_focus(&self.picker_cancel_focus)
+                                .accessibility_id("picker-cancel")
+                                .on_click(cx.listener(|f, _, w, cx| f.cancel_picker(w, cx))),
+                        )
+                        .child(
+                            HudButton::new("picker-apply", "적용", "APPLY")
+                                .small()
+                                .go()
+                                .theme(t)
+                                .track_focus(&self.picker_apply_focus)
+                                .accessibility_id("picker-apply")
+                                .on_click(cx.listener(|f, _, w, cx| f.apply_picker(w, cx))),
+                        ),
+                );
+
+            pop = pop
+                .child(header)
+                .child(wheels)
+                .child(
+                    div()
+                        .text_color(t.ink_soft)
+                        .hud_type(HudType::Note)
+                        .child(
+                            "휠·↑↓·▲▼·오전/오후 조작은 미리보기만 갱신, 적용/Enter 시 24시간 HH:MM 확정 후 닫힘(폼 저장 아님). 취소/Esc/바깥 클릭은 초기값 복원.",
+                        ),
+                )
+                .child(footer);
+        } else {
+            let d = self.picker.duration;
+            let total = d.total_secs();
+            let valid = d.is_valid();
+            let preview = d.format();
+            let (hp, hn) = super::picker::DurationDraft::prev_next(d.hours, 24);
+            let (mp, mn) = super::picker::DurationDraft::prev_next(d.mins, 60);
+            let (sp, sn) = super::picker::DurationDraft::prev_next(d.secs, 60);
+
+            let header = div()
+                .flex()
+                .items_center()
+                .gap(px(dim::S2))
+                .child(
+                    div()
+                        .text_color(t.ink)
+                        .hud_type(HudType::Sub)
+                        .child("시간 고르기"),
+                )
+                .child(
+                    div()
+                        .text_color(t.ink_soft)
+                        .hud_type(HudType::EnMicro)
+                        .child("TIME PICKER · DURATION"),
+                )
+                .child(
+                    div()
+                        .ml_auto()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(24.))
+                        .px(px(dim::S2))
+                        .border_2()
+                        .border_color(t.ink_soft)
+                        .rounded(px(dim::RADIUS))
+                        .child(div().size(px(8.)).bg(t.ink))
+                        .child(
+                            div()
+                                .id("picker-preview")
+                                .accessibility_id("picker-preview")
+                                .text_color(t.ink)
+                                .hud_type(HudType::Caption)
+                                .child(preview),
+                        ),
+                );
+
+            let presets = div().flex().flex_wrap().gap(px(dim::S2)).children(
+                DURATION_PRESETS.iter().enumerate().map(|(i, (lbl, secs))| {
+                    let secs = *secs;
+                    HudPresetChip::new(("picker-pre", i), *lbl)
+                        .on(total == secs)
+                        .theme(t)
+                        .accessibility_id(format!("picker-preset-{secs}"))
+                        .on_click(cx.listener(move |f, _, _, cx| {
+                            f.picker.duration = super::picker::DurationDraft::from_secs(secs);
+                            cx.notify();
+                        }))
+                }),
+            );
+
+            let h_wheel = self.render_wheel(
+                "picker-dh",
+                "시",
+                "00–23",
+                hp,
+                d.hours,
+                hn,
+                &self.wheel_focus[0],
+                |f, delta, _, cx| {
+                    f.picker.duration.step_hours(delta);
+                    cx.notify();
+                },
+                window,
+                cx,
+            );
+            let m_wheel = self.render_wheel(
+                "picker-dm",
+                "분",
+                "00–59",
+                mp,
+                d.mins,
+                mn,
+                &self.wheel_focus[1],
+                |f, delta, _, cx| {
+                    f.picker.duration.step_mins(delta);
+                    cx.notify();
+                },
+                window,
+                cx,
+            );
+            let s_wheel = self.render_wheel(
+                "picker-ds",
+                "초",
+                "00–59",
+                sp,
+                d.secs,
+                sn,
+                &self.wheel_focus[2],
+                |f, delta, _, cx| {
+                    f.picker.duration.step_secs(delta);
+                    cx.notify();
+                },
+                window,
+                cx,
+            );
+
+            let colon = || {
+                div()
+                    .pb(px(dim::S5))
+                    .text_color(t.ink_soft)
+                    .hud_type(HudType::Title)
+                    .child(":")
+            };
+
+            let wheels = div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(dim::S3))
+                .child(h_wheel)
+                .child(colon())
+                .child(m_wheel)
+                .child(colon())
+                .child(s_wheel);
+
+            let footer = div()
+                .pt(px(dim::S2))
+                .border_t_1()
+                .border_color(t.line)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(dim::S3))
+                .child(if valid {
+                    div()
+                        .text_color(t.ink_soft)
+                        .hud_type(HudType::EnMicro)
+                        .child("DRAFT · APPLY TO COMMIT")
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("picker-zero-err")
+                        .accessibility_id("picker-zero-err")
+                        .text_color(t.danger)
+                        .hud_type(HudType::Caption)
+                        .child("1초 이상 선택")
+                        .into_any_element()
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(dim::S3))
+                        .child(
+                            HudButton::new("picker-cancel", "취소", "ESC")
+                                .small()
+                                .theme(t)
+                                .track_focus(&self.picker_cancel_focus)
+                                .accessibility_id("picker-cancel")
+                                .on_click(cx.listener(|f, _, w, cx| f.cancel_picker(w, cx))),
+                        )
+                        .child(
+                            HudButton::new("picker-apply", "적용", "APPLY")
+                                .small()
+                                .go()
+                                .disabled(!valid)
+                                .theme(t)
+                                .track_focus(&self.picker_apply_focus)
+                                .accessibility_id("picker-apply")
+                                .on_click(cx.listener(|f, _, w, cx| f.apply_picker(w, cx))),
+                        ),
+                );
+
+            pop = pop
+                .child(header)
+                .child(presets)
+                .child(wheels)
+                .child(
+                    div()
+                        .text_color(t.ink_soft)
+                        .hud_type(HudType::Note)
+                        .child(
+                            "휠·↑↓·▲▼·프리셋은 미리보기만 갱신, 적용/Enter 시 입력 칸 확정 후 닫힘(폼 저장 아님). 취소/Esc/바깥 클릭은 초기값 복원.",
+                        ),
+                )
+                .child(footer);
+        }
+
+        pop
+    }
+}
+
+// ───── 설정 대화상자 (UC-16, N12 요구 2) ─────
+
+pub struct SettingsDialogView {
+    draft: Settings,
+    load_error: Option<String>,
+    save_error: Option<String>,
+    close_focus: [FocusHandle; 2],
+    reuse_focus: FocusHandle,
+    sound_focus: [FocusHandle; 3],
+    method_focus: [[FocusHandle; 4]; 3],
+    cancel_focus: FocusHandle,
+    save_focus: FocusHandle,
+}
+
+const NOTIFY_METHODS: [(NotifyMethod, &str, &str); 4] = [
+    (NotifyMethod::Banner, "상단 배너", "banner"),
+    (NotifyMethod::EdgeGlow, "테두리 빛", "edge_glow"),
+    (NotifyMethod::OsToast, "OS 알림", "os_toast"),
+    (NotifyMethod::AppPopup, "앱 팝업", "app_popup"),
+];
+
+impl SettingsDialogView {
+    pub fn new(
+        current: Settings,
+        load_error: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let close_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        let reuse_focus = cx.focus_handle().tab_stop(true);
+        let sound_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        let method_focus =
+            std::array::from_fn(|_| std::array::from_fn(|_| cx.focus_handle().tab_stop(true)));
+        let cancel_focus = cx.focus_handle().tab_stop(true);
+        let save_focus = cx.focus_handle().tab_stop(true);
+
+        cancel_focus.focus(window, cx);
+        let cf = cancel_focus.clone();
+        window.on_next_frame(move |w, cx| cf.focus(w, cx));
+
+        SettingsDialogView {
+            draft: current,
+            load_error,
+            save_error: None,
+            close_focus,
+            reuse_focus,
+            sound_focus,
+            method_focus,
+            cancel_focus,
+            save_focus,
+        }
+    }
+
+    pub fn cancel_focus(&self) -> &FocusHandle {
+        &self.cancel_focus
+    }
+
+    pub fn save_focus(&self) -> &FocusHandle {
+        &self.save_focus
+    }
+
+    pub fn focus_order(&self) -> Vec<FocusHandle> {
+        let mut out = Vec::with_capacity(20);
+        out.extend(self.close_focus.iter().cloned());
+        out.push(self.reuse_focus.clone());
+        for k in 0..3 {
+            out.push(self.sound_focus[k].clone());
+            out.extend(self.method_focus[k].iter().cloned());
+        }
+        out.push(self.cancel_focus.clone());
+        out.push(self.save_focus.clone());
+        out
+    }
+
+    /// `settings::save` 원자적 저장. 성공 시 저장된 `Settings`를 돌려준다.
+    pub fn save(&mut self, dir: &std::path::Path, cx: &mut Context<Self>) -> Option<Settings> {
+        match settings::save(dir, &self.draft) {
+            Ok(()) => {
+                self.save_error = None;
+                Some(self.draft.clone())
+            }
+            Err(e) => {
+                self.save_error = Some(format!("설정 저장 실패: {e}"));
+                cx.notify();
+                None
+            }
+        }
+    }
+
+    fn kind_mut(&mut self, idx: usize) -> &mut KindNotify {
+        match idx {
+            0 => &mut self.draft.notify.countdown,
+            1 => &mut self.draft.notify.interval,
+            _ => &mut self.draft.notify.alarm,
+        }
+    }
+
+    fn kind_ref(&self, idx: usize) -> &KindNotify {
+        match idx {
+            0 => &self.draft.notify.countdown,
+            1 => &self.draft.notify.interval,
+            _ => &self.draft.notify.alarm,
+        }
+    }
+}
+
+impl Render for SettingsDialogView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = HudTheme::normal();
+        let kinds = [
+            (0usize, "한 번", "COUNTDOWN", "countdown"),
+            (1usize, "반복", "INTERVAL", "interval"),
+            (2usize, "알람", "ALARM", "alarm"),
+        ];
+
+        let kind_rows = kinds.into_iter().map(|(ki, ko, en, slug)| {
+            let kn = self.kind_ref(ki);
+            let sound_on = kn.sound;
+            let methods = kn.methods.clone();
+
+            let method_opts = NOTIFY_METHODS
+                .iter()
+                .enumerate()
+                .map(|(mi, (m, label, mslug))| {
+                    let m = *m;
+                    let on = methods.contains(&m);
+                    HudOption::new(("set-m", ki * 4 + mi), *label)
+                        .compact()
+                        .on(on)
+                        .theme(t)
+                        .track_focus(&self.method_focus[ki][mi])
+                        .accessibility_id(format!("settings-notify-{slug}-{mslug}"))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            let set = &mut v.kind_mut(ki).methods;
+                            if !set.remove(&m) {
+                                set.insert(m);
+                            }
+                            cx.notify();
+                        }))
+                });
+
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(dim::S3))
+                .px(px(dim::S3))
+                .py(px(dim::S2))
+                .border_1()
+                .border_color(t.line_sub)
+                .rounded(px(dim::RADIUS))
+                .child(
+                    div()
+                        .w(px(96.))
+                        .flex_none()
+                        .child(div().text_color(t.ink).hud_type(HudType::Label).child(ko))
+                        .child(
+                            div()
+                                .text_color(t.ink_soft)
+                                .hud_type(HudType::EnMicro)
+                                .child(en),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(dim::S2))
+                        .child(
+                            HudToggle::new(("set-snd", ki), "소리 켜기")
+                                .checked(sound_on)
+                                .theme(t)
+                                .track_focus(&self.sound_focus[ki])
+                                .accessibility_id(format!("settings-sound-{slug}"))
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    let k = v.kind_mut(ki);
+                                    k.sound = !k.sound;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(dim::S2))
+                                .children(method_opts),
+                        ),
+                )
+        });
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(dim::S3))
+            // 손상된 settings.json 경고 띠
+            .when_some(self.load_error.as_deref(), |d, err| {
+                d.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_stretch()
+                        .gap(px(dim::S3))
+                        .py(px(10.))
+                        .pl(px(10.))
+                        .pr(px(dim::S3))
+                        .border_2()
+                        .border_color(t.danger)
+                        .rounded(px(dim::RADIUS))
+                        .child(hazard(7.0, 14.0, t.danger).w(px(22.)).flex_none())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_color(t.ink)
+                                        .hud_type(HudType::Ui)
+                                        .child("기존 설정 파일을 읽지 못해 기본값을 표시합니다. 저장하면 손상 파일은 .bad-<ms>로 백업됩니다."),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(t.ink_soft)
+                                        .hud_type(HudType::CodeSm)
+                                        .child(err.to_string()),
+                                ),
+                        ),
+                )
+            })
+            // 1. 창 닫기(×) 동작
+            .child(
+                div()
+                    .w_full()
+                    .pb(px(dim::S3))
+                    .border_b_1()
+                    .border_color(t.line)
+                    .flex()
+                    .flex_col()
+                    .gap(px(dim::S2))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(dim::S2))
+                            .child(
+                                div()
+                                    .text_color(t.ink)
+                                    .hud_type(HudType::Sub)
+                                    .child("창 닫기(×) 동작"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(t.ink_soft)
+                                    .hud_type(HudType::EnMicro)
+                                    .child("CLOSE ACTION"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(dim::S2))
+                            .child(
+                                HudOption::new("set-close-tray", "트레이로 보내기 (기본)")
+                                    .on(self.draft.close_action == CloseAction::Tray)
+                                    .theme(t)
+                                    .track_focus(&self.close_focus[0])
+                                    .accessibility_id("settings-close-tray")
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.draft.close_action = CloseAction::Tray;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                HudOption::new("set-close-quit", "앱 종료")
+                                    .on(self.draft.close_action == CloseAction::Quit)
+                                    .theme(t)
+                                    .track_focus(&self.close_focus[1])
+                                    .accessibility_id("settings-close-quit")
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.draft.close_action = CloseAction::Quit;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_color(t.ink_soft)
+                            .hud_type(HudType::Note)
+                            .child("트레이로 보내면 창만 숨고 스케줄러·알림은 계속 돕니다. 헤더 \"종료\"와 트레이 \"종료\"는 늘 앱을 완전히 끕니다."),
+                    ),
+            )
+            // 2. 끝난 타이머 재사용
+            .child(
+                div()
+                    .w_full()
+                    .pb(px(dim::S3))
+                    .border_b_1()
+                    .border_color(t.line)
+                    .flex()
+                    .flex_col()
+                    .gap(px(dim::S2))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(dim::S2))
+                            .child(
+                                div()
+                                    .text_color(t.ink)
+                                    .hud_type(HudType::Sub)
+                                    .child("끝난 타이머"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(t.ink_soft)
+                                    .hud_type(HudType::EnMicro)
+                                    .child("REUSE FINISHED"),
+                            ),
+                    )
+                    .child(
+                        HudToggle::new(
+                            "set-reuse",
+                            "끝난 단발 타이머·알람에 \"다시 시작\" 버튼 표시 (기본 켜짐)",
+                        )
+                        .checked(self.draft.reuse_finished)
+                        .theme(t)
+                        .track_focus(&self.reuse_focus)
+                        .accessibility_id("settings-reuse-toggle")
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.draft.reuse_finished = !v.draft.reuse_finished;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        div()
+                            .text_color(t.ink_soft)
+                            .hud_type(HudType::Note)
+                            .child("끄면 완료 보드·끝난 행에서 \"다시 시작\" 버튼을 숨깁니다. 명령이 달린 타이머는 재사용 시 승인 대기로 돌아갑니다."),
+                    ),
+            )
+            // 3. 종류별 발화 알림
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(dim::S2))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(dim::S2))
+                            .child(
+                                div()
+                                    .text_color(t.ink)
+                                    .hud_type(HudType::Sub)
+                                    .child("종류별 발화 알림"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(t.ink_soft)
+                                    .hud_type(HudType::EnMicro)
+                                    .child("NOTIFY BY KIND"),
+                            ),
+                    )
+                    .child(div().flex().flex_col().gap(px(dim::S2)).children(kind_rows))
+                    .child(
+                        div()
+                            .pt(px(dim::S1))
+                            .text_color(t.ink_soft)
+                            .hud_type(HudType::Note)
+                            .child("초기 기본값: 세 종류 모두 소리 켬 · OS 알림 + 앱 팝업. 실패 정지·결과 유실은 늘 앱 팝업, 놓침(missed)은 늘 OS 알림 + 완료 보드(변경 불가). Enter로 저장하지 않음(Esc = 취소)."),
+                    ),
+            )
+            .when_some(self.save_error.as_deref(), |d, err| {
+                d.child(error_caption(err, &t))
+            })
     }
 }
 
@@ -1010,31 +2117,40 @@ impl Render for PopupView {
         }
 
         let btn_mt = if meta.chevron == ChevronKind::Done {
-            18.0
-        } else {
             14.0
+        } else {
+            12.0
         };
 
+        // #10 프레임리스 HUD 창(1px HUD 테두리 + 빈 배경 드래그 이동) & N10c-R1-3(긴 제목에도 하단 닫기 버튼 고정).
         div()
             .id("popup-root")
             .relative()
             .size_full()
             .overflow_hidden()
             .bg(t.ground)
+            .border_1()
+            .border_color(t.ink)
             .text_color(t.ink)
             .on_key_down(cx.listener(Self::on_key_down))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .window_control_area(WindowControlArea::Drag),
+            )
             .children(chevrons)
             .child(
                 div()
                     .absolute()
                     .left(px(72.))
                     .right(px(72.))
-                    .top(px(24.))
+                    .top(px(20.))
                     .bottom(px(16.))
                     .flex()
                     .flex_col()
                     .items_center()
-                    .justify_start()
+                    .justify_between()
                     .child(hud_gif(
                         &self.theme_dir,
                         &self.have_gif,
@@ -1045,33 +2161,50 @@ impl Render for PopupView {
                     ))
                     .child(
                         div()
-                            .mt(px(14.))
+                            .id("popup-body-scroll")
+                            .flex_1()
+                            .min_h_0()
                             .w_full()
-                            .text_center()
-                            .text_color(t.ink)
-                            .hud_type(HudType::Title)
-                            .child(self.notice.title.clone()),
+                            .mt(px(12.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .pr(px(12.))
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_center()
+                                            .text_color(t.ink)
+                                            .hud_type(HudType::Title)
+                                            .child(self.notice.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt(px(2.))
+                                            .w_full()
+                                            .text_center()
+                                            .text_color(t.ink_soft)
+                                            .hud_type(HudType::En)
+                                            .child(meta.subtitle),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt(px(dim::S2))
+                                            .w_full()
+                                            .text_center()
+                                            .text_color(t.ink)
+                                            .hud_type(meta.body_type)
+                                            .child(self.notice.body.clone()),
+                                    ),
+                            )
+                            .overflow_y_scrollbar(),
                     )
                     .child(
-                        div()
-                            .mt(px(2.))
-                            .w_full()
-                            .text_center()
-                            .text_color(t.ink_soft)
-                            .hud_type(HudType::En)
-                            .child(meta.subtitle),
-                    )
-                    .child(
-                        div()
-                            .mt(px(dim::S2))
-                            .w_full()
-                            .text_center()
-                            .text_color(t.ink)
-                            .hud_type(meta.body_type)
-                            .child(self.notice.body.clone()),
-                    )
-                    .child(
-                        div().mt(px(btn_mt)).child(
+                        div().flex_none().mt(px(btn_mt)).child(
                             HudButton::new("popup-close", "닫기", "CLOSE")
                                 .theme(t)
                                 .track_focus(&self.close_focus)

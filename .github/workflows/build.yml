@@ -183,6 +183,7 @@ jobs:
           rm -rf "$app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/licenses"
           cp target/release/seal-timer "$app/Contents/MacOS/seal-timer"
+          cp assets/icons/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
           cp README.md "$app/Contents/Resources/"
           cp assets/fonts/OFL-*.txt assets/fonts/MANIFEST.txt "$app/Contents/Resources/licenses/"
           # LSMinimumSystemVersion 12.0 = gpui Metal 셰이더 최소 대상(-mmacosx-version-min=12.0).
@@ -193,6 +194,7 @@ jobs:
           <dict>
             <key>CFBundleIdentifier</key><string>com.seal-timer</string>
             <key>CFBundleExecutable</key><string>seal-timer</string>
+            <key>CFBundleIconFile</key><string>AppIcon</string>
             <key>CFBundleName</key><string>Seal Timer</string>
             <key>CFBundleDisplayName</key><string>Seal Timer</string>
             <key>CFBundlePackageType</key><string>APPL</string>

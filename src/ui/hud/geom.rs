@@ -8,7 +8,7 @@ pub type Poly = Vec<P>;
 // ───── 7세그 ─────
 
 /// 7세그 다각형과 전체 폭. 시안 `window.seg7`과 같은 비율: 폭 = 높이×0.62, 획 = max(2.5, 높이×0.10),
-/// 획 틈 = 획×0.2, 글자 간격 = 높이×0.17. 숫자, `-`(g 획만), 공백, `:`(네모 2개)를 그린다.
+/// 획 틈 = 획×0.2, 글자 간격 = 높이×0.17. 숫자, `-`(g 획만), 공백, `:`(네모 2개), `.`(하단 네모 1개)를 그린다.
 pub fn seg7(text: &str, h: f32) -> (Vec<Poly>, f32) {
     let w = h * 0.62;
     let t = (h * 0.10).max(2.5);
@@ -53,6 +53,12 @@ pub fn seg7(text: &str, h: f32) -> (Vec<Poly>, f32) {
             for y in [h * 0.28, h * 0.64] {
                 out.push(vec![(x, y), (x + t, y), (x + t, y + t), (x, y + t)]);
             }
+            x += t + gap;
+            continue;
+        }
+        if ch == '.' {
+            let y = h - t;
+            out.push(vec![(x, y), (x + t, y), (x + t, h), (x, h)]);
             x += t + gap;
             continue;
         }
@@ -269,6 +275,14 @@ mod tests {
             - ys.iter().cloned().fold(f32::MAX, f32::min);
         assert!((thick - 2.5).abs() < 1e-3);
         assert_eq!(seg7("", 20.0).1, 0.0);
+        // #8 밀리초 소수점 `.`: 하단 네모 1개, 숫자 조합과 무관하게 고정폭.
+        let (p_dot, w_dot) = seg7(".842", 24.0);
+        assert_eq!(p_dot.len(), 1 + 7 + 4 + 5);
+        assert!(within(&p_dot, w_dot, 24.0));
+        let (_, w_111) = seg7(".111", 24.0);
+        let (_, w_000) = seg7(".000", 24.0);
+        assert!((w_dot - w_111).abs() < 1e-4);
+        assert!((w_dot - w_000).abs() < 1e-4);
     }
 
     #[test]

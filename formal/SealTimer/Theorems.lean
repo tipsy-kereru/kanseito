@@ -216,12 +216,12 @@ theorem no_spawn_without_approve {s : State} {es : List Event} (ha : s.approved 
     exact ⟨this.1, Nat.le_trans this.2 hr'⟩
 
 /-- The safety property of reuse: after reusing a command timer, no event sequence without a
-new GUI `approve` starts its command. -/
+new GUI `approve` regains approval or starts its command. -/
 theorem reuse_needs_new_approval {s : State} {es : List Event} (ha : s.phase = .active)
     (hc : s.command ≠ none) (hes : ∀ h, Event.approve h ∉ es) :
-    (run (step s .reuse) es).running ≤ s.running := by
-  have := no_spawn_without_approve (reuse_command_pending ha hc).2 hes
-  exact (reuse_keeps_command_running (s := s)).2 ▸ this.2
+    (run (step s .reuse) es).running ≤ s.running ∧ (run (step s .reuse) es).approved = none := by
+  have h := no_spawn_without_approve (reuse_command_pending ha hc).2 hes
+  exact ⟨(reuse_keeps_command_running (s := s)).2 ▸ h.2, h.1⟩
 
 /-! ## Non-vacuity -/
 
