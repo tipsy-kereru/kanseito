@@ -1,1 +1,3 @@
 /target
+# CI 패키징 산출물(.github/workflows/build.yml의 DIST_DIR 기본값). 커밋하지 않는다.
+/dist

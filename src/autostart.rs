@@ -512,18 +512,31 @@ mod tests {
 
     #[test]
     fn ownership_accepts_only_seal_timer_shape() {
+        // `is_ours`는 `Path::file_name`으로 이름을 본다. 경로 구분자가 OS마다 달라 테스트 폴더도 OS 형식으로 쓴다.
+        const DIR: &str = if cfg!(windows) { r"C:\x\" } else { "/x/" };
         let own = |s: &str| is_ours(&parse_cmdline(s));
-        assert!(own(r#""C:\x\seal-timer.exe" --hidden"#));
-        assert!(own(r#""C:\x\SEAL-TIMER.EXE" --hidden"#));
-        assert!(!own(r#""C:\x\other.exe" --hidden"#), "다른 프로그램");
-        assert!(!own(r#""C:\x\seal-timer.exe""#), "--hidden 없음");
-        assert!(!own(r#""C:\x\seal-timer.exe" --hidden --x"#), "추가 인자");
+        assert!(own(&format!(r#""{DIR}seal-timer.exe" --hidden"#)));
+        assert!(own(&format!(r#""{DIR}SEAL-TIMER.EXE" --hidden"#)));
+        assert!(
+            !own(&format!(r#""{DIR}other.exe" --hidden"#)),
+            "다른 프로그램"
+        );
+        assert!(!own(&format!(r#""{DIR}seal-timer.exe""#)), "--hidden 없음");
+        assert!(
+            !own(&format!(r#""{DIR}seal-timer.exe" --hidden --x"#)),
+            "추가 인자"
+        );
+        // macOS 실행 파일은 확장자가 없다.
+        #[cfg(not(windows))]
+        assert!(own(r#""/x/seal-timer" --hidden"#));
         assert!(
             !own(r"C:\Program Files\seal-timer.exe --hidden"),
             "따옴표 없는 공백 경로"
         );
     }
 
+    // `Path::is_absolute`는 OS 규칙을 따르므로(Windows `C:\`, Unix `/`) 경로 예시를 OS별로 둔다.
+    #[cfg(windows)]
     #[test]
     fn exe_arg_validates_and_strips_verbatim_prefix() {
         assert_eq!(
@@ -533,6 +546,18 @@ mod tests {
         assert!(exe_arg(Path::new(r"relative\seal-timer.exe")).is_err());
         assert!(exe_arg(Path::new("C:\\a\"b\\seal-timer.exe")).is_err());
         assert!(exe_arg(Path::new("C:\\a\u{7}\\seal-timer.exe")).is_err());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn exe_arg_validates_unix_paths() {
+        assert_eq!(
+            exe_arg(Path::new("/a b/seal-timer")).unwrap(),
+            "/a b/seal-timer"
+        );
+        assert!(exe_arg(Path::new("relative/seal-timer")).is_err());
+        assert!(exe_arg(Path::new("/a\"b/seal-timer")).is_err());
+        assert!(exe_arg(Path::new("/a\u{7}/seal-timer")).is_err());
     }
 
     #[test]

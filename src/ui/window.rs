@@ -18,6 +18,8 @@ use gpui::{
 use gpui_component::Root;
 use gpui_component::scroll::ScrollableElement;
 use jiff::{Timestamp, Zoned};
+// HWND 조회(`hwnd_of`)에서만 쓴다. 다른 OS에서는 미사용 import 경고(-D warnings)가 되므로 같은 cfg.
+#[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use seal_timer::gif::THEME_NAMES;
 use seal_timer::model::Phase;

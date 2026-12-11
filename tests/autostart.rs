@@ -23,7 +23,17 @@ fn on_status_off_roundtrip() {
         eprintln!("건너뜀: SEAL_TIMER_TEST_REAL_AUTOSTART=1 이 필요");
         return;
     }
-    let exe = Path::new(r"C:\seal test dir\seal-timer.exe");
+    // 등록 값 표시는 OS마다 다르다: Windows는 Run 값 원문, macOS는 plist 인자를 각각 인용해 잇는다.
+    #[cfg(windows)]
+    let (exe, shown) = (
+        Path::new(r"C:\seal test dir\seal-timer.exe"),
+        r#""C:\seal test dir\seal-timer.exe" --hidden"#,
+    );
+    #[cfg(not(windows))]
+    let (exe, shown) = (
+        Path::new("/seal test dir/seal-timer"),
+        r#""/seal test dir/seal-timer" "--hidden""#,
+    );
     let before = autostart::status(exe).expect("읽기 실패");
     assert!(
         !before.registered,
@@ -34,10 +44,7 @@ fn on_status_off_roundtrip() {
     autostart::on(exe).unwrap();
     let s = autostart::status(exe).unwrap();
     assert!(s.registered && s.matches_current, "{s:?}");
-    assert_eq!(
-        s.command.as_deref(),
-        Some(r#""C:\seal test dir\seal-timer.exe" --hidden"#)
-    );
+    assert_eq!(s.command.as_deref(), Some(shown));
 
     assert!(autostart::off().unwrap(), "제거는 true");
     assert!(!autostart::off().unwrap(), "두 번째 제거는 no-op");
