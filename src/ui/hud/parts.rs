@@ -172,14 +172,17 @@ impl Interact {
 
 macro_rules! interact_setters {
     () => {
+        #[allow(dead_code)]
         pub fn disabled(mut self, v: bool) -> Self {
             self.ia.disabled = v;
             self
         }
+        #[allow(dead_code)]
         pub fn force(mut self, f: Force) -> Self {
             self.ia.force = f;
             self
         }
+        #[allow(dead_code)]
         pub fn track_focus(mut self, f: &FocusHandle) -> Self {
             self.ia.focus = Some(f.clone());
             self
@@ -775,6 +778,436 @@ pub fn seg7(text: &str, h: f32, color: Hsla) -> Canvas<()> {
     .flex_none()
 }
 
+/// #8 밀리초 조합 7세그: `MM:SS`(높이 `h`, 상세 48 / 축소 40) + `.mmm`(높이 `h / 2`, 상세 24 / 축소 20).
+/// 7세그는 고정폭이라 숫자가 바뀌어도 전체 폭이 흔들리지 않는다.
+pub fn rem_seg(mmss: &str, ms: u32, h: f32, color: Hsla) -> Div {
+    let frac = format!(".{:03}", ms % 1000);
+    div()
+        .flex()
+        .flex_none()
+        .items_end()
+        .gap(px(dim::S1))
+        .child(seg7(mmss, h, color))
+        .child(seg7(&frac, h / 2.0, color))
+}
+
+// ───── N12 선 아이콘·아이콘 버튼·선택 칸·스위치·프리셋 칩 ─────
+
+/// 시안 `window.ICON`(20×20 격자, 획 2px).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HudIcon {
+    Clock,
+    Tune,
+    Power,
+    Min,
+    Max,
+    Restore,
+    Close,
+    Up,
+    Down,
+}
+
+fn paint_icon(window: &mut Window, origin: Point<Pixels>, size: f32, icon: HudIcon, color: Hsla) {
+    let s = size / 20.0;
+    let pt = |x: f32, y: f32| origin + point(px(x * s), px(y * s));
+    let mut b = PathBuilder::stroke(px((2.0 * s).max(1.5)));
+    match icon {
+        HudIcon::Clock => {
+            // 반지름 7 원(중심 10,10)을 20각형으로 근사.
+            let n = 20;
+            for i in 0..=n {
+                let a = (i as f32) * std::f32::consts::TAU / (n as f32);
+                let p = pt(10.0 + 7.0 * a.cos(), 10.0 + 7.0 * a.sin());
+                if i == 0 {
+                    b.move_to(p);
+                } else {
+                    b.line_to(p);
+                }
+            }
+            // 시계 바늘 M10 6 v4.5 l3 2
+            b.move_to(pt(10.0, 6.0));
+            b.line_to(pt(10.0, 10.5));
+            b.line_to(pt(13.0, 12.5));
+        }
+        HudIcon::Tune => {
+            // 가로 선 2개 + 슬라이더 노브 2개(사각형)
+            b.move_to(pt(3.0, 6.0));
+            b.line_to(pt(17.0, 6.0));
+            b.move_to(pt(3.0, 14.0));
+            b.line_to(pt(17.0, 14.0));
+            for (x, y) in [(6.0, 4.0), (11.0, 12.0)] {
+                b.move_to(pt(x, y));
+                b.line_to(pt(x + 3.0, y));
+                b.line_to(pt(x + 3.0, y + 4.0));
+                b.line_to(pt(x, y + 4.0));
+                b.close();
+            }
+        }
+        HudIcon::Power => {
+            // 세로 막대 M10 3 v7 + 아래쪽 호(약 -45° ~ 225° -> 윗부분 열린 원)
+            b.move_to(pt(10.0, 3.0));
+            b.line_to(pt(10.0, 10.0));
+            let steps = 16;
+            let start = -42f32.to_radians();
+            let end = 222f32.to_radians();
+            for i in 0..=steps {
+                let a = start + (end - start) * (i as f32 / steps as f32);
+                let p = pt(10.0 + 6.0 * a.cos(), 11.0 + 6.0 * a.sin());
+                if i == 0 {
+                    b.move_to(p);
+                } else {
+                    b.line_to(p);
+                }
+            }
+        }
+        HudIcon::Min => {
+            b.move_to(pt(5.0, 10.0));
+            b.line_to(pt(15.0, 10.0));
+        }
+        HudIcon::Max => {
+            b.move_to(pt(5.0, 5.0));
+            b.line_to(pt(15.0, 5.0));
+            b.line_to(pt(15.0, 15.0));
+            b.line_to(pt(5.0, 15.0));
+            b.close();
+        }
+        HudIcon::Restore => {
+            // 뒤쪽 겹침 L + 앞쪽 사각형
+            b.move_to(pt(8.0, 5.0));
+            b.line_to(pt(15.0, 5.0));
+            b.line_to(pt(15.0, 12.0));
+            b.move_to(pt(5.0, 8.0));
+            b.line_to(pt(12.0, 8.0));
+            b.line_to(pt(12.0, 15.0));
+            b.line_to(pt(5.0, 15.0));
+            b.close();
+        }
+        HudIcon::Close => {
+            b.move_to(pt(5.0, 5.0));
+            b.line_to(pt(15.0, 15.0));
+            b.move_to(pt(15.0, 5.0));
+            b.line_to(pt(5.0, 15.0));
+        }
+        HudIcon::Up => {
+            b.move_to(pt(5.0, 13.0));
+            b.line_to(pt(10.0, 7.0));
+            b.line_to(pt(15.0, 13.0));
+        }
+        HudIcon::Down => {
+            b.move_to(pt(5.0, 7.0));
+            b.line_to(pt(10.0, 13.0));
+            b.line_to(pt(15.0, 7.0));
+        }
+    }
+    if let Ok(path) = b.build() {
+        window.paint_path(path, color);
+    }
+}
+
+pub fn hud_icon(icon: HudIcon, size: f32, color: Hsla) -> Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| paint_icon(window, b.origin, size, icon, color),
+    )
+    .w(px(size))
+    .h(px(size))
+    .flex_none()
+}
+
+/// 아이콘 버튼(`.ibtn` 40×40, `.ibtn.sm` 36×36, 창 컨트롤 `.wc`).
+#[derive(IntoElement)]
+pub struct HudIconButton {
+    ia: Interact,
+    icon: HudIcon,
+    small: bool,
+    window_control: bool,
+    active_bg: bool,
+    theme: HudTheme,
+}
+
+impl HudIconButton {
+    pub fn new(
+        id: impl Into<ElementId>,
+        icon: HudIcon,
+        aria_label: impl Into<SharedString>,
+    ) -> Self {
+        let mut ia = Interact::new(id.into());
+        ia.aria_label = Some(aria_label.into());
+        HudIconButton {
+            ia,
+            icon,
+            small: false,
+            window_control: false,
+            active_bg: false,
+            theme: HudTheme::normal(),
+        }
+    }
+
+    pub fn small(mut self) -> Self {
+        self.small = true;
+        self
+    }
+
+    pub fn window_control(mut self) -> Self {
+        self.window_control = true;
+        self
+    }
+
+    pub fn active_bg(mut self, v: bool) -> Self {
+        self.active_bg = v;
+        self
+    }
+
+    interact_setters!();
+}
+
+impl RenderOnce for HudIconButton {
+    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let t = self.theme;
+        let ink = t.ink_base;
+        let side = if self.small { 36.0 } else { 40.0 };
+        let icon_color = if self.window_control && self.ia.force != Force::Hover {
+            t.ink_soft
+        } else {
+            ink
+        };
+        let border = if self.window_control {
+            Hsla { a: 0.0, ..ink }
+        } else if self.active_bg {
+            ink
+        } else {
+            t.ink_soft
+        };
+        let base = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(side))
+            .when(self.active_bg, |d| d.bg(t.press))
+            .child(hud_icon(self.icon, 20.0, icon_color));
+        let mut ia = self.ia;
+        ia.role = Some(Role::Button);
+        ia.apply(base, border, ink, t, 3.0, window)
+    }
+}
+
+/// 선택 칸(`.opt`): 단일(라디오) 또는 다중(토글). 선택 = 잉크 테두리 + 하단 4px 잉크 바.
+#[derive(IntoElement)]
+pub struct HudOption {
+    ia: Interact,
+    label: SharedString,
+    on: bool,
+    compact: bool,
+    theme: HudTheme,
+}
+
+impl HudOption {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
+        HudOption {
+            ia: Interact::new(id.into()),
+            label: label.into(),
+            on: false,
+            compact: false,
+            theme: HudTheme::normal(),
+        }
+    }
+
+    pub fn on(mut self, v: bool) -> Self {
+        self.on = v;
+        self
+    }
+
+    /// 설정 알림 방식·시간 피커 모드용 34px 소형 높이.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
+    interact_setters!();
+}
+
+impl RenderOnce for HudOption {
+    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let t = self.theme;
+        let ink = t.ink_base;
+        let border = if self.on { ink } else { t.ink_soft };
+        let lbl_aria = self.label.clone();
+        let (h, px_pad, ty) = if self.compact {
+            (34.0, 10.0, HudType::Caption)
+        } else {
+            (40.0, dim::S3, HudType::Ui)
+        };
+        let base = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(h))
+            .px(px(px_pad))
+            .pb(px(dim::S1))
+            .text_color(ink)
+            .whitespace_nowrap()
+            .hud_type(ty)
+            .child(self.label)
+            .when(self.on, |d| d.child(bar(ink, 5.0, 4.0, 4.0)));
+        let mut ia = self.ia;
+        if ia.aria_label.is_none() {
+            ia.aria_label = Some(lbl_aria);
+        }
+        ia.role = Some(Role::Button);
+        ia.apply(base, border, ink, t, 3.0, window)
+    }
+}
+
+/// 스위치(`.tgl`): 44×24 사각 트랙 + 14×14 노브(켜짐 = 오른쪽 이동, 애니메이션 없음).
+#[derive(IntoElement)]
+pub struct HudToggle {
+    ia: Interact,
+    label: SharedString,
+    checked: bool,
+    theme: HudTheme,
+}
+
+impl HudToggle {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
+        HudToggle {
+            ia: Interact::new(id.into()),
+            label: label.into(),
+            checked: false,
+            theme: HudTheme::normal(),
+        }
+    }
+
+    pub fn checked(mut self, v: bool) -> Self {
+        self.checked = v;
+        self
+    }
+
+    interact_setters!();
+}
+
+impl RenderOnce for HudToggle {
+    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let t = self.theme;
+        let ink = t.ink_base;
+        let focused = self.ia.focused(window);
+        let sw_border = if self.checked || self.ia.force == Force::Hover {
+            ink
+        } else {
+            t.ink_soft
+        };
+        let knob_left = if self.checked { 23.0 } else { 3.0 };
+        let knob_color = if self.checked { ink } else { t.ink_soft };
+        let sw = div()
+            .relative()
+            .w(px(44.))
+            .h(px(24.))
+            .flex_none()
+            .border_2()
+            .border_color(sw_border)
+            .rounded(px(dim::RADIUS))
+            .when(self.ia.force == Force::Active, |d| d.bg(t.press))
+            .when(focused, |d| d.child(ring(t.done, dim::BW, 3.0)))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(3.))
+                    .left(px(knob_left))
+                    .size(px(14.))
+                    .bg(knob_color),
+            );
+        let lbl_aria = self.label.clone();
+        let mut d = div()
+            .flex()
+            .items_center()
+            .gap(px(dim::S2))
+            .text_color(ink)
+            .hud_type(HudType::Ui)
+            .when(self.ia.disabled, |d| d.opacity(opacity::DISABLED))
+            .child(sw)
+            .child(div().min_w_0().child(self.label));
+        if let Some(f) = &self.ia.focus
+            && !self.ia.disabled
+        {
+            let fh = f.clone().tab_stop(self.ia.tab_stop);
+            d = d.track_focus(&fh).tab_stop(self.ia.tab_stop);
+        }
+        let mut s = d.id(self.ia.id).role(Role::Switch);
+        if let Some(aid) = self.ia.accessibility_id {
+            s = s.accessibility_id(aid);
+        }
+        s = s.aria_label(self.ia.aria_label.unwrap_or(lbl_aria));
+        if !self.ia.disabled {
+            s = s.cursor_pointer();
+            if let Some(f) = self.ia.on_click {
+                s = s.on_click(move |e, w, cx| {
+                    if let ClickEvent::Keyboard(k) = e
+                        && k.button == KeyboardButton::Enter
+                    {
+                        return;
+                    }
+                    f(e, w, cx);
+                });
+            }
+        }
+        s
+    }
+}
+
+/// 프리셋 칩(`.chip.pre`): 32px 높이, 선택 시 잉크 테두리 + `.08` 바탕.
+#[derive(IntoElement)]
+pub struct HudPresetChip {
+    ia: Interact,
+    label: SharedString,
+    on: bool,
+    theme: HudTheme,
+}
+
+impl HudPresetChip {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
+        HudPresetChip {
+            ia: Interact::new(id.into()),
+            label: label.into(),
+            on: false,
+            theme: HudTheme::normal(),
+        }
+    }
+
+    pub fn on(mut self, v: bool) -> Self {
+        self.on = v;
+        self
+    }
+
+    interact_setters!();
+}
+
+impl RenderOnce for HudPresetChip {
+    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let t = self.theme;
+        let ink = t.ink_base;
+        let border = if self.on { ink } else { t.ink_soft };
+        let lbl_aria = self.label.clone();
+        let base = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .h(px(32.))
+            .px(px(dim::S3))
+            .when(self.on, |d| d.bg(t.press))
+            .text_color(ink)
+            .whitespace_nowrap()
+            .hud_type(HudType::Ui)
+            .child(self.label);
+        let mut ia = self.ia;
+        if ia.aria_label.is_none() {
+            ia.aria_label = Some(lbl_aria);
+        }
+        ia.role = Some(Role::Button);
+        ia.apply(base, border, ink, t, 2.0, window)
+    }
+}
+
 /// 135° 경고 사선(평행사변형 띠, `pattern_slash` 금지). 크기는 호출자가 정한다(예: `.w(px(22.)).h_full()`).
 /// 경고 사선 band 7 / period 14, 임박 띠 band 12 / period 24.
 pub fn hazard(band: f32, period: f32, color: Hsla) -> Canvas<()> {
@@ -1084,10 +1517,11 @@ impl RenderOnce for HudDialogFrame {
             .child(body_wrap)
             .child(footer);
 
-        // 뒤 막(`--hud-scrim`): 뒤 창 클릭이 새어 나가지 않게 차단한다.
+        // 뒤 막(`--hud-scrim`): 뒤 창 클릭·호버·휠이 새어 나가지 않게 차단한다(N10c-R1-1).
         div()
             .absolute()
             .inset_0()
+            .occlude()
             .bg(t.scrim)
             .flex()
             .items_center()
@@ -1190,6 +1624,7 @@ impl RenderOnce for HudNotice {
         div()
             .id(self.id)
             .relative()
+            .occlude()
             .w_full()
             .bg(t.ground)
             .border_2()

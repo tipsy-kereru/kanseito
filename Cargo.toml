@@ -11,7 +11,7 @@ notify-rust = "4.19.0"
 interprocess = "2.4.11"
 futures = "0.3"
 raw-window-handle = "0.6"
-image = { version = "0.25", default-features = false, features = ["gif"] }
+image = { version = "0.25", default-features = false, features = ["gif", "png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 jiff = { version = "0.2", features = ["serde"] }
@@ -23,5 +23,11 @@ tokio = { version = "1.54.1", features = ["rt", "io-std", "time"] }
 [dev-dependencies]
 tempfile = "3"
 
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+tray-icon = { version = "0.28", default-features = false }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Console", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

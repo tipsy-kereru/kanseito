@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
@@ -22,14 +22,14 @@ use super::debug_notify;
 use super::fonts::{HudText, HudType};
 use super::geom::ChevronSize;
 use super::logic::{
-    BLANK_5M_MS, CHEVRON_STEP_MS, ChipTone, HOT_FLASH_MS, TimerDisplay, chevron_stage,
-    chevron_ticks, crossed_five_min, finished_when, history_chip, history_meta, kind_en,
-    meter_count, meter_lit, period_pair, period_secs, retries_left, scale_ticks, sched_code, seg_h,
-    timer_display, visible_with_hidden_ranges,
+    BLANK_5M_MS, CHEVRON_STEP_MS, ChipTone, HOT_FLASH_MS, MS_TICK_MS, TimerDisplay, chevron_stage,
+    chevron_ticks, crossed_five_min, finished_when, fmt_rem_ms, history_chip, history_meta,
+    kind_en, meter_count, meter_lit, period_pair, period_secs, retries_left, scale_ticks,
+    sched_code, seg_h, timer_display, visible_with_hidden_ranges,
 };
 use super::parts::{
     ChevronKind, HudButton, HudChip, HudMeter, HudTab, Mark, chamfer_panel, chevron, hazard,
-    hot_band, rail, retry_stripes, seg7, tab_head,
+    hot_band, rail, rem_seg, retry_stripes, seg7, tab_head,
 };
 use super::theme::{HudTheme, dim};
 
@@ -42,6 +42,7 @@ pub enum MainAction {
     ToggleHistory(String),
     PauseOrResume(String),
     Delete(String),
+    Reuse(String),
     CloseSubView,
 }
 
@@ -278,15 +279,57 @@ fn row_command_block(
         .when(tampered, |d| d.child(tamper_line(approved, t)))
 }
 
-/// 동작 버튼 묶음(UC-08b, 소스 순서·이름 유지, N5 접근성 ID 보존).
+/// UC-17: 명령이 달린 끝난 타이머 재사용 시 항상 표시하는 빨강 위험 경고 띠(`.warnb`).
+pub fn reuse_command_warning(t: &HudTheme) -> impl IntoElement {
+    div()
+        .id("reuse-command-warning")
+        .role(Role::Alert)
+        .accessibility_id("reuse-command-warning")
+        .aria_label("명령이 달린 타이머를 다시 시작하면 승인 대기로 돌아갑니다")
+        .w_full()
+        .flex()
+        .items_stretch()
+        .gap(px(dim::S3))
+        .py(px(10.))
+        .pl(px(10.))
+        .pr(px(dim::S3))
+        .border_2()
+        .border_color(t.danger)
+        .rounded(px(dim::RADIUS))
+        .child(hazard(7.0, 14.0, t.danger).w(px(22.)).flex_none())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_color(t.ink)
+                        .hud_type(HudType::Ui)
+                        .child("재사용하면 기존 승인이 풀려 승인 대기로 돌아갑니다. 이 창에서 다시 승인하기 전에는 명령이 실행되지 않습니다."),
+                )
+                .child(
+                    div()
+                        .text_color(t.ink_soft)
+                        .hud_type(HudType::Note)
+                        .child("보안 경계: 재사용과 승인은 GUI 전용(CLI·MCP에 승인·재사용 수단 없음). 이전 실행 이력은 그대로 남습니다."),
+                ),
+        )
+}
+
+/// 동작 버튼 묶음(UC-08b, UC-17, 소스 순서·이름 유지, N5 접근성 ID 보존).
 /// hot에서도 `HudButton`은 `ink_base`(주황)로 그려 삭제…의 빨강 바가 묻히지 않는다.
+#[allow(clippy::too_many_arguments)]
 fn action_buttons(
     id: &str,
     timer: &Timer,
     done: Done,
+    reuse_finished: bool,
     small: bool,
     t: HudTheme,
-    focuses: &[FocusHandle; 5],
+    focuses: &[FocusHandle; 6],
     on_action: &ActionFn,
 ) -> Vec<AnyElement> {
     let mut out = Vec::new();
@@ -344,44 +387,60 @@ fn action_buttons(
         format!("rm-{id}"),
         MainAction::Delete(id.to_string()),
     ));
+    if done != Done::No && reuse_finished {
+        out.push(mk(
+            HudButton::new(format!("btn-reuse-{id}"), "다시 시작", "REUSE").go(),
+            &focuses[5],
+            format!("reuse-{id}"),
+            MainAction::Reuse(id.to_string()),
+        ));
+    }
     out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TickMode {
     Off,
+    Ms33,
     Blink500,
     Every1s,
     Minute,
 }
 
-fn desired_tick_mode(disp: &TimerDisplay, blink_500ms: bool) -> TickMode {
-    if blink_500ms {
+fn desired_tick_mode(disp: &TimerDisplay, blink_500ms: bool, wants_ms: bool) -> TickMode {
+    if wants_ms {
+        TickMode::Ms33
+    } else if blink_500ms {
         TickMode::Blink500
     } else if disp.needs_1s {
         TickMode::Every1s
-    } else if disp.secs_to_fire.is_some_and(|s| s > 300) {
+    } else if disp.rem_ms.is_some_and(|ms| ms > 300_000) {
         TickMode::Minute
     } else {
         TickMode::Off
     }
 }
 
-/// 다음 갱신까지 기다릴 시간: 5분 초과는 다음 분 올림 경계(또는 5:00 경계)까지 한 번에 잔다.
-fn next_wait(disp: &TimerDisplay, blink_500ms: bool) -> Option<Duration> {
+/// 다음 갱신까지 기다릴 시간: 5분 이하 상세는 33ms, 5분 초과는 다음 분 올림 경계(또는 5:00 경계)까지 한 번에 잔다.
+fn next_wait(disp: &TimerDisplay, blink_500ms: bool, wants_ms: bool) -> Option<Duration> {
+    if wants_ms {
+        return Some(Duration::from_millis(MS_TICK_MS));
+    }
     if blink_500ms {
         return Some(Duration::from_millis(500));
     }
     if disp.needs_1s {
         return Some(Duration::from_secs(1));
     }
-    if let Some(s) = disp.secs_to_fire
-        && s > 300
+    if let Some(ms) = disp.rem_ms
+        && ms > 300_000
     {
-        // 예: 361s(0:07) -> 360s(0:06)까지 1s; 360s(0:06) -> 300s(5:00)까지 60s.
-        let rem = s % 60;
-        let wait = if rem == 0 { 60 } else { rem };
-        return Some(Duration::from_secs(wait.min(s - 300).max(1)));
+        // N12B-R1-7: rem_ms > 300_000 단일 경계.
+        // 예: 361_000ms(0:07) -> 360_000ms(0:06)까지 1s; 300_500ms(0:06) -> 300_000ms(05:00)까지 500ms.
+        let rem_min = ms % 60_000;
+        let wait_min = if rem_min == 0 { 60_000 } else { rem_min };
+        let wait_ms = wait_min.min(ms - 300_000).max(50);
+        return Some(Duration::from_millis(wait_ms));
     }
     None
 }
@@ -397,14 +456,16 @@ pub struct RowView {
     selected: bool,
     compact: bool,
     compact_width: f32,
+    reuse_finished: bool,
     live: bool,
     display: TimerDisplay,
-    last_secs: Option<u64>,
+    last_rem_ms: Option<u64>,
     last_compact_lit: Option<usize>,
     blank_5m: bool,
     head_off: bool,
+    blink_at: Instant,
     focus: FocusHandle,
-    btn_focus: [FocusHandle; 5],
+    btn_focus: [FocusHandle; 6],
     tick_mode: TickMode,
     tick_task: Option<Task<()>>,
     blank_task: Option<Task<()>>,
@@ -444,6 +505,7 @@ impl RowView {
         selected: bool,
         compact: bool,
         compact_width: f32,
+        reuse_finished: bool,
         live: bool,
         on_action: ActionFn,
         on_hot: HotFn,
@@ -451,7 +513,7 @@ impl RowView {
     ) -> Self {
         let now = Zoned::now();
         let display = timer_display(&id, &timer, &now);
-        let last_secs = display.secs_to_fire;
+        let last_rem_ms = display.rem_ms;
         let last_compact_lit =
             compact_row_lit(&timer, &display, compact, selected, compact_width, &now);
         let mut r = RowView {
@@ -463,12 +525,14 @@ impl RowView {
             selected,
             compact,
             compact_width,
+            reuse_finished,
             live,
             display,
-            last_secs,
+            last_rem_ms,
             last_compact_lit,
             blank_5m: false,
             head_off: false,
+            blink_at: Instant::now(),
             focus: cx.focus_handle().tab_stop(selected),
             btn_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             tick_mode: TickMode::Off,
@@ -489,7 +553,8 @@ impl RowView {
         self.display.hot
     }
 
-    /// 저장소 스냅샷이나 선택·축소 상태가 바뀌었을 때만 갱신한다.
+    /// 저장소 스냅샷이나 선택·축소·재사용 설정 상태가 바뀌었을 때만 갱신한다.
+    #[allow(clippy::too_many_arguments)]
     pub fn sync_data(
         &mut self,
         timer: &Timer,
@@ -497,6 +562,7 @@ impl RowView {
         selected: bool,
         compact: bool,
         compact_width: f32,
+        reuse_finished: bool,
         cx: &mut Context<Self>,
     ) {
         let now = Zoned::now();
@@ -507,23 +573,25 @@ impl RowView {
             || self.have_gif != *have_gif
             || self.selected != selected
             || self.compact != compact
+            || self.reuse_finished != reuse_finished
             || (compact && (self.compact_width - compact_width).abs() > 2.0)
             || !self.display.visually_eq(&next_disp)
             || self.last_compact_lit != next_lit;
         if !changed {
-            self.last_secs = next_disp.secs_to_fire;
+            self.last_rem_ms = next_disp.rem_ms;
             return;
         }
         let was_hot = self.display.hot;
         let was_sel = self.selected;
-        let crossed = self.live && crossed_five_min(self.last_secs, next_disp.secs_to_fire);
+        let crossed = self.live && crossed_five_min(self.last_rem_ms, next_disp.rem_ms);
         self.timer = timer.clone();
         self.have_gif = *have_gif;
         self.selected = selected;
         self.compact = compact;
         self.compact_width = compact_width;
+        self.reuse_finished = reuse_finished;
         self.focus = self.focus.clone().tab_stop(selected);
-        self.last_secs = next_disp.secs_to_fire;
+        self.last_rem_ms = next_disp.rem_ms;
         self.last_compact_lit = next_lit;
         self.display = next_disp;
         if timer_changed && self.tick_mode == TickMode::Minute {
@@ -564,7 +632,7 @@ impl RowView {
             self.compact_width,
             &now,
         );
-        self.last_secs = next_disp.secs_to_fire;
+        self.last_rem_ms = next_disp.rem_ms;
         if !self.display.visually_eq(&next_disp) || self.last_compact_lit != next_lit {
             self.display = next_disp;
             self.last_compact_lit = next_lit;
@@ -601,6 +669,16 @@ impl RowView {
             && !cx.reduce_motion()
     }
 
+    /// #8: 축소 창(480–1059)에서 접힌 상세가 열려 있는 선택 행 하나만 33ms 밀리초 틱을 돌린다.
+    /// 와이드 창 목록 행은 밀리초 없이 1초 단위만 갱신한다.
+    fn wants_compact_ms(&self, cx: &App) -> bool {
+        self.live
+            && self.compact
+            && self.selected
+            && self.display.done == Done::No
+            && self.display.wants_ms(cx.reduce_motion())
+    }
+
     fn sync_timer(&mut self, cx: &mut Context<Self>) {
         if !self.live {
             self.tick_task = None;
@@ -609,10 +687,11 @@ impl RowView {
             return;
         }
         let blink = self.wants_compact_blink(cx);
+        let wants_ms = self.wants_compact_ms(cx);
         if !blink {
             self.head_off = false;
         }
-        let mode = desired_tick_mode(&self.display, blink);
+        let mode = desired_tick_mode(&self.display, blink, wants_ms);
         if mode == TickMode::Off {
             self.tick_task = None;
             self.tick_mode = TickMode::Off;
@@ -622,11 +701,12 @@ impl RowView {
         if self.tick_task.is_some() && self.tick_mode == mode {
             return;
         }
-        let Some(wait) = next_wait(&self.display, blink) else {
+        let Some(wait) = next_wait(&self.display, blink, wants_ms) else {
             self.tick_task = None;
             self.tick_mode = TickMode::Off;
             return;
         };
+        self.blink_at = Instant::now();
         self.tick_mode = mode;
         self.tick_task = Some(cx.spawn(async move |this, cx| {
             let mut delay = wait;
@@ -640,8 +720,11 @@ impl RowView {
                     let blink = r.wants_compact_blink(cx);
                     let mut changed = false;
                     if blink {
-                        r.head_off = !r.head_off;
-                        changed = true;
+                        if r.blink_at.elapsed() >= Duration::from_millis(480) {
+                            r.head_off = !r.head_off;
+                            r.blink_at = Instant::now();
+                            changed = true;
+                        }
                     } else if r.head_off {
                         r.head_off = false;
                         changed = true;
@@ -656,11 +739,13 @@ impl RowView {
                         r.compact_width,
                         &now,
                     );
-                    let crossed = crossed_five_min(r.last_secs, next_disp.secs_to_fire);
+                    let crossed = crossed_five_min(r.last_rem_ms, next_disp.rem_ms);
                     let hot_changed = r.display.hot != next_disp.hot;
-                    let vis_changed =
-                        !r.display.visually_eq(&next_disp) || r.last_compact_lit != next_lit;
-                    r.last_secs = next_disp.secs_to_fire;
+                    let ms_changed = r.wants_compact_ms(cx) && r.display.rem_ms != next_disp.rem_ms;
+                    let vis_changed = !r.display.visually_eq(&next_disp)
+                        || r.last_compact_lit != next_lit
+                        || ms_changed;
+                    r.last_rem_ms = next_disp.rem_ms;
                     r.display = next_disp;
                     r.last_compact_lit = next_lit;
                     if vis_changed {
@@ -676,8 +761,9 @@ impl RowView {
                         debug_notify::inc_row();
                         cx.notify();
                     }
-                    r.tick_mode = desired_tick_mode(&r.display, blink);
-                    let next = next_wait(&r.display, blink);
+                    let wants_ms = r.wants_compact_ms(cx);
+                    r.tick_mode = desired_tick_mode(&r.display, blink, wants_ms);
+                    let next = next_wait(&r.display, blink, wants_ms);
                     if next.is_none() {
                         r.tick_task = None;
                     }
@@ -693,13 +779,14 @@ impl RowView {
 }
 
 impl Render for RowView {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hot = self.display.hot;
         let t = HudTheme::pick(hot);
         let now = Zoned::now();
         let focused = self.focus.is_focused(window);
         let id = self.id.clone();
         let on_sel = self.on_action.clone();
+        let show_compact_ms = self.wants_compact_ms(cx);
 
         // 남은 시간(오른쪽): 5:00 경계 100ms 비움 중엔 자리만 유지.
         let rem_box: Option<AnyElement> = self.display.rem.as_deref().map(|v| {
@@ -728,9 +815,19 @@ impl Render for RowView {
         let retry_el = retries_left(self.timer.state.phase)
             .map(|left| retry_stripes(left, MAX_RETRIES as usize, &t));
 
-        // 축소 창(폭 < 1060): 선택 행 안으로 상세를 접어 넣는다(UC-13). 끝난 단발은 완료 보드로 열림.
-        let folded: Option<AnyElement> =
-            if self.compact && self.selected && self.display.done == Done::No {
+        // 축소 창(폭 < 1060): 선택 행 안으로 상세를 접어 넣는다(UC-13). 끝난 단발은 UC-17 재사용·경고 포함.
+        let folded: Option<AnyElement> = if self.compact && self.selected {
+            let btns = action_buttons(
+                &self.id,
+                &self.timer,
+                self.display.done,
+                self.reuse_finished,
+                true,
+                t,
+                &self.btn_focus,
+                &self.on_action,
+            );
+            if self.display.done == Done::No {
                 let period = period_secs(&self.timer, &now);
                 let inner_w = (self.compact_width - 84.0).max(160.0);
                 let n = meter_count(inner_w).max(12);
@@ -740,15 +837,13 @@ impl Render for RowView {
                     None => 0,
                 };
                 let rem_str = self.display.rem.as_deref().unwrap_or("--:--");
-                let btns = action_buttons(
-                    &self.id,
-                    &self.timer,
-                    self.display.done,
-                    true,
-                    t,
-                    &self.btn_focus,
-                    &self.on_action,
-                );
+                let rem_digits: AnyElement = if show_compact_ms
+                    && let Some((mmss, Some(ms), _)) = self.display.rem_ms.map(fmt_rem_ms)
+                {
+                    rem_seg(&mmss, ms, 40.0, t.ink).into_any_element()
+                } else {
+                    seg7(rem_str, 40.0, t.ink).into_any_element()
+                };
                 Some(
                     div()
                         .w_full()
@@ -781,17 +876,15 @@ impl Render for RowView {
                                         ),
                                 )
                                 .when(!self.blank_5m, |d| {
-                                    d.child(seg7(rem_str, 40.0, t.ink)).when(
-                                        !self.display.unit.is_empty(),
-                                        |d| {
+                                    d.child(rem_digits)
+                                        .when(!self.display.unit.is_empty(), |d| {
                                             d.child(
                                                 div()
                                                     .text_color(t.ink_soft)
                                                     .hud_type(HudType::Note)
                                                     .child(self.display.unit),
                                             )
-                                        },
-                                    )
+                                        })
                                 })
                                 .child(
                                     div()
@@ -812,8 +905,31 @@ impl Render for RowView {
                         .into_any_element(),
                 )
             } else {
-                None
-            };
+                let show_reuse_warn = self.reuse_finished && self.timer.command.is_some();
+                Some(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(dim::S2))
+                        .pt(px(dim::S3))
+                        .border_t_1()
+                        .border_color(t.line)
+                        .when(show_reuse_warn, |d| d.child(reuse_command_warning(&t)))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .justify_end()
+                                .gap(px(dim::S2))
+                                .children(btns),
+                        )
+                        .into_any_element(),
+                )
+            }
+        } else {
+            None
+        };
 
         // 행 테두리·선택·포커스(Spec·부품 상태: 기본/hover 1px ink_soft/active .08/focus 2px done/sel 2px ink·hot danger).
         let outline_color = if focused {
@@ -936,15 +1052,17 @@ pub struct DetailView {
     timer: Option<(String, Timer)>,
     store_dir: PathBuf,
     live: bool,
+    reuse_finished: bool,
     detail_width: f32,
     display: Option<TimerDisplay>,
-    last_secs: Option<u64>,
+    last_rem_ms: Option<u64>,
     last_lit: Option<usize>,
     blank_5m: bool,
     head_off: bool,
+    blink_at: Instant,
     hot: bool,
     flash_on: bool,
-    btn_focus: [FocusHandle; 5],
+    btn_focus: [FocusHandle; 6],
     tick_mode: TickMode,
     tick_task: Option<Task<()>>,
     flash_task: Option<Task<()>>,
@@ -968,6 +1086,7 @@ impl DetailView {
     pub fn new(
         store_dir: PathBuf,
         live: bool,
+        reuse_finished: bool,
         on_action: ActionFn,
         on_hot: HotFn,
         cx: &mut Context<Self>,
@@ -976,12 +1095,14 @@ impl DetailView {
             timer: None,
             store_dir,
             live,
+            reuse_finished,
             detail_width: 664.0,
             display: None,
-            last_secs: None,
+            last_rem_ms: None,
             last_lit: None,
             blank_5m: false,
             head_off: false,
+            blink_at: Instant::now(),
             hot: false,
             flash_on: true,
             btn_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
@@ -994,6 +1115,14 @@ impl DetailView {
         }
     }
 
+    pub fn set_reuse_finished(&mut self, reuse_finished: bool, cx: &mut Context<Self>) {
+        if self.reuse_finished != reuse_finished {
+            self.reuse_finished = reuse_finished;
+            debug_notify::inc_detail();
+            cx.notify();
+        }
+    }
+
     pub fn sync_timer(&mut self, next: Option<(String, Timer)>, cx: &mut Context<Self>) {
         let same_id = match (&self.timer, &next) {
             (Some((a, _)), Some((b, _))) => a == b,
@@ -1003,7 +1132,7 @@ impl DetailView {
             if self.timer.is_some() {
                 self.timer = None;
                 self.display = None;
-                self.last_secs = None;
+                self.last_rem_ms = None;
                 self.last_lit = None;
                 self.hot = false;
                 self.flash_on = true;
@@ -1022,7 +1151,7 @@ impl DetailView {
             self.timer = Some((id, timer));
             if !same_id {
                 self.display = None;
-                self.last_secs = None;
+                self.last_rem_ms = None;
                 self.last_lit = None;
             }
             return;
@@ -1035,14 +1164,13 @@ impl DetailView {
             && self.display.as_ref().is_some_and(|d| d.visually_eq(&disp))
             && self.last_lit == Some(lit)
         {
-            self.last_secs = disp.secs_to_fire;
+            self.last_rem_ms = disp.rem_ms;
             return;
         }
         let was_hot = self.hot;
-        let crossed_5m =
-            same_id && self.live && crossed_five_min(self.last_secs, disp.secs_to_fire);
+        let crossed_5m = same_id && self.live && crossed_five_min(self.last_rem_ms, disp.rem_ms);
         self.timer = Some((id.clone(), timer));
-        self.last_secs = disp.secs_to_fire;
+        self.last_rem_ms = disp.rem_ms;
         self.last_lit = Some(lit);
         self.display = Some(disp.clone());
 
@@ -1103,7 +1231,7 @@ impl DetailView {
             let now = Zoned::now();
             let disp = timer_display(&id, &timer, &now);
             let lit = detail_meter_lit(self.detail_width, &timer, &disp, &now);
-            self.last_secs = disp.secs_to_fire;
+            self.last_rem_ms = disp.rem_ms;
             self.last_lit = Some(lit);
             // 숨김 중 이미 1분 이하가 됐으면 지난 깜빡임을 재생하지 않고 바로 최종 상태(Motion 보드).
             if self.hot != disp.hot {
@@ -1184,6 +1312,15 @@ impl DetailView {
             && self.display.as_ref().is_some_and(|d| d.done == Done::No)
     }
 
+    /// #8: 선택 타이머 상세 HUD에서 5분 이하·가시·비감속일 때만 약 30Hz(33ms) 밀리초 틱 실행.
+    fn wants_ms(&self, cx: &App) -> bool {
+        self.live
+            && self
+                .display
+                .as_ref()
+                .is_some_and(|d| d.wants_ms(cx.reduce_motion()))
+    }
+
     fn sync_timer_loop(&mut self, cx: &mut Context<Self>) {
         if !self.live {
             self.tick_task = None;
@@ -1192,28 +1329,33 @@ impl DetailView {
             return;
         }
         let blink = self.wants_blink(cx);
+        let wants_ms = self.wants_ms(cx);
         if !blink {
             self.head_off = false;
         }
         let mode = self
             .display
             .as_ref()
-            .map_or(TickMode::Off, |d| desired_tick_mode(d, blink));
+            .map_or(TickMode::Off, |d| desired_tick_mode(d, blink, wants_ms));
         if mode == TickMode::Off {
             self.tick_task = None;
             self.tick_mode = TickMode::Off;
             return;
         }
-        // 같은 주기·모드면 실행 중인 tick_task를 유지해 500ms 깜빡임 위상을 보존한다(N10b-R1-3).
+        // 같은 주기·모드면 실행 중인 tick_task를 유지해 500ms 깜빡임 위상과 33ms 틱을 보존한다(N10b-R1-3).
         if self.tick_task.is_some() && self.tick_mode == mode {
             return;
         }
-        let wait = self.display.as_ref().and_then(|d| next_wait(d, blink));
+        let wait = self
+            .display
+            .as_ref()
+            .and_then(|d| next_wait(d, blink, wants_ms));
         let Some(wait) = wait else {
             self.tick_task = None;
             self.tick_mode = TickMode::Off;
             return;
         };
+        self.blink_at = Instant::now();
         self.tick_mode = mode;
         self.tick_task = Some(cx.spawn(async move |this, cx| {
             let mut delay = wait;
@@ -1228,8 +1370,11 @@ impl DetailView {
                     let blink = d.wants_blink(cx);
                     let mut changed = false;
                     if blink {
-                        d.head_off = !d.head_off;
-                        changed = true;
+                        if d.blink_at.elapsed() >= Duration::from_millis(480) {
+                            d.head_off = !d.head_off;
+                            d.blink_at = Instant::now();
+                            changed = true;
+                        }
                     } else if d.head_off {
                         d.head_off = false;
                         changed = true;
@@ -1237,14 +1382,17 @@ impl DetailView {
                     let now = Zoned::now();
                     let next_disp = timer_display(&id, &timer, &now);
                     let next_lit = detail_meter_lit(d.detail_width, &timer, &next_disp, &now);
-                    let crossed = crossed_five_min(d.last_secs, next_disp.secs_to_fire);
+                    let crossed = crossed_five_min(d.last_rem_ms, next_disp.rem_ms);
                     let was_hot = d.hot;
+                    let ms_changed = next_disp.wants_ms(cx.reduce_motion())
+                        && d.display.as_ref().and_then(|cur| cur.rem_ms) != next_disp.rem_ms;
                     let vis_changed = !d
                         .display
                         .as_ref()
                         .is_some_and(|cur| cur.visually_eq(&next_disp))
-                        || d.last_lit != Some(next_lit);
-                    d.last_secs = next_disp.secs_to_fire;
+                        || d.last_lit != Some(next_lit)
+                        || ms_changed;
+                    d.last_rem_ms = next_disp.rem_ms;
                     d.last_lit = Some(next_lit);
                     d.display = Some(next_disp.clone());
                     if vis_changed {
@@ -1267,8 +1415,9 @@ impl DetailView {
                         debug_notify::inc_detail();
                         cx.notify();
                     }
-                    d.tick_mode = desired_tick_mode(&next_disp, blink);
-                    let next = next_wait(&next_disp, blink);
+                    let wants_ms = next_disp.wants_ms(cx.reduce_motion());
+                    d.tick_mode = desired_tick_mode(&next_disp, blink, wants_ms);
+                    let next = next_wait(&next_disp, blink, wants_ms);
                     if next.is_none() {
                         d.tick_task = None;
                     }
@@ -1284,7 +1433,7 @@ impl DetailView {
 }
 
 impl Render for DetailView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some((id, timer)) = &self.timer else {
             return div()
                 .size_full()
@@ -1298,6 +1447,8 @@ impl Render for DetailView {
             .unwrap_or_else(|| timer_display(id, timer, &now));
         let vis_hot = self.hot && self.flash_on;
         let t = HudTheme::pick(vis_hot);
+        let reduce = cx.reduce_motion();
+        let show_ms = disp.wants_ms(reduce);
 
         // 진행 막대(창 폭에 맞춰 칸 수 계산: 기본 664px에서 정확히 46칸)와 주기 단위 눈금(0 · 50% · DUE 80% · 100%).
         let n = meter_count((self.detail_width - 342.0).max(160.0)).max(20);
@@ -1502,11 +1653,20 @@ impl Render for DetailView {
             id,
             timer,
             disp.done,
+            self.reuse_finished,
             false,
             t,
             &self.btn_focus,
             &self.on_action,
         );
+        let show_reuse_warn =
+            disp.done != Done::No && self.reuse_finished && timer.command.is_some();
+        let rem_digits: AnyElement =
+            if show_ms && let Some((mmss, Some(ms), _)) = disp.rem_ms.map(fmt_rem_ms) {
+                rem_seg(&mmss, ms, 48.0, t.ink).into_any_element()
+            } else {
+                seg7(rem_str, sh, t.ink).into_any_element()
+            };
 
         let bg_band: AnyElement = if vis_hot {
             hot_band(&t).into_any_element()
@@ -1736,10 +1896,9 @@ impl Render for DetailView {
                                                                             .when(
                                                                                 !self.blank_5m,
                                                                                 |d| {
-                                                                                    d.child(seg7(
-                                                                                        rem_str, sh,
-                                                                                        t.ink,
-                                                                                    ))
+                                                                                    d.child(
+                                                                                        rem_digits,
+                                                                                    )
                                                                                     .when(
                                                                                         !disp
                                                                                             .unit
@@ -1926,13 +2085,13 @@ impl Render for DetailView {
                                                             ),
                                                     ),
                                             )
-                                            // 2. 상태 탭 4개 + 다음 발화 상자
+                                            // 2. 상태 탭 4개 + 다음 발화 상자 (N10c-R1-2: 1060px 최소 와이드 폭 겹침 방지)
                                             .child(
                                                 div()
                                                     .flex_none()
                                                     .flex()
                                                     .items_stretch()
-                                                    .gap(px(dim::S3))
+                                                    .gap(px(10.))
                                                     .children(status_tabs)
                                                     .child(
                                                         div()
@@ -1941,7 +2100,8 @@ impl Render for DetailView {
                                                             .flex()
                                                             .items_center()
                                                             .justify_between()
-                                                            .px(px(10.))
+                                                            .gap(px(dim::S1))
+                                                            .px(px(dim::S2))
                                                             .border_2()
                                                             .border_color(t.ink)
                                                             .rounded(px(dim::RADIUS))
@@ -1973,7 +2133,10 @@ impl Render for DetailView {
                                                     ),
                                             )
                                             // 3. 명령 패널
-                                            .child(cmd_panel),
+                                            .child(cmd_panel)
+                                            .when(show_reuse_warn, |d| {
+                                                d.child(reuse_command_warning(&t))
+                                            }),
                                     )
                                     .overflow_y_scrollbar(),
                             )
@@ -2000,21 +2163,28 @@ pub struct FinishedView {
     missed: Vec<(String, Timer)>,
     selected: String,
     compact: bool,
+    reuse_finished: bool,
     live: bool,
     chev_tick: u64,
     chev_task: Option<Task<()>>,
     back_focus: FocusHandle,
-    btn_focus: [FocusHandle; 5],
+    btn_focus: [FocusHandle; 6],
     on_action: ActionFn,
 }
 
 impl FinishedView {
-    pub fn new(live: bool, on_action: ActionFn, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        live: bool,
+        reuse_finished: bool,
+        on_action: ActionFn,
+        cx: &mut Context<Self>,
+    ) -> Self {
         FinishedView {
             completed: Vec::new(),
             missed: Vec::new(),
             selected: String::new(),
             compact: false,
+            reuse_finished,
             live,
             chev_tick: 0,
             chev_task: None,
@@ -2033,23 +2203,27 @@ impl FinishedView {
     }
 
     /// 완료 보드 진입 시 호출: 쉐브론을 1회만 아래→위로 점등한다(Motion 보드).
+    #[allow(clippy::too_many_arguments)]
     pub fn sync(
         &mut self,
         completed: Vec<(String, Timer)>,
         missed: Vec<(String, Timer)>,
         selected: String,
         compact: bool,
+        reuse_finished: bool,
         replay: bool,
         cx: &mut Context<Self>,
     ) {
         let changed = self.completed != completed
             || self.missed != missed
             || self.selected != selected
-            || self.compact != compact;
+            || self.compact != compact
+            || self.reuse_finished != reuse_finished;
         self.completed = completed;
         self.missed = missed;
         self.selected = selected;
         self.compact = compact;
+        self.reuse_finished = reuse_finished;
         if replay {
             self.play_once(cx);
         } else if changed {
@@ -2146,6 +2320,7 @@ impl Render for FinishedView {
                     id,
                     tm,
                     *d,
+                    self.reuse_finished,
                     self.compact,
                     t,
                     &self.btn_focus,
@@ -2153,6 +2328,10 @@ impl Render for FinishedView {
                 )
             })
             .unwrap_or_default();
+        let show_reuse_warn = self.reuse_finished
+            && sel_info
+                .as_ref()
+                .is_some_and(|(_, tm, _)| tm.command.is_some());
 
         if self.compact {
             let back_cb = self.on_action.clone();
@@ -2302,9 +2481,11 @@ impl Render for FinishedView {
                         })
                         .overflow_y_scrollbar(),
                 )
+                .when(show_reuse_warn, |d| d.child(reuse_command_warning(&t)))
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .justify_end()
                         .gap(px(dim::S2))
                         .children(foot_btns),
@@ -2559,28 +2740,37 @@ impl Render for FinishedView {
                     )
                     .overflow_y_scrollbar(),
             )
-            // 하단 안내 + 동작 버튼
+            // 하단 안내 + 명령 재사용 보안 경고(UC-17) + 동작 버튼
             .child(
                 div()
                     .flex()
-                    .items_end()
-                    .justify_between()
-                    .gap(px(dim::S4))
+                    .flex_col()
+                    .gap(px(dim::S3))
                     .p(px(dim::S4))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(t.ink_soft)
-                            .hud_type(HudType::Note)
-                            .child(sel_label),
-                    )
+                    .when(show_reuse_warn, |d| d.child(reuse_command_warning(&t)))
                     .child(
                         div()
                             .flex()
-                            .flex_none()
-                            .gap(px(dim::S3))
-                            .children(foot_btns),
+                            .items_end()
+                            .justify_between()
+                            .gap(px(dim::S4))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(t.ink_soft)
+                                    .hud_type(HudType::Note)
+                                    .child(sel_label),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .flex_none()
+                                    .justify_end()
+                                    .gap(px(dim::S3))
+                                    .children(foot_btns),
+                            ),
                     ),
             )
             .into_any_element()
@@ -2799,5 +2989,44 @@ mod tests {
         assert_eq!(step_selection(&ids, Some("t3"), -1).as_deref(), Some("t2"));
         assert_eq!(step_selection(&ids, None, 1).as_deref(), Some("t2"));
         assert_eq!(step_selection(&[], Some("t1"), 1), None);
+    }
+
+    #[test]
+    fn five_min_boundary_300_500_to_299_900_is_unified() {
+        let mk_disp = |ms: u64| TimerDisplay {
+            rem: Some(fmt_rem_ms(ms).0),
+            rem_ms: Some(ms),
+            unit: fmt_rem_ms(ms).2,
+            secs_to_fire: Some(ms / 1000),
+            hot: false,
+            needs_1s: ms <= 300_000,
+            next_hms: "12:00:00".into(),
+            sub_line: String::new(),
+            status_tab: 1,
+            done: Done::No,
+        };
+
+        // 300_500ms: secs_to_fire=300 내림이어도 rem_ms > 300_000이므로 Minute 모드 유지 + 500ms 대기.
+        let above = mk_disp(300_500);
+        assert_eq!(desired_tick_mode(&above, false, false), TickMode::Minute);
+        assert_eq!(
+            next_wait(&above, false, false),
+            Some(Duration::from_millis(500))
+        );
+        assert!(!crossed_five_min(Some(301_000), above.rem_ms));
+
+        // 299_900ms: 5:00 이하로 전환 → 100ms 비움 발화 + Every1s(비선택) / Ms33(선택 상세).
+        let below = mk_disp(299_900);
+        assert!(crossed_five_min(above.rem_ms, below.rem_ms));
+        assert_eq!(desired_tick_mode(&below, false, false), TickMode::Every1s);
+        assert_eq!(desired_tick_mode(&below, false, true), TickMode::Ms33);
+        assert_eq!(
+            next_wait(&below, false, false),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            next_wait(&below, false, true),
+            Some(Duration::from_millis(MS_TICK_MS))
+        );
     }
 }

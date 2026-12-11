@@ -167,6 +167,24 @@ fn save_is_atomic_roundtrip_with_snake_case_methods() {
     assert_eq!(files(d.path()), vec!["settings.json".to_string()]);
 }
 
+#[test]
+fn save_creates_missing_directory_automatically() {
+    // N12A-R1-2: Store::open 없이 미존재 SEAL_TIMER_HOME에 settings::save를 직접 호출해도 성공해야 한다.
+    let d = dir();
+    let nested = d.path().join("new-home").join("nested");
+    assert!(!nested.exists());
+    let s = Settings {
+        close_action: CloseAction::Quit,
+        reuse_finished: false,
+        ..Default::default()
+    };
+    settings::save(&nested, &s).unwrap();
+    assert!(settings::path(&nested).is_file());
+    let loaded = settings::load(&nested);
+    assert_eq!(loaded.error, None);
+    assert_eq!(loaded.settings, s);
+}
+
 // ---- 타이머별 오버라이드 + 이전 timers.json 호환 ----
 
 fn spec() -> CommandSpec {

@@ -1,7 +1,8 @@
-//! GUI(결정 7): 목록·추가/편집·승인·이력·발화 팝업 + 앱 스케줄러.
+//! GUI(결정 7): 목록·추가/편집·승인·이력·설정·발화 팝업·시스템 트레이 + 앱 스케줄러.
 mod gallery;
 mod hud;
 mod model;
+mod tray;
 mod window;
 
 pub use seal_timer::home;

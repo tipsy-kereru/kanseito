@@ -103,13 +103,13 @@ impl Gallery {
             "아침알림",
             "7시반",
             "매 10분",
-            "C:\\ops",
+            "C:\\Users\\me",
         ]
         .into_iter()
         .map(|v| mk(v, window, cx))
         .collect();
-        let live_input = cx.new(|cx| InputState::new(window, cx).placeholder("예: PP A팀 확인"));
-        let code_input = mk("orca status --team a --json -> != =>", window, cx);
+        let live_input = cx.new(|cx| InputState::new(window, cx).placeholder("예: 물 마시기"));
+        let code_input = mk("ping -n 1 example.com -> != =>", window, cx);
         let textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(3, 6)
@@ -314,10 +314,10 @@ impl Gallery {
             .child(sample(format!("{SANS} 400 · SealSansKR-Regular.subset"), SANS, 400., "비우면 데이터 폴더 · cwd: 타임아웃: 2분 ← → ↑ ↓", false))
             .child(sample(format!("{NARROW} 500 · ArchivoNarrow-Medium"), NARROW, 500., "SEAL-TIMER 0 · 5 · 10 · DUE", false))
             .child(sample(format!("{NARROW} 400 · ArchivoNarrow-Regular"), NARROW, 400., "REMAIN · APPROVAL REQUIRED · NEXT FIRE", false))
-            .child(sample(format!("{MONO} 400 · 합자 끔(calt 0)"), MONO, 400., "orca status --json -> != => <= === www", true))
-            .child(sample(format!("{MONO} 500 · 합자 끔(calt 0)"), MONO, 500., "orca status --json -> != => <= === www", true))
+            .child(sample(format!("{MONO} 400 · 합자 끔(calt 0)"), MONO, 400., "ping -n 1 example.com -> != => <= === www", true))
+            .child(sample(format!("{MONO} 500 · 합자 끔(calt 0)"), MONO, 500., "ping -n 1 example.com -> != => <= === www", true))
             .child(section("폴백 아님 근거", "EVIDENCE", t))
-            .child(sample(format!("{MONO} 400 · 비교: 합자 켬(기본)"), MONO, 400., "orca status --json -> != => <= === www", false))
+            .child(sample(format!("{MONO} 400 · 비교: 합자 켬(기본)"), MONO, 400., "ping -n 1 example.com -> != => <= === www", false))
             .child(sample(format!("{SERIF} 900 · KS X 1001 밖 글자(뷁 똠 햏)"), SERIF, 900., "명조 뷁 똠 햏 명조", false))
             .child(note("위 줄: 서브셋에 없는 뷁·똠·햏만 OS 폴백 고딕으로 그려진다(시스템 Noto Serif KR VF였다면 명조로 그려졌을 것). 번들 서브셋이 선택됐다는 근거.", t))
             .child(sample("비교: Malgun Gothic 700(OS)".into(), "Malgun Gothic", 700., "잔여 승인요청 진행률 임박 · 0123 ABC", false))
@@ -342,8 +342,8 @@ impl Gallery {
                     HudType::En => "APPROVAL REQUIRED",
                     HudType::EnMicro => "NEXT FIRE · CLOSE",
                     HudType::Tick => "0 · 5 · 10 · DUE",
-                    HudType::Code => "orca status --json",
-                    HudType::CodeSm => "C:\\ops",
+                    HudType::Code => "ping -n 1 example.com",
+                    HudType::CodeSm => "C:\\Users\\me",
                 };
                 row(t)
                     .items_center()

@@ -180,8 +180,10 @@ pub fn load(dir: &Path) -> Loaded {
     }
 }
 
-/// 원자적 저장. 기존 파일을 파싱할 수 없으면 먼저 `settings.json.bad-<unix ms>`로 옮겨 보존한다.
+/// 원자적 저장. 대상 디렉터리가 없으면 먼저 만들고, 기존 파일을 파싱할 수 없으면
+/// `settings.json.bad-<unix ms>`로 옮겨 보존한다.
 pub fn save(dir: &Path, s: &Settings) -> Result<()> {
+    fs::create_dir_all(dir)?;
     let p = path(dir);
     if p.exists() && read(dir).is_err() {
         let ms = jiff::Timestamp::now().as_millisecond();

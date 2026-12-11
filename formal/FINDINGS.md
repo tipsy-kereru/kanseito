@@ -26,7 +26,7 @@
 | F20 | GUI 승인 대화상자의 "거부" | 그 타이머 삭제(모델 밖) | 사용자 확정(2026-12-10, 모델 해석) |
 | F21 | run 락 획득·해제 위치 | store 락 구간 안 | 사용자 확정(2026-12-10, 모델 해석) |
 | F22 | Pending·Paused 동안 지나간 회차 | 반복: 승인·재개 시점부터 다시 셈. 단발: 실행 없이 `missed` 기록 후 완료(모델 밖) | 사용자 확정(2026-12-10, missed 완료) |
-| F23 | 끝난 단발 타이머 재사용(N12) | 이벤트 `reuse`: Active에서만, `State.init`과 같되 `running` 유지(명령 타이머 Pending·승인 해제). 세부 해석 (a)~(e) | **사용자 결정 필요**(2026-12-12, 모델 해석으로 구현) |
+| F23 | 끝난 단발 타이머 재사용(N12) | 이벤트 `reuse`: Active에서만, `State.init`과 같되 `running` 유지(명령 타이머 Pending·승인 해제). 세부 해석 (a)~(e) | 사용자 확정(2026-12-12) |
 
 ## F1. 생성 시 상태
 
@@ -170,7 +170,7 @@
 - 이유: 승인 전 시각을 지나친 명령은 사용자가 의도한 시각이 이미 지난 것이고, 승인 클릭이 곧바로 명령 실행이 되면 승인 대화상자가 "내용 확인"이 아니라 "지금 실행" 버튼이 된다. 놓친 회차를 쌓지 않는 결정 5와도 같다.
 - 구현: `src/schedule.rs` `rearm`, `src/store.rs` `Store::release`(이력 `kind = missed`), `src/runner.rs` `due`. 테스트 `r1_03_*`.
 
-## F23. 끝난 단발 타이머 재사용 (N12 요구 4, 사용자 결정 필요)
+## F23. 끝난 단발 타이머 재사용 (N12 요구 4, 사용자 확정 2026-12-12)
 
 - 모델: 이벤트 `reuse`(GUI "다시 시작" 버튼). "끝남"(F14 완료 또는 F22 missed)은 스케줄 사실이라 모델 밖이다: Rust `schedule::finished` = 단발 스케줄 ∧ Active ∧ `next_due == None`(GUI `ui::model::done`과 같은 판정)을 `Store::reuse`가 먼저 확인하고 아니면 오류로 거부한다. 모델은 끝난 타이머가 있을 수 있는 유일한 단계인 Active에서만 `reuse`를 받고, 그 밖(Pending·Running·Retrying·Paused)에서는 변화가 없다. 결과는 같은 명령으로 다시 만든 `State.init s.command`와 같되 `running`을 유지한다: 명령 타이머는 Pending + `approved = none`(기존 승인 해시 무효, GUI 재승인 전 실행 불가), 알림 전용은 Active, `failures = 0`, `retryWait = 0`, `last = none`. Rust는 스케줄 기준점 `created_at`을 재사용 시각으로 옮기고 `last_due`·`approved_at`을 지우며, 실행 이력(`history.jsonl`)은 그대로 두고 `kind = reuse` 레코드(이전 기준점·마지막 회차·무효화한 승인 시각, 명령 해시)를 덧붙인다.
 - 정리: `reuse_only_when_active`, `reuse_keeps_command_running`, `reuse_command_pending`, `reuse_notify_active`, `no_spawn_without_approve`, `reuse_needs_new_approval`(명령 타이머를 재사용한 뒤 `approve`가 없는 어떤 이벤트 열도 프로세스를 늘리지 않음). 기존 불변식은 `inv_step`이 새 이벤트까지 덮고 `Reachable`에 포함된다.

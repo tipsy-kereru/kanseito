@@ -18,16 +18,43 @@ pub const UNIT_HM: &str = "시간 · 분";
 pub const UNIT_ELAPSED: &str = "경과";
 /// UC-14: 5:00 경계 비움 길이(ms).
 pub const BLANK_5M_MS: u64 = 100;
+/// #8: 5분 이하 상세 HUD 고빈도 밀리초 틱 간격(약 30Hz).
+pub const MS_TICK_MS: u64 = 33;
 /// UC-13: 이 폭 미만이면 상세가 선택 행 안으로 접힌다(px).
 pub const COMPACT_WIDTH: f32 = 1060.0;
+/// #10 / UC-12b·13: 이 폭 미만이면 헤더 개수 문구를 숨기고 설정·종료를 36px 아이콘 버튼으로 축소.
+pub const COMPACT_HEADER_WIDTH: f32 = 640.0;
 
-/// UC-14: 5분(300초) 이하면 분:초(1초 단위), 넘으면 시:분(분 올림: 5:01–6:00 → 0:06).
+/// #9 창 활성 갱신 게이트(순수 함수): 포커스 상실(`!is_window_active`)은 무시하고
+/// 오직 숨김(트레이/`!IsWindowVisible`)·최소화(`IsIconic`)일 때만 정지한다.
+pub fn window_live_gate(hidden_start: bool, os_visible: bool, os_minimized: bool) -> bool {
+    !hidden_start && os_visible && !os_minimized
+}
+
+/// UC-14 / #8: 5분(300초) 이하면 `MM:SS`(두 자리 분, 1초 단위), 넘으면 시:분(분 올림: 5:01–6:00 → 0:06).
 pub fn fmt_rem(secs: u64) -> (String, &'static str) {
     if secs <= 300 {
-        return (format!("{}:{:02}", secs / 60, secs % 60), UNIT_MS);
+        return (format!("{:02}:{:02}", secs / 60, secs % 60), UNIT_MS);
     }
     let m = secs.div_ceil(60);
     (format!("{}:{:02}", m / 60, m % 60), UNIT_HM)
+}
+
+/// #8: 밀리초 단위 남은 시간 포맷.
+/// - `rem_ms <= 300_000`(5분 이하): `MM:SS`(초 내림) + `Some(ms)`(0..=999), 단위 `분 · 초`.
+/// - `rem_ms > 300_000`: 시:분(분 올림) + `None`, 단위 `시간 · 분`.
+pub fn fmt_rem_ms(rem_ms: u64) -> (String, Option<u32>, &'static str) {
+    if rem_ms <= 300_000 {
+        let secs = rem_ms / 1000;
+        let ms = (rem_ms % 1000) as u32;
+        return (
+            format!("{:02}:{:02}", secs / 60, secs % 60),
+            Some(ms),
+            UNIT_MS,
+        );
+    }
+    let m = rem_ms.div_ceil(60_000);
+    (format!("{}:{:02}", m / 60, m % 60), None, UNIT_HM)
 }
 
 /// 상세 7세그 높이: 숫자 3자리 이하 68, 4자리 56(10시간 이상), 5자리 이상 48(주간 알람 최대 167:59).
@@ -115,9 +142,10 @@ pub fn hot_flash_on(elapsed_ms: u64, animate: bool) -> bool {
 /// 깜빡임 타이머를 해제해도 되는 시각(ms).
 pub const HOT_FLASH_END_MS: u64 = 2 * HOT_FLASH_MS;
 
-/// UC-14: 5:00 경계를 위에서 아래로 넘었는지(100ms 비움 계기).
-pub fn crossed_five_min(prev_secs: Option<u64>, cur_secs: Option<u64>) -> bool {
-    matches!((prev_secs, cur_secs), (Some(p), Some(c)) if p > 300 && c <= 300)
+/// UC-14 / N12B-R1-7: 5:00(300_000ms) 경계를 위에서 아래로 넘었는지(100ms 비움 계기).
+/// `fmt_rem_ms`·`TimerDisplay::needs_1s`·`desired_tick_mode`와 단일 경계(`> 300_000` vs `<= 300_000`)로 통일.
+pub fn crossed_five_min(prev_ms: Option<u64>, cur_ms: Option<u64>) -> bool {
+    matches!((prev_ms, cur_ms), (Some(p), Some(c)) if p > 300_000 && c <= 300_000)
 }
 
 /// 진행 막대 기준 주기(초). 카운트다운·반복은 설정 초, 알람은 이전 회차(또는 생성 시각)부터 다음 회차 간격.
@@ -268,6 +296,8 @@ pub fn finished_when(s: &Schedule) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimerDisplay {
     pub rem: Option<String>,
+    /// #8: 5분 이하 상세 HUD 밀리초 표시용 남은 ms(5분 초과·대기·정지·완료·실행 중에는 `None` 또는 >300_000).
+    pub rem_ms: Option<u64>,
     pub unit: &'static str,
     pub secs_to_fire: Option<u64>,
     pub hot: bool,
@@ -281,7 +311,13 @@ pub struct TimerDisplay {
 }
 
 impl TimerDisplay {
-    /// 화면에 그려지는 텍스트·상태가 동일한지 비교한다(`secs_to_fire` 1초 변화는 제외, N10b-R1-3).
+    /// #8: 선택 상세 HUD(또는 접힌 상세)에서 33ms 밀리초 틱을 돌려야 하는지.
+    /// `reduce_motion`이 켜져 있으면 `.mmm`을 숨기고 1초 정적 갱신만 쓴다.
+    pub fn wants_ms(&self, reduce_motion: bool) -> bool {
+        !reduce_motion && self.rem_ms.is_some_and(|ms| ms <= 300_000)
+    }
+
+    /// 화면에 그려지는 텍스트·상태가 동일한지 비교한다(`secs_to_fire`/`rem_ms` 미세 변화는 제외, N10b-R1-3).
     pub fn visually_eq(&self, other: &Self) -> bool {
         self.rem == other.rem
             && self.unit == other.unit
@@ -319,6 +355,7 @@ pub fn timer_display(id: &str, t: &Timer, now: &Zoned) -> TimerDisplay {
         };
         return TimerDisplay {
             rem: None,
+            rem_ms: None,
             unit: "",
             secs_to_fire: None,
             hot: false,
@@ -333,6 +370,7 @@ pub fn timer_display(id: &str, t: &Timer, now: &Zoned) -> TimerDisplay {
     match t.state.phase {
         Phase::Pending | Phase::Paused(_) => TimerDisplay {
             rem: Some("--:--".into()),
+            rem_ms: None,
             unit: "",
             secs_to_fire: None,
             hot: false,
@@ -343,20 +381,21 @@ pub fn timer_display(id: &str, t: &Timer, now: &Zoned) -> TimerDisplay {
             done: Done::No,
         },
         Phase::Retrying(_) => {
-            let (rem, unit, secs_opt, next_hms) = match t.retry_at {
+            let (rem, rem_ms, unit, next_hms) = match t.retry_at {
                 Some(r) => {
-                    let s = r.duration_since(ts).as_secs().max(0) as u64;
-                    let (v, u) = fmt_rem(s);
-                    (Some(v), u, Some(s), fmt_hms(r))
+                    let ms = r.duration_since(ts).as_millis().max(0) as u64;
+                    let (v, _, u) = fmt_rem_ms(ms);
+                    (Some(v), Some(ms), u, fmt_hms(r))
                 }
-                None => (Some("--:--".into()), "", None, "--:--:--".into()),
+                None => (Some("--:--".into()), None, "", "--:--:--".into()),
             };
             TimerDisplay {
                 rem,
+                rem_ms,
                 unit,
                 secs_to_fire: None,
                 hot: false,
-                needs_1s: secs_opt.is_some_and(|s| s <= 300),
+                needs_1s: rem_ms.is_some_and(|ms| ms <= 300_000),
                 next_hms,
                 sub_line: format!("{id} · {sched} · {}", model::next_text(t, now)),
                 status_tab,
@@ -375,6 +414,7 @@ pub fn timer_display(id: &str, t: &Timer, now: &Zoned) -> TimerDisplay {
             let next_hms = next_ts.map(fmt_hms).unwrap_or_else(|| "--:--:--".into());
             TimerDisplay {
                 rem: Some(v),
+                rem_ms: None,
                 unit: UNIT_ELAPSED,
                 secs_to_fire,
                 hot,
@@ -387,12 +427,13 @@ pub fn timer_display(id: &str, t: &Timer, now: &Zoned) -> TimerDisplay {
         }
         Phase::Active => match next_due(t, now) {
             Some(n) => {
-                let s = n.duration_since(ts).as_secs().max(0) as u64;
-                let (v, u) = fmt_rem(s);
+                let ms = n.duration_since(ts).as_millis().max(0) as u64;
+                let s = ms / 1000;
+                let (v, _, u) = fmt_rem_ms(ms);
                 let hot = is_hot(Phase::Active, Some(s));
                 // N10b-R1-3: 5분 초과는 1분 단위(분 올림)로 표기해 0.5초 폴링마다 행이 매 초 재렌더되지 않게 한다.
-                let next_part = if s > 300 {
-                    let mins = s.div_ceil(60);
+                let next_part = if ms > 300_000 {
+                    let mins = ms.div_ceil(60_000);
                     let dur = model::fmt_secs(mins * 60).unwrap_or_else(|| "곧".into());
                     format!("다음 발화까지 {dur} ({})", model::local(n, now))
                 } else {
@@ -400,10 +441,11 @@ pub fn timer_display(id: &str, t: &Timer, now: &Zoned) -> TimerDisplay {
                 };
                 TimerDisplay {
                     rem: Some(v),
+                    rem_ms: Some(ms),
                     unit: u,
                     secs_to_fire: Some(s),
                     hot,
-                    needs_1s: s <= 300,
+                    needs_1s: ms <= 300_000,
                     next_hms: fmt_hms(n),
                     sub_line: format!("{id} · {sched} · {next_part}"),
                     status_tab,
@@ -412,6 +454,7 @@ pub fn timer_display(id: &str, t: &Timer, now: &Zoned) -> TimerDisplay {
             }
             None => TimerDisplay {
                 rem: Some("--:--".into()),
+                rem_ms: None,
                 unit: "",
                 secs_to_fire: None,
                 hot: false,
@@ -600,19 +643,57 @@ mod tests {
 
     #[test]
     fn fmt_rem_switches_at_five_minutes() {
-        assert_eq!(fmt_rem(300), ("5:00".into(), UNIT_MS));
+        assert_eq!(fmt_rem(300), ("05:00".into(), UNIT_MS));
         assert_eq!(fmt_rem(301), ("0:06".into(), UNIT_HM));
         assert_eq!(fmt_rem(360), ("0:06".into(), UNIT_HM));
         assert_eq!(fmt_rem(361), ("0:07".into(), UNIT_HM));
-        assert_eq!(fmt_rem(299), ("4:59".into(), UNIT_MS));
+        assert_eq!(fmt_rem(299), ("04:59".into(), UNIT_MS));
     }
 
     #[test]
     fn fmt_rem_minute_and_second_boundaries() {
-        assert_eq!(fmt_rem(61), ("1:01".into(), UNIT_MS));
-        assert_eq!(fmt_rem(60), ("1:00".into(), UNIT_MS));
-        assert_eq!(fmt_rem(59), ("0:59".into(), UNIT_MS));
-        assert_eq!(fmt_rem(0), ("0:00".into(), UNIT_MS));
+        assert_eq!(fmt_rem(61), ("01:01".into(), UNIT_MS));
+        assert_eq!(fmt_rem(60), ("01:00".into(), UNIT_MS));
+        assert_eq!(fmt_rem(59), ("00:59".into(), UNIT_MS));
+        assert_eq!(fmt_rem(0), ("00:00".into(), UNIT_MS));
+    }
+
+    #[test]
+    fn fmt_rem_ms_and_reduce_motion_gate() {
+        assert_eq!(fmt_rem_ms(300_001), ("0:06".into(), None, UNIT_HM));
+        assert_eq!(fmt_rem_ms(300_000), ("05:00".into(), Some(0), UNIT_MS));
+        assert_eq!(fmt_rem_ms(299_842), ("04:59".into(), Some(842), UNIT_MS));
+        assert_eq!(fmt_rem_ms(42_315), ("00:42".into(), Some(315), UNIT_MS));
+        assert_eq!(fmt_rem_ms(5), ("00:00".into(), Some(5), UNIT_MS));
+        assert_eq!(fmt_rem_ms(0), ("00:00".into(), Some(0), UNIT_MS));
+
+        let mut d = TimerDisplay {
+            rem: Some("04:59".into()),
+            rem_ms: Some(299_842),
+            unit: UNIT_MS,
+            secs_to_fire: Some(299),
+            hot: false,
+            needs_1s: true,
+            next_hms: "12:00:00".into(),
+            sub_line: String::new(),
+            status_tab: 1,
+            done: Done::No,
+        };
+        assert!(d.wants_ms(false));
+        assert!(!d.wants_ms(true), "reduce_motion 시 .mmm 숨김");
+        d.rem_ms = Some(300_001);
+        assert!(!d.wants_ms(false), "5분 초과 시 고빈도 틱 정지");
+    }
+
+    #[test]
+    fn window_live_gate_ignores_focus_and_pauses_only_on_hidden_or_minimized() {
+        // 보이는 창(포커스 여부 무관) → live
+        assert!(window_live_gate(false, true, false));
+        // 숨김(트레이) 또는 --hidden 시작 → pause
+        assert!(!window_live_gate(true, true, false));
+        assert!(!window_live_gate(false, false, false));
+        // 최소화 → pause
+        assert!(!window_live_gate(false, true, true));
     }
 
     #[test]
@@ -774,11 +855,14 @@ mod tests {
 
     #[test]
     fn five_min_crossing_and_retries_left() {
-        assert!(crossed_five_min(Some(301), Some(300)));
-        assert!(crossed_five_min(Some(305), Some(299)));
-        assert!(!crossed_five_min(Some(300), Some(299)));
-        assert!(!crossed_five_min(Some(310), Some(305)));
-        assert!(!crossed_five_min(None, Some(300)));
+        // N12B-R1-7: rem_ms > 300_000 → <= 300_000 단일 경계.
+        assert!(crossed_five_min(Some(300_500), Some(299_900)));
+        assert!(crossed_five_min(Some(300_500), Some(300_000)));
+        assert!(crossed_five_min(Some(301_000), Some(300_000)));
+        assert!(!crossed_five_min(Some(301_000), Some(300_500)));
+        assert!(!crossed_five_min(Some(300_000), Some(299_900)));
+        assert!(!crossed_five_min(Some(310_000), Some(305_000)));
+        assert!(!crossed_five_min(None, Some(300_000)));
         assert_eq!(retries_left(Phase::Retrying(1)), Some(2));
         assert_eq!(retries_left(Phase::Retrying(2)), Some(1));
         assert_eq!(retries_left(Phase::Retrying(3)), Some(0));
@@ -814,9 +898,9 @@ mod tests {
         // 50초 남은 활성 타이머 → 분:초 + hot + 1초 갱신.
         let t_hot = make(Schedule::Countdown { secs: 60 }, false);
         let d = timer_display("t1", &t_hot, &now);
-        assert_eq!(d.rem.as_deref(), Some("0:50"));
+        assert_eq!(d.rem.as_deref(), Some("00:50"));
         assert_eq!(d.unit, UNIT_MS);
-        assert!(d.hot && d.needs_1s && d.status_tab == 1);
+        assert!(d.hot && d.needs_1s && d.wants_ms(false) && d.status_tab == 1);
 
         // 10분 남은 활성 타이머 → 시:분 + not hot + 1분 갱신, 부제에도 초가 없어 1분간 시각 동일(N10b-R1-3).
         let t_far = make(Schedule::Interval { secs: 600 }, false);
@@ -840,7 +924,7 @@ mod tests {
         t_retry.state.phase = Phase::Retrying(2);
         t_retry.retry_at = Some(now.timestamp() + SignedDuration::from_secs(48));
         let d = timer_display("t3", &t_retry, &now);
-        assert_eq!(d.rem.as_deref(), Some("0:48"));
+        assert_eq!(d.rem.as_deref(), Some("00:48"));
         assert!(!d.hot && d.needs_1s);
 
         // 실행 중 4초째 → 경과 표기(UC-08).
@@ -848,7 +932,7 @@ mod tests {
         t_run.state.phase = Phase::Running;
         t_run.last_due = Some(now.timestamp() - SignedDuration::from_secs(4));
         let d = timer_display("t4", &t_run, &now);
-        assert_eq!(d.rem.as_deref(), Some("0:04"));
+        assert_eq!(d.rem.as_deref(), Some("00:04"));
         assert_eq!(d.unit, UNIT_ELAPSED);
         assert!(d.sub_line.contains("실행 중 · 4초째"));
 
