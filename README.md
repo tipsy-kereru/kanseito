@@ -73,7 +73,7 @@ remote가 없으므로 사용자가 GitHub 저장소를 만들고 push하기 전
 | 잡 | 러너 / 타깃 | 검사 | 아티팩트 |
 |---|---|---|---|
 | Windows | `windows-latest` / `x86_64-pc-windows-msvc` | fmt · clippy `-D warnings` · test · release 빌드 | `seal-timer-windows-x86_64.zip` + `.sha256` |
-| macOS | `macos-14` / `aarch64-apple-darwin` | clippy `-D warnings` · test · release 빌드 | `seal-timer-macos-arm64.zip`(`Seal Timer.app`) + `.sha256` |
+| macOS | `macos-15` / `aarch64-apple-darwin` | clippy `-D warnings` · test · release 빌드 | `seal-timer-macos-arm64.zip`(`Seal Timer.app`) + `.sha256` |
 
 - 권한은 `contents: read`만, 시크릿 없음, 릴리스·태그를 만들지 않는다(아티팩트 업로드만, 30일 보관).
 - Rust 버전은 워크플로의 `RUST_TOOLCHAIN`(로컬 DoD와 같은 버전)으로 고정한다.
