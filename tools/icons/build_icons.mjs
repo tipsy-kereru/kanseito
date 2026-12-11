@@ -5,7 +5,7 @@
 // and tray icon PNG/ICO sets. Re-running produces identical SHA-256 hashes.
 //
 // Usage:
-//   node tools/icons/build_icons.mjs [--sheet <out.png>] [--verify]
+//   node tools/icons/build_icons.mjs [--sheet <out.png>]
 
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'

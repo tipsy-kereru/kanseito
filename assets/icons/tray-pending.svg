@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
   <title>seal-timer tray: approval pending</title>
-  <!-- tray: no frame, glyph only on the ground tile so it reads on dark and light taskbars -->
+  <!-- tray pending: 3x3 amber square inset 1px inside dark tile (10.66:1 on #080705), top-right position + square shape distinct from failed -->
   <rect width="16" height="16" rx="2" fill="#080705"/>
-  <path fill="#e8652a" d="M4 2H11V4H6V7H11V14H4V12H9V9H4Z"/>
-  <path fill="#f2b134" d="M12 0H14A2 2 0 0 1 16 2V4H12Z"/>
+  <path fill="#e8652a" d="M3 2H10V4H5V7H10V14H3V12H8V9H3Z"/>
+  <rect x="12" y="1" width="3" height="3" fill="#f2b134"/>
 </svg>
