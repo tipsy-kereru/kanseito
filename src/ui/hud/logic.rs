@@ -1,5 +1,7 @@
 //! HUD 표시 규칙(순수 함수). 시안 `window.fmtRem`·`segH`·`meterBand`·`chevronOnce`·`mainSetup`과 같은 값을 낸다.
 
+use std::ops::Range;
+
 use jiff::Zoned;
 use seal_timer::model::{MAX_RETRIES, Outcome, Phase};
 use seal_timer::schedule::{Schedule, next_due};
@@ -275,6 +277,20 @@ pub struct TimerDisplay {
     pub done: Done,
 }
 
+impl TimerDisplay {
+    /// 화면에 그려지는 텍스트·상태가 동일한지 비교한다(`secs_to_fire` 1초 변화는 제외, N10b-R1-3).
+    pub fn visually_eq(&self, other: &Self) -> bool {
+        self.rem == other.rem
+            && self.unit == other.unit
+            && self.hot == other.hot
+            && self.needs_1s == other.needs_1s
+            && self.next_hms == other.next_hms
+            && self.sub_line == other.sub_line
+            && self.status_tab == other.status_tab
+            && self.done == other.done
+    }
+}
+
 pub fn timer_display(id: &str, t: &Timer, now: &Zoned) -> TimerDisplay {
     let ts = now.timestamp();
     let tz = now.time_zone();
@@ -371,6 +387,14 @@ pub fn timer_display(id: &str, t: &Timer, now: &Zoned) -> TimerDisplay {
                 let s = n.duration_since(ts).as_secs().max(0) as u64;
                 let (v, u) = fmt_rem(s);
                 let hot = is_hot(Phase::Active, Some(s));
+                // N10b-R1-3: 5분 초과는 1분 단위(분 올림)로 표기해 0.5초 폴링마다 행이 매 초 재렌더되지 않게 한다.
+                let next_part = if s > 300 {
+                    let mins = s.div_ceil(60);
+                    let dur = model::fmt_secs(mins * 60).unwrap_or_else(|| "곧".into());
+                    format!("다음 발화까지 {dur} ({})", model::local(n, now))
+                } else {
+                    model::next_text(t, now)
+                };
                 TimerDisplay {
                     rem: Some(v),
                     unit: u,
@@ -378,7 +402,7 @@ pub fn timer_display(id: &str, t: &Timer, now: &Zoned) -> TimerDisplay {
                     hot,
                     needs_1s: s <= 300,
                     next_hms: fmt_hms(n),
-                    sub_line: format!("{id} · {sched} · {}", model::next_text(t, now)),
+                    sub_line: format!("{id} · {sched} · {next_part}"),
                     status_tab,
                     done: Done::No,
                 }
@@ -437,25 +461,37 @@ pub fn history_meta(e: &HistoryEntry) -> String {
     parts.join(" · ")
 }
 
-/// 표시 문자열을 일반 구간과 숨은 문자(`\u{XXXX}`) 구간으로 나눈다(UC-01/05/08 `.hid` 강조용).
-pub fn split_hidden_spans(s: &str) -> Vec<(String, bool)> {
-    let mut out = Vec::new();
-    let mut buf = String::new();
+/// `model::visible` 변환 결과와 숨은 문자(`\u{XXXX}`) 치환 구간의 UTF-8 바이트 범위를 함께 돌려준다.
+/// `StyledText::with_highlights`가 대량 div나 가로 넘침 없이 숨은 문자를 강조할 수 있게 한다(N10b-R1-1).
+pub fn visible_with_hidden_ranges(s: &str) -> (String, Vec<Range<usize>>) {
+    let mut out = String::with_capacity(s.len());
+    let mut ranges = Vec::new();
     for c in s.chars() {
         let vis = model::visible(&c.to_string());
         if vis.len() > c.len_utf8() && vis.starts_with("\\u{") {
-            if !buf.is_empty() {
-                out.push((std::mem::take(&mut buf), false));
-            }
-            out.push((vis, true));
+            let start = out.len();
+            out.push_str(&vis);
+            ranges.push(start..out.len());
         } else {
-            buf.push(c);
+            out.push(c);
         }
     }
-    if !buf.is_empty() {
-        out.push((buf, false));
-    }
-    out
+    (out, ranges)
+}
+
+/// N10b-R1-2: 폴링 시 와이드 완료 보드로 자동 진입할지 판정(순수 함수).
+/// 사용자가 Esc/닫기로 닫은 타이머는 다시 열지 않고, 새로 완료 전이됐을 때만 자동 진입한다.
+pub fn should_auto_open_finished(
+    selected: Option<&str>,
+    cur_done: Done,
+    prev_done: Done,
+    dismissed: Option<&str>,
+    compact: bool,
+) -> bool {
+    let Some(id) = selected else {
+        return false;
+    };
+    !compact && cur_done != Done::No && prev_done == Done::No && dismissed != Some(id)
 }
 
 #[cfg(test)]
@@ -682,12 +718,22 @@ mod tests {
         assert_eq!(d.unit, UNIT_MS);
         assert!(d.hot && d.needs_1s && d.status_tab == 1);
 
-        // 10분 남은 활성 타이머 → 시:분 + not hot + 1분 갱신.
+        // 10분 남은 활성 타이머 → 시:분 + not hot + 1분 갱신, 부제에도 초가 없어 1분간 시각 동일(N10b-R1-3).
         let t_far = make(Schedule::Interval { secs: 600 }, false);
         let d = timer_display("t2", &t_far, &now);
         assert_eq!(d.rem.as_deref(), Some("0:10"));
         assert_eq!(d.unit, UNIT_HM);
         assert!(!d.hot && !d.needs_1s);
+        assert!(
+            d.sub_line.contains("다음 발화까지 10분 ("),
+            "{}",
+            d.sub_line
+        );
+        let d_next_sec = timer_display("t2", &t_far, &(&now + SignedDuration::from_secs(1)));
+        assert!(
+            d.visually_eq(&d_next_sec),
+            "5분 초과 타이머는 1초 경과로 시각 표시가 바뀌지 않아야 함"
+        );
 
         // 재시도 대기 48초 → hot 아님(UC-15), 1초 갱신.
         let mut t_retry = make(Schedule::Interval { secs: 300 }, true);
@@ -717,16 +763,27 @@ mod tests {
     }
 
     #[test]
-    fn hidden_spans_split_and_sched_codes() {
-        let spans = split_hidden_spans("echo ok\u{200B}!");
-        assert_eq!(
-            spans,
-            vec![
-                ("echo ok".into(), false),
-                ("\\u{200B}".into(), true),
-                ("!".into(), false),
-            ]
-        );
+    fn hidden_ranges_handle_long_single_line_commands_and_sched_codes() {
+        let (vis, ranges) = visible_with_hidden_ranges("echo ok\u{200B}!");
+        assert_eq!(vis, "echo ok\\u{200B}!");
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(&vis[ranges[0].clone()], "\\u{200B}");
+
+        // N10b-R1-1: 개행 없는 2,000자·8,000자 장문 명령 + 숨은 문자 범위 정확성.
+        for n in [2_000usize, 8_000] {
+            let mut long = "a".repeat(n - 12);
+            long.push('\u{200B}');
+            long.push('\u{202E}');
+            long.push_str("END_MARKER");
+            assert_eq!(long.chars().count(), n);
+            let (v, rs) = visible_with_hidden_ranges(&long);
+            assert_eq!(v, model::visible(&long));
+            assert_eq!(rs.len(), 2);
+            assert_eq!(&v[rs[0].clone()], "\\u{200B}");
+            assert_eq!(&v[rs[1].clone()], "\\u{202E}");
+            assert!(v.ends_with("END_MARKER"));
+        }
+
         assert_eq!(
             sched_code("t1", &Schedule::Interval { secs: 600 }),
             "T1·10MIN"
@@ -735,5 +792,40 @@ mod tests {
             period_pair(&Schedule::Interval { secs: 600 }),
             ("주기", "EVERY MIN", "10".into())
         );
+    }
+
+    #[test]
+    fn finished_auto_open_respects_dismiss_and_transition() {
+        // 새로 완료로 전이될 때만 자동 진입(N10b-R1-2).
+        assert!(should_auto_open_finished(
+            Some("t6"),
+            Done::Completed,
+            Done::No,
+            None,
+            false
+        ));
+        // 이미 완료 상태이거나 Esc로 닫은 타이머는 폴링이 다시 열지 않는다.
+        assert!(!should_auto_open_finished(
+            Some("t6"),
+            Done::Completed,
+            Done::Completed,
+            None,
+            false
+        ));
+        assert!(!should_auto_open_finished(
+            Some("t6"),
+            Done::Completed,
+            Done::No,
+            Some("t6"),
+            false
+        ));
+        // 축소 창에서는 폴링으로 목록을 덮어쓰지 않는다.
+        assert!(!should_auto_open_finished(
+            Some("t6"),
+            Done::Completed,
+            Done::No,
+            None,
+            true
+        ));
     }
 }

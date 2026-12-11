@@ -31,7 +31,7 @@ use seal_timer::store::{CommandSpec, HistoryEntry, Store, Timer, Timers};
 
 use super::hud::debug_notify;
 use super::hud::fonts::{HudText, HudType};
-use super::hud::logic::COMPACT_WIDTH;
+use super::hud::logic::{COMPACT_WIDTH, should_auto_open_finished};
 use super::hud::parts::{HudButton, hazard};
 use super::hud::theme::{HudTheme, dim};
 use super::hud::views::{
@@ -95,6 +95,8 @@ pub struct Main {
     load_err: Option<String>,
     selected: Option<String>,
     view_mode: ViewMode,
+    dismissed_finished: Option<String>,
+    prev_done: BTreeMap<String, Done>,
     history: Vec<HistoryEntry>,
     have_gif: [bool; 6],
     compact: bool,
@@ -163,6 +165,8 @@ impl Main {
             load_err: None,
             selected: None,
             view_mode: ViewMode::Hud,
+            dismissed_finished: None,
+            prev_done: BTreeMap::new(),
             history: Vec::new(),
             have_gif: s.have_gif,
             compact,
@@ -207,7 +211,7 @@ impl Main {
         self.viewport_w = w;
         self.compact = compact;
         if !compact {
-            let det_w = (w - 436.0).max(640.0);
+            let det_w = (w - 436.0).max(624.0);
             self.detail.update(cx, |d, cx| d.set_width(det_w, cx));
         }
         if compact || mode_changed {
@@ -340,6 +344,7 @@ impl Main {
             }
         }
         if prev_sel != self.selected {
+            self.dismissed_finished = None;
             main_dirty = true;
         }
 
@@ -351,27 +356,51 @@ impl Main {
             self.history.clear();
         }
 
-        // 선택된 타이머가 방금 단발 완료로 바뀌었다면 와이드에서 완료 보드로 자동 진입(이력 보기 중 제외).
-        let mut replay_finished = false;
-        if self.view_mode == ViewMode::Hud
-            && !self.compact
-            && let Some(id) = self.selected.as_deref()
-            && let Some(t) = self.timers.get(id)
-            && model::done(t, &Zoned::now()) != Done::No
+        // 선택된 타이머가 방금 단발 완료로 바뀌었을 때만 와이드에서 완료 보드로 자동 진입한다(Esc로 닫은 뒤 0.5초 폴 재진입 방지, N10b-R1-2).
+        let now = Zoned::now();
+        let cur_done_map: BTreeMap<String, Done> = self
+            .timers
+            .iter()
+            .map(|(id, t)| (id.clone(), model::done(t, &now)))
+            .collect();
+        if let Some(ref dis_id) = self.dismissed_finished
+            && cur_done_map.get(dis_id).copied().unwrap_or(Done::No) == Done::No
         {
-            self.view_mode = ViewMode::Finished;
-            replay_finished = true;
-            main_dirty = true;
+            self.dismissed_finished = None;
+        }
+        let mut replay_finished = false;
+        if self.view_mode == ViewMode::Hud {
+            let cur_done = self
+                .selected
+                .as_deref()
+                .and_then(|id| cur_done_map.get(id).copied())
+                .unwrap_or(Done::No);
+            let prev_done = self
+                .selected
+                .as_deref()
+                .and_then(|id| self.prev_done.get(id).copied())
+                .unwrap_or(Done::No);
+            if should_auto_open_finished(
+                self.selected.as_deref(),
+                cur_done,
+                prev_done,
+                self.dismissed_finished.as_deref(),
+                self.compact,
+            ) {
+                self.view_mode = ViewMode::Finished;
+                replay_finished = true;
+                main_dirty = true;
+            }
         } else if self.view_mode == ViewMode::Finished
-            && self.selected.as_deref().is_none_or(|id| {
-                self.timers
-                    .get(id)
-                    .is_none_or(|t| model::done(t, &Zoned::now()) == Done::No)
-            })
+            && self
+                .selected
+                .as_deref()
+                .is_none_or(|id| cur_done_map.get(id).copied().unwrap_or(Done::No) == Done::No)
         {
             self.view_mode = ViewMode::Hud;
             main_dirty = true;
         }
+        self.prev_done = cur_done_map;
 
         // 행 Entity 맵 동기화(제거된 id 삭제, 새 id 생성, 기존 id 갱신).
         self.rows.retain(|k, _| self.timers.contains_key(k));
@@ -426,7 +455,7 @@ impl Main {
             .selected
             .as_ref()
             .and_then(|id| self.timers.get(id).map(|t| (id.clone(), t.clone())));
-        let det_w = (vw - 436.0).max(640.0);
+        let det_w = (vw - 436.0).max(624.0);
         self.detail.update(cx, |d, cx| {
             d.set_width(det_w, cx);
             d.sync_timer(sel_pair, cx);
@@ -495,6 +524,7 @@ impl Main {
         let same = self.selected.as_deref() == Some(id.as_str());
 
         self.selected = Some(id.clone());
+        self.dismissed_finished = None;
         let mut replay = false;
         if self.view_mode == ViewMode::History {
             // 이력 보기 중 다른 행을 고르면 그 타이머의 이력을 즉시 로드한다.
@@ -516,7 +546,11 @@ impl Main {
             debug_notify::inc_main();
             cx.notify();
         }
-        if focus_row {
+        // 축소 창에서 완료 보드가 목록을 대체할 때는 언마운트된 행이 아니라 뒤로 버튼으로 포커스를 옮긴다(N10b-R1-2).
+        if self.compact && self.view_mode == ViewMode::Finished {
+            let fh = self.finished.read(cx).back_focus().clone();
+            fh.focus(window, cx);
+        } else if focus_row {
             if let Some(row) = self.rows.get(&id) {
                 let fh = row.read(cx).focus_handle().clone();
                 fh.focus(window, cx);
@@ -558,6 +592,9 @@ impl Main {
             }
             MainAction::CloseSubView => {
                 if self.view_mode != ViewMode::Hud {
+                    if self.view_mode == ViewMode::Finished {
+                        self.dismissed_finished = self.selected.clone();
+                    }
                     self.view_mode = ViewMode::Hud;
                     self.history.clear();
                     self.sync_children(false, cx);
@@ -571,6 +608,7 @@ impl Main {
 
     fn default_mode_for(&self, id: &str) -> ViewMode {
         if !self.compact
+            && self.dismissed_finished.as_deref() != Some(id)
             && self
                 .timers
                 .get(id)
@@ -613,9 +651,13 @@ impl Main {
             NavKey::Escape => {
                 if self.view_mode != ViewMode::Hud {
                     cx.stop_propagation();
+                    if self.view_mode == ViewMode::Finished {
+                        self.dismissed_finished = self.selected.clone();
+                    }
                     self.view_mode = ViewMode::Hud;
                     self.history.clear();
                     self.sync_children(false, cx);
+                    self.root_focus.focus(window, cx);
                     debug_notify::inc_main();
                     cx.notify();
                 }
@@ -1112,7 +1154,7 @@ impl Render for Main {
                         .h_full()
                         .child(self.render_list_box(&t)),
                 )
-                .child(div().flex_1().min_w(px(640.)).h_full().child(right))
+                .child(div().flex_1().min_w(px(624.)).h_full().child(right))
                 .into_any_element()
         };
 
