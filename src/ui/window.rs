@@ -42,7 +42,8 @@ use super::hud::logic::{
     ALERT_H, ALERT_W, BANNER_H, BANNER_SLOT_GAP, BANNER_TOP_OFFSET, BANNER_W, BannerSlotTable,
     COMPACT_HEADER_WIDTH, COMPACT_WIDTH, CloseOutcome, MAIN_H, MAIN_W, MAX_BANNER_SLOTS, MINIBAR_H,
     MINIBAR_TOP_OFFSET, MINIBAR_W, clear_done_counts, resolve_close_action,
-    resolve_notify_dispatch, should_auto_open_finished, window_live_gate,
+    resolve_notify_dispatch, should_auto_open_finished, sort_finished_recent_first,
+    window_live_gate,
 };
 use super::hud::overlays::{BannerView, EdgeGlowView, MiniBarView};
 use super::hud::parts::{
@@ -621,6 +622,8 @@ impl Main {
                     Done::No => {}
                 }
             }
+            sort_finished_recent_first(&mut completed);
+            sort_finished_recent_first(&mut missed);
             let sel = self.selected.clone().unwrap_or_default();
             self.finished.update(cx, |f, cx| {
                 f.sync(
@@ -2087,7 +2090,8 @@ fn configure_banner_window(window: &Window) {
 }
 
 /// macOS: GPUI가 `WindowKind::PopUp`을 `NSPanel`(`hidesOnDeactivate`·`canHide` 기본 YES)로 만들므로
-/// 다른 앱 사용 중이거나 `cx.hide()`(NSApp.hide)로 숨긴 동안에도 배너·글로우가 보이게 두 값을 끈다(`N12C-R1-3`).
+/// 다른 앱 사용 중이거나 `cx.hide()`(NSApp.hide)로 숨긴 동안에도 미니 바·배너·글로우가 보이게 두 값을 끄고
+/// `orderFrontRegardless()`로 비활성 상태에서도 명시적으로 화면에 올린다(`N12C-R1-3`, `N13B-R1-1`).
 #[cfg(target_os = "macos")]
 fn with_ns_window(window: &Window, f: impl FnOnce(&objc2_app_kit::NSWindow)) {
     use objc2_app_kit::NSView;
@@ -2100,6 +2104,7 @@ fn with_ns_window(window: &Window, f: impl FnOnce(&objc2_app_kit::NSWindow)) {
             ns_window.setHidesOnDeactivate(false);
             ns_window.setCanHide(false);
             f(&ns_window);
+            ns_window.orderFrontRegardless();
         }
     }
 }

@@ -1021,6 +1021,34 @@ pub fn clear_done_counts(completed: &[(String, Timer)]) -> ClearDoneCounts {
     }
 }
 
+/// 동일 시각 동률 시 `t10`이 `t2`보다 최근(앞)으로 오도록 결정적 전순서 키를 만든다(`N13B-R1-3`).
+fn finished_id_sort_key(id: &str) -> (u8, u64, &str) {
+    if let Some(num) = id
+        .strip_prefix('t')
+        .or_else(|| id.strip_prefix('T'))
+        .and_then(|rest| {
+            (!rest.is_empty())
+                .then(|| rest.parse::<u64>().ok())
+                .flatten()
+        })
+    {
+        (1, num, id)
+    } else {
+        (0, 0, id)
+    }
+}
+
+/// N13B-R1-3: 완료/놓침 목록을 완료·예정 시각(`last_due.unwrap_or(created_at)`) 내림차순(최근 순)으로 정렬한다.
+/// 시각이 같으면 숫자 안전 ID 내림차순(`t10` > `t2`, 비숫자 ID는 사전 내림차순)으로 결정적 동률 처리한다.
+pub fn sort_finished_recent_first(items: &mut [(String, Timer)]) {
+    items.sort_by(|(a_id, a_t), (b_id, b_t)| {
+        let a_ts = a_t.last_due.unwrap_or(a_t.created_at);
+        let b_ts = b_t.last_due.unwrap_or(b_t.created_at);
+        b_ts.cmp(&a_ts)
+            .then_with(|| finished_id_sort_key(b_id).cmp(&finished_id_sort_key(a_id)))
+    });
+}
+
 /// 완료/놓침 행의 7세그 시각 표기(`HH:MM`).
 pub fn finished_hhmm(t: &Timer, now: &Zoned) -> String {
     let tz = now.time_zone();
@@ -2437,5 +2465,49 @@ mod tests {
                 quit_app: true
             }
         );
+    }
+
+    #[test]
+    fn sort_finished_recent_first_orders_descending_with_numeric_safe_tiebreak() {
+        use jiff::SignedDuration;
+        use seal_timer::model::TimerState;
+
+        let base = Timestamp::now();
+        let mk = |created_off_s: i64, last_due_off_s: Option<i64>| Timer {
+            title: "완료".into(),
+            schedule: Schedule::Countdown { secs: 5 },
+            state: TimerState::new(None),
+            command: None,
+            created_at: base + SignedDuration::from_secs(created_off_s),
+            last_due: last_due_off_s.map(|s| base + SignedDuration::from_secs(s)),
+            retry_at: None,
+            approved_at: None,
+            notify: Default::default(),
+        };
+
+        // 1) 서로 다른 완료/생성 시각: 최신(가장 큰 시각)이 맨 앞.
+        let mut items = vec![
+            ("t6".into(), mk(0, Some(10))),
+            ("t7".into(), mk(5, Some(20))),
+            ("t8".into(), mk(10, Some(30))),
+            // last_due가 None이면 created_at 기준(25s -> t8과 t7 사이).
+            ("t9".into(), mk(25, None)),
+        ];
+        sort_finished_recent_first(&mut items);
+        let ids: Vec<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["t8", "t9", "t7", "t6"]);
+
+        // 2) 동일 시각 동률: 숫자 안전 ID 내림차순(t10 > t9 > t2 > t1 > 비숫자 내림차순).
+        let mut tied = vec![
+            ("t1".into(), mk(0, Some(50))),
+            ("t10".into(), mk(0, Some(50))),
+            ("t2".into(), mk(0, Some(50))),
+            ("t9".into(), mk(0, Some(50))),
+            ("alpha".into(), mk(0, Some(50))),
+            ("zeta".into(), mk(0, Some(50))),
+        ];
+        sort_finished_recent_first(&mut tied);
+        let tied_ids: Vec<&str> = tied.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(tied_ids, vec!["t10", "t9", "t2", "t1", "zeta", "alpha"]);
     }
 }

@@ -2724,94 +2724,145 @@ impl Render for FinishedView {
                             .pr(px(12.))
                             .py(px(10.))
                             .flex()
-                            .items_center()
+                            .items_stretch()
                             .gap(px(10.))
-                            .child(hazard(6.0, 12.0, t.amber).w(px(12.)).h(px(48.)).flex_none())
+                            .child(hazard(6.0, 12.0, t.amber).w(px(12.)).flex_none())
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(3.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_baseline()
-                                            .gap(px(8.))
-                                            .child(
-                                                div()
-                                                    .text_color(t.amber)
-                                                    .hud_type(HudType::Slot)
-                                                    .child(id.to_ascii_uppercase()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_color(t.ink)
-                                                    .hud_type(HudType::Sub)
-                                                    .child(tm.title.clone()),
-                                            ),
-                                    )
+                                    .gap(px(6.))
+                                    // 1행: 슬롯 ID + 제목 + MISSED 스탬프 + 다시 실행/확인 버튼
                                     .child(
                                         div()
                                             .w_full()
-                                            .truncate()
-                                            .text_color(t.ink_soft)
-                                            .hud_type(HudType::Micro)
-                                            .child(format!(
-                                                "예약 {sched_hhmm} · {reason} · {elapsed}"
-                                            )),
-                                    ),
-                            )
-                            // 빨강 박스 MISSED 스탬프
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .px(px(8.))
-                                    .py(px(2.))
-                                    .border_2()
-                                    .border_color(t.danger)
-                                    .rounded(px(dim::RADIUS))
-                                    .text_color(t.danger)
-                                    .hud_type(HudType::Stamp)
-                                    .child("MISSED"),
-                            )
-                            // 1클릭 다시 실행 RERUN(주 민트 바, reuse_finished == false면 숨김)
-                            .when(plan.show_missed_rerun, |d| {
-                                d.child(
-                                    HudButton::new(
-                                        format!("missed-rerun-{id}"),
-                                        "다시 실행",
-                                        "RERUN",
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_baseline()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .whitespace_nowrap()
+                                                            .text_color(t.amber)
+                                                            .hud_type(HudType::Slot)
+                                                            .child(id.to_ascii_uppercase()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_color(t.ink)
+                                                            .hud_type(HudType::Sub)
+                                                            .child(tm.title.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.))
+                                                    // 빨강 박스 MISSED 스탬프
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .px(px(8.))
+                                                            .py(px(2.))
+                                                            .border_2()
+                                                            .border_color(t.danger)
+                                                            .rounded(px(dim::RADIUS))
+                                                            .text_color(t.danger)
+                                                            .hud_type(HudType::Stamp)
+                                                            .child("MISSED"),
+                                                    )
+                                                    // 1클릭 다시 실행 RERUN(주 민트 바, reuse_finished == false면 숨김)
+                                                    .when(plan.show_missed_rerun, |d| {
+                                                        d.child(
+                                                            HudButton::new(
+                                                                format!("missed-rerun-{id}"),
+                                                                "다시 실행",
+                                                                "RERUN",
+                                                            )
+                                                            .small()
+                                                            .go()
+                                                            .theme(t)
+                                                            .accessibility_id(format!(
+                                                                "missed-rerun-{id}"
+                                                            ))
+                                                            .on_click(move |_, w, cx| {
+                                                                cx.stop_propagation();
+                                                                cb_rerun(
+                                                                    MainAction::Reuse(
+                                                                        id_rerun.clone(),
+                                                                    ),
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        )
+                                                    })
+                                                    // 확인 DISMISS
+                                                    .child(
+                                                        HudButton::new(
+                                                            format!("missed-dismiss-{id}"),
+                                                            "확인",
+                                                            "DISMISS",
+                                                        )
+                                                        .small()
+                                                        .theme(t)
+                                                        .accessibility_id(format!(
+                                                            "missed-dismiss-{id}"
+                                                        ))
+                                                        .on_click(move |_, w, cx| {
+                                                            cx.stop_propagation();
+                                                            cb_dismiss(
+                                                                MainAction::DismissMissed(
+                                                                    id_dismiss.clone(),
+                                                                ),
+                                                                w,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    ),
+                                            ),
                                     )
-                                    .small()
-                                    .go()
-                                    .theme(t)
-                                    .accessibility_id(format!("missed-rerun-{id}"))
-                                    .on_click(
-                                        move |_, w, cx| {
-                                            cx.stop_propagation();
-                                            cb_rerun(MainAction::Reuse(id_rerun.clone()), w, cx);
-                                        },
+                                    // 2행: 전체 폭 트리아지 텔레메트리(예약 시각·원인·상대 경과 시간, 말줄임 절단 없음)
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_x(px(10.))
+                                            .gap_y(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_color(t.ink_soft)
+                                                    .hud_type(HudType::Micro)
+                                                    .child(format!("예약 {sched_hhmm} · {reason}")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .whitespace_nowrap()
+                                                    .text_color(t.amber)
+                                                    .hud_type(HudType::Micro)
+                                                    .child(elapsed),
+                                            ),
                                     ),
-                                )
-                            })
-                            // 확인 DISMISS
-                            .child(
-                                HudButton::new(format!("missed-dismiss-{id}"), "확인", "DISMISS")
-                                    .small()
-                                    .theme(t)
-                                    .accessibility_id(format!("missed-dismiss-{id}"))
-                                    .on_click(move |_, w, cx| {
-                                        cx.stop_propagation();
-                                        cb_dismiss(
-                                            MainAction::DismissMissed(id_dismiss.clone()),
-                                            w,
-                                            cx,
-                                        );
-                                    }),
                             ),
                     )
                     .into_any_element()
@@ -2949,7 +3000,7 @@ impl Render for FinishedView {
                     "완료"
                 };
                 format!(
-                    "{} {} · {} {} · Esc로 HUD 복귀",
+                    "{} {} · {} {}",
                     id.to_ascii_uppercase(),
                     tm.title,
                     hhmm,
@@ -3070,7 +3121,7 @@ impl Render for FinishedView {
                                     div()
                                         .id("missed-triage-stack")
                                         .w_full()
-                                        .max_h(px(164.))
+                                        .max_h(px(176.))
                                         .child(
                                             div()
                                                 .w_full()
