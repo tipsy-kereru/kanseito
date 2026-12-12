@@ -1,7 +1,7 @@
 # seal-timer
 
 개인 로컬 데스크톱 타이머/알람. 발화 시 알림, 선택적으로 임의 명령 실행. CLI와 MCP(stdio)로 조작한다.
-배포·원격 없음. 데이터 폴더는 `%USERPROFILE%\.seal-timer\`(`SEAL_TIMER_HOME`으로 변경).
+개인용 비공개 저장소(GitHub Actions Windows·macOS 빌드). 데이터 폴더는 `%USERPROFILE%\.seal-timer\`(`SEAL_TIMER_HOME`으로 변경).
 
 ## CLI
 
@@ -67,8 +67,7 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 
 ## CI 빌드 (GitHub Actions)
 
-`.github/workflows/build.yml`은 `main` push·`v*` 태그·`main` 대상 PR·수동 실행에서 돈다. 이 저장소에는 아직
-remote가 없으므로 사용자가 GitHub 저장소를 만들고 push하기 전에는 실행되지 않는다.
+`.github/workflows/build.yml`은 `main` push·`v*` 태그·`main` 대상 PR·수동 실행에서 돈다.
 
 | 잡 | 러너 / 타깃 | 검사 | 아티팩트 |
 |---|---|---|---|
