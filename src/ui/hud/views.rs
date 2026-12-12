@@ -3183,7 +3183,7 @@ impl Render for FinishedView {
                                                 div()
                                                     .text_color(t.ink_soft)
                                                     .hud_type(HudType::EnMicro)
-                                                    .child(tr::newest()),
+                                                    .child(mixed(tr::newest(), HudType::EnMicro)),
                                             ),
                                     )
                                     .when(plan.show_clear_done, |d| {

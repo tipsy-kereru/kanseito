@@ -60,6 +60,7 @@ catalog! {
     example_cli: ["seal-timer add --title \"물 마시기\" --every 20m", "seal-timer add --title \"水分補給\" --every 20m", "seal-timer add --title \"喝水\" --every 20m", "seal-timer add --title \"Drink water\" --every 20m"];
     read_failed: ["저장소를 읽지 못함", "読込失敗", "读取失败", "STORE READ FAILED"];
     retry_read: ["목록은 마지막으로 읽은 상태입니다. 0.5초마다 다시 읽습니다.", "最終読込時の一覧です。0.5秒ごとに再試行します。", "显示上次读取的列表。每 0.5 秒重试。", "Showing the last known list. Retrying every 0.5 s."];
+    #[cfg(any(windows, target_os = "macos", test))]
     open: ["열기", "開く", "打开", "Open"];
     tray_failed(failed): ["seal-timer · 실패 정지 {failed}", "seal-timer · 異常停止 {failed}", "seal-timer · 异常 {failed}", "seal-timer · FAILED {failed}"];
     tray_pending(pending): ["seal-timer · 승인 대기 {pending}", "seal-timer · 承認待ち {pending}", "seal-timer · 待批 {pending}", "seal-timer · PENDING {pending}"];
@@ -151,7 +152,7 @@ catalog! {
     clear_chip: ["놓침 0", "未実行 0 · 全件正常", "错失 0 · 全数正常", "0 MISSED · ALL CLEAR"];
     done_count(n): ["완료 {n}", "完了 {n}", "完成 {n}", "DONE {n}"];
     no_missed: ["놓친 타이머가 없습니다 — 전체 높이를 완료 기록에 사용합니다", "未実行なし — 全域に完了記録を表示", "无错失计时器 — 全区显示完成记录", "No missed timers — showing the full completion log"];
-    newest: ["DONE · 최근 순", "DONE · 新着順", "DONE · 最新在前", "DONE · NEWEST FIRST"];
+    newest: ["DONE · 최근 순", "DONE · 新着順", "DONE · 最新在前", "NEWEST FIRST"];
     no_completed: ["완료된 단발 타이머가 없습니다.", "完了した単発計時器はありません。", "没有已完成的单次计时器。", "No completed one-shots."];
     scheduled(time,reason): ["예약 {time} · {reason}", "設定 {time} · {reason}", "预定 {time} · {reason}", "Scheduled {time} · {reason}"];
     approval_late: ["승인 중 회차 지남 APPROVAL LATE", "承認時刻超過 APPROVAL LATE", "审批逾时 APPROVAL LATE", "APPROVAL LATE"];
@@ -446,7 +447,9 @@ catalog! {
     empty_hint: ["위 \"추가…\"로 카운트다운·반복·알람을 만들거나, 에이전트·터미널에서 CLI로 만드세요. 명령이 달린 타이머는 이 창에서 승인해야 실행됩니다. 알림 전용 타이머는 설정된 채널(OS 알림·앱 팝업·배너·테두리 빛)로 바로 발화합니다.", "上の「追加…」またはCLIで計時器を登録します。命令はこの画面で承認するまで実行されません。通知専用の場合は設定した方法で通知します。", "通过上方的“新增…”或 CLI 登记计时器。命令须在本窗口批准后才能执行。仅通知的计时器按设定方式通知。", "Use Add or the CLI to create a countdown, interval or alarm. Commands require approval here. Notify-only timers use the configured channels."];
     approve_hint: ["승인하면 바로 활성이 되어 다음 회차부터 실행됩니다. 일시정지였던 타이머도 풀립니다. 이 창을 연 뒤 명령이 바뀌면 승인은 실패합니다.", "承認すると停止を解除し、次回から実行します。この画面を開いた後に命令が変わると承認は失敗します。", "批准后将恢复运行，从下次开始执行。打开窗口后若命令有变，批准将失败。", "Approval activates the timer, even if paused. It runs at the next slot. A command change after opening blocks approval."];
     approve_all: ["승인은 명령·위치·제한시간 전체에 적용됩니다. 승인하면 바로 활성이 되어 다음 회차부터 실행됩니다(일시정지 해제). 이 창을 연 뒤 명령이 바뀌면 승인은 실패합니다.", "承認の対象は命令・場所・制限時間です。停止を解除し、次回から実行します。この画面を開いた後に命令が変わると承認は失敗します。", "批准涵盖命令、目录和超时。批准后恢复运行，从下次开始执行。打开窗口后若命令有变，批准将失败。", "Approval covers command, folder and timeout. It activates the timer, even if paused, for the next slot. A command change after opening blocks approval."];
+    #[cfg(any(windows, target_os = "macos", test))]
     tray_settings: ["설정…", "設定…", "设定…", "Settings…"];
+    #[cfg(any(windows, target_os = "macos", test))]
     tray_quit: ["종료", "終了", "退出", "Quit"];
     minute_short: ["분", "分", "分", "MIN"];
     second_short: ["초", "秒", "秒", "SEC"];
@@ -812,6 +815,7 @@ mod tests {
             if language == En {
                 assert_eq!(save(), "SAVE");
                 assert_eq!(close(), "CLOSE");
+                assert_eq!((done(), newest()), ("DONE", "NEWEST FIRST"));
                 assert_eq!(edit_timer("COMMAND", "T1"), "EDIT COMMAND · T1");
             }
         }

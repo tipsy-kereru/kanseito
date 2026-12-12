@@ -2886,14 +2886,13 @@ fn open_popup(ctx: &Ctx, notice: Notice, cx: &mut App) {
 
 /// shortcut: 발신자 AUMID는 notify-rust 기본값(Windows PowerShell). seal-timer AUMID는 시작 메뉴 바로가기나
 /// HKCU 등록이 있어야 토스트가 표시되는데, 이는 전역 설정 변경이라 사용자 승인 후(N7 자동시작과 함께) 한다.
-pub fn toast(summary: &str, body: &str) {
-    let r = notify_rust::Notification::new()
+fn toast(summary: &str, body: &str) -> Result<(), String> {
+    notify_rust::Notification::new()
         .summary(summary)
         .body(body)
-        .show();
-    if let Err(e) = r {
-        eprintln!("{}", tr::toast_error(e));
-    }
+        .show()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]
@@ -3129,8 +3128,8 @@ pub fn run(
         if !hidden {
             cx.activate(true);
         }
-        if auto_toast {
-            toast("seal-timer", tr::toast_check());
+        if auto_toast && let Err(e) = toast("seal-timer", tr::toast_check()) {
+            eprintln!("{}", tr::toast_error(e));
         }
         let tray_for_notice = tray.clone();
         let notice_ctx = ctx.clone();
@@ -3157,11 +3156,13 @@ pub fn run(
                     if dispatch.os_toast {
                         let title = n.title.clone();
                         let body = tr::notice_body(&n);
-                        let language = tr::lang();
-                        std::thread::spawn(move || {
-                            tr::activate(language);
-                            toast(&title, body)
-                        });
+                        let delivery = cx.background_spawn(async move { toast(&title, body) });
+                        cx.spawn(async move |_| {
+                            if let Err(e) = delivery.await {
+                                eprintln!("{}", tr::toast_error(e));
+                            }
+                        })
+                        .detach();
                     }
                     if dispatch.banner {
                         open_banner(&notice_ctx, n.clone(), &banner_slots, cx);
@@ -3205,14 +3206,14 @@ pub fn run(
                 let loaded_bg = cx
                     .background_spawn(async move {
                         let timers = store_read.list(Timestamp::now()).ok()?;
-                        let tray = compute_tray_state(&timers, &Zoned::now());
                         let loaded_cfg = settings::load(store_read.dir());
-                        Some((timers, tray, loaded_cfg))
+                        Some((timers, loaded_cfg))
                     })
                     .await;
-                if let Some((timers, (state, tip), loaded_cfg)) = loaded_bg {
+                if let Some((timers, loaded_cfg)) = loaded_bg {
                     cx.update(|cx| {
                         if let Some(t) = tray_for_mtime.borrow_mut().as_mut() {
+                            let (state, tip) = compute_tray_state(&timers, &Zoned::now());
                             t.update(state, &tip);
                         }
                         let auto_popup = if loaded_cfg.error.is_none() {

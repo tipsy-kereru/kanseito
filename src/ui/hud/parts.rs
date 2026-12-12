@@ -1882,7 +1882,7 @@ impl RenderOnce for HudNotice {
             .text_color(t.ink_soft)
             .hover(move |s| s.text_color(t.ink))
             .hud_type(HudType::EnMicro)
-            .child(tr::close());
+            .child(mixed(tr::close(), HudType::EnMicro));
         if let Some(f) = self.on_close {
             close_btn = close_btn.on_click(move |e, w, cx| f(e, w, cx));
         }

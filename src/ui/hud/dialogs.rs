@@ -3035,7 +3035,12 @@ impl Render for ApprovalPopupView {
                                         .hud_type(HudType::Caption)
                                         .child(heading),
                                 )
-                                .child(div().text_color(t.ink).hud_type(HudType::Note).child(msg)),
+                                .child(
+                                    div()
+                                        .text_color(t.ink)
+                                        .hud_type(HudType::Note)
+                                        .child(mixed(msg, HudType::Note)),
+                                ),
                         )
                 });
 

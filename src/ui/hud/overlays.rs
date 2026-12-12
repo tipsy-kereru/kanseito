@@ -673,7 +673,7 @@ impl MiniBarView {
                                     .text_color(if snap.is_hot { t.danger } else { t.ink_soft })
                                     .hud_type(HudType::EnMed)
                                     .whitespace_nowrap()
-                                    .child(snap.slot_tag.clone()),
+                                    .child(mixed(snap.slot_tag.clone(), HudType::EnMed)),
                             )
                             // 제목(단일 줄 말줄임)
                             .child(

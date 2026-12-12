@@ -336,6 +336,28 @@ mod tests {
     }
 
     #[test]
+    fn tray_snapshot_uses_foreground_language_at_delivery() {
+        use tr::UiLang::*;
+
+        let timers = std::thread::spawn(|| {
+            let mut map = Timers::new();
+            map.insert("t1".into(), mk_timer(Phase::Active));
+            map
+        })
+        .join()
+        .unwrap();
+        let now = Zoned::now();
+        for (lang, label) in [(Ja, "作動中"), (Zh, "运行中"), (En, "ACTIVE"), (Ko, "활성")]
+        {
+            tr::activate(lang);
+            assert_eq!(
+                compute_tray_state(&timers, &now),
+                (TrayState::Normal, format!("seal-timer · {label} 1"))
+            );
+        }
+    }
+
+    #[test]
     fn changing_locale_relabels_the_same_tray_counts() {
         let now = Zoned::now();
         for (language, _, _) in tr::LANGUAGES {

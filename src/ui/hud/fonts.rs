@@ -550,6 +550,36 @@ mod tests {
     }
 
     #[test]
+    fn localized_narrow_labels_use_bundled_cjk_runs() {
+        use crate::ui::hud::logic::minibar_slot_tag;
+        use seal_timer::schedule::Schedule;
+
+        for (lang, family) in [
+            (UiLang::Ko, SANS),
+            (UiLang::Ja, JP_SANS),
+            (UiLang::Zh, SC_SANS),
+        ] {
+            tr::activate(lang);
+            let tag = minibar_slot_tag("t1", &Schedule::Countdown { secs: 60 });
+            for (text, ty) in [
+                (tag.as_str(), HudType::EnMed),
+                (tr::close(), HudType::EnMicro),
+                (tr::newest(), HudType::EnMicro),
+            ] {
+                let runs = overrides(text, ty.spec().family, tr::lang());
+                assert!(
+                    runs.iter().any(|(range, font)| {
+                        font.as_ref() == family
+                            && text[range.clone()].chars().any(char::is_alphabetic)
+                    }),
+                    "{lang:?} {text}: {runs:?}"
+                );
+            }
+        }
+        tr::activate(UiLang::Ko);
+    }
+
+    #[test]
     fn catalog_is_covered_without_platform_fonts() {
         use std::collections::{HashMap, HashSet};
         let mut faces = HashMap::new();
