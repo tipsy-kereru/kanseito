@@ -448,22 +448,35 @@ impl SharedApprovalPopup {
                         view: v.clone(),
                     };
                     let ctrl_close = ctrl_build.clone();
+                    let view_close = v.clone();
                     window.on_window_should_close(cx, move |_w, cx| {
-                        let has_next = {
+                        let (cur_id, cur_hash, was_err) = {
+                            let view = view_close.read(cx);
+                            let (id, hash) = view.item_key();
+                            (id.to_string(), hash.to_string(), view.has_error_banner())
+                        };
+                        let should_reopen = {
                             let mut inner = ctrl_close.inner.borrow_mut();
                             if matches!(&inner.slot, ApprovalPopupSlot::Open { window: h, .. } if *h == wh)
                             {
                                 inner.slot = ApprovalPopupSlot::Closed;
-                                inner.tracker.advance_after_action().is_some()
+                                inner.tracker.advance_if_active(&cur_id, &cur_hash).is_some()
+                                    || was_err
                             } else {
                                 false
                             }
                         };
-                        if has_next {
+                        if should_reopen {
                             let ctrl_reopen = ctrl_close.clone();
                             cx.defer(move |cx| {
                                 if let Ok(timers) = ctrl_reopen.store.list(Timestamp::now()) {
-                                    ctrl_reopen.reconcile(&timers, cx);
+                                    if was_err {
+                                        let auto_popup =
+                                            ctrl_reopen.settings.borrow().auto_approval_popup;
+                                        ctrl_reopen.sync_from_timers(&timers, auto_popup, cx);
+                                    } else {
+                                        ctrl_reopen.reconcile(&timers, cx);
+                                    }
                                 }
                             });
                         }
@@ -506,7 +519,7 @@ impl SharedApprovalPopup {
                     Ok(t) if t.state.approved.as_ref() == Some(&item.snapshot.hash) => {
                         refresh_tray_from_store(&self.store, &self.tray);
                         self.notify_main_reload(cx);
-                        self.advance_or_close(false, window, cx);
+                        self.advance_or_close(&item.id, &item.snapshot.hash.0, false, window, cx);
                     }
                     // F12: 팝업을 연 뒤 디스크의 명령·cwd·타임아웃이 변조됨 — 절대 승인하지 않고 인라인 오류 표시.
                     Ok(_) => {
@@ -540,7 +553,7 @@ impl SharedApprovalPopup {
                     Ok(_) => {
                         refresh_tray_from_store(&self.store, &self.tray);
                         self.notify_main_reload(cx);
-                        self.advance_or_close(false, window, cx);
+                        self.advance_or_close(&item.id, &item.snapshot.hash.0, false, window, cx);
                     }
                     Err(e) => {
                         if let Some(v) = view_opt {
@@ -559,17 +572,24 @@ impl SharedApprovalPopup {
                 let was_err = view_opt
                     .as_ref()
                     .is_some_and(|v| v.read(cx).has_error_banner());
-                self.advance_or_close(was_err, window, cx);
+                self.advance_or_close(&item.id, &item.snapshot.hash.0, was_err, window, cx);
             }
         }
     }
 
-    fn advance_or_close(&self, resync_new: bool, window: &mut Window, cx: &mut App) {
+    fn advance_or_close(
+        &self,
+        item_id: &str,
+        item_hash: &str,
+        resync_new: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let fresh_timers = self.store.list(Timestamp::now()).unwrap_or_default();
         let auto_popup = self.settings.borrow().auto_approval_popup;
         let (next_active, queue_len, view_opt) = {
             let mut inner = self.inner.borrow_mut();
-            let _ = inner.tracker.advance_after_action();
+            let _ = inner.tracker.advance_if_active(item_id, item_hash);
             if resync_new {
                 inner.tracker.sync_timers(&fresh_timers, auto_popup);
             } else {
