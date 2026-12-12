@@ -6,6 +6,14 @@ OFL-*.txt는 원문 그대로이고 줄 끝 공백·CRLF만 정리했다(원본 
 [sources]
 NotoSerifKR[wght].ttf	23795420	sha256=11f8d5de6f1b79195efba3828aaa2ec95c1178f5ae976fb23c8d53250a9938f3	https://raw.githubusercontent.com/google/fonts/0971bed9ebd93c249db44ee5a31ec097da47fe24/ofl/notoserifkr/NotoSerifKR%5Bwght%5D.ttf
 notoserifkr-OFL.txt	4350	sha256=5e0da210fb04058a8c0087985d2d456b931c2579811a49655721d3cf0c36b6d6	https://raw.githubusercontent.com/google/fonts/0971bed9ebd93c249db44ee5a31ec097da47fe24/ofl/notoserifkr/OFL.txt
+NotoSerifJP[wght].ttf	13574352	sha256=2fd527ba12b6a44ec30d796d633360da0aeba6c5d4af1304ce12bb4dc15a7dfc	https://raw.githubusercontent.com/google/fonts/0971bed9ebd93c249db44ee5a31ec097da47fe24/ofl/notoserifjp/NotoSerifJP%5Bwght%5D.ttf
+NotoSansJP[wght].ttf	9589900	sha256=c2f3b4d463500a2ddcd3849cded1fceeb9fd6d1c32e6cbecd568453ba50fc68f	https://raw.githubusercontent.com/google/fonts/0971bed9ebd93c249db44ee5a31ec097da47fe24/ofl/notosansjp/NotoSansJP%5Bwght%5D.ttf
+NotoSerifSC[wght].ttf	25125512	sha256=050080d9255a86808f2945bffac582b31ef32bc36411ce29563b4961670c66f9	https://raw.githubusercontent.com/google/fonts/0971bed9ebd93c249db44ee5a31ec097da47fe24/ofl/notoserifsc/NotoSerifSC%5Bwght%5D.ttf
+NotoSansSC[wght].ttf	17772300	sha256=a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da	https://raw.githubusercontent.com/google/fonts/0971bed9ebd93c249db44ee5a31ec097da47fe24/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf
+notoserifjp-OFL.txt	4350	sha256=5e0da210fb04058a8c0087985d2d456b931c2579811a49655721d3cf0c36b6d6	https://raw.githubusercontent.com/google/fonts/0971bed9ebd93c249db44ee5a31ec097da47fe24/ofl/notoserifjp/OFL.txt
+notoserifsc-OFL.txt	4350	sha256=5e0da210fb04058a8c0087985d2d456b931c2579811a49655721d3cf0c36b6d6	https://raw.githubusercontent.com/google/fonts/0971bed9ebd93c249db44ee5a31ec097da47fe24/ofl/notoserifsc/OFL.txt
+notosansjp-OFL.txt	4388	sha256=1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9	https://raw.githubusercontent.com/google/fonts/0971bed9ebd93c249db44ee5a31ec097da47fe24/ofl/notosansjp/OFL.txt
+notosanssc-OFL.txt	4388	sha256=1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9	https://raw.githubusercontent.com/google/fonts/0971bed9ebd93c249db44ee5a31ec097da47fe24/ofl/notosanssc/OFL.txt
 IBMPlexSansKR-Regular.ttf	2797100	sha256=53750379270312368cf7641901f43a98dd892e3d9d5798cf25cdc245c85c71c0	https://raw.githubusercontent.com/google/fonts/0971bed9ebd93c249db44ee5a31ec097da47fe24/ofl/ibmplexsanskr/IBMPlexSansKR-Regular.ttf
 IBMPlexSansKR-Medium.ttf	2866736	sha256=4a7130f56ce50bf10f9d383f624e50bad2c80bebc63e51f4269ece2c7d919166	https://raw.githubusercontent.com/google/fonts/0971bed9ebd93c249db44ee5a31ec097da47fe24/ofl/ibmplexsanskr/IBMPlexSansKR-Medium.ttf
 ibmplexsanskr-OFL.txt	4456	sha256=7e6b2818edbd8f6a01ae80641cc8f16a51080d08fb4e532be3a0b6f74adb07da	https://raw.githubusercontent.com/google/fonts/0971bed9ebd93c249db44ee5a31ec097da47fe24/ofl/ibmplexsanskr/OFL.txt
@@ -13,14 +21,35 @@ ArchivoNarrow[wght].ttf	93304	sha256=adbe027f625c8393ae0f6e174e32e233dda485bc3ed
 archivonarrow-OFL.txt	4495	sha256=b2087ef3fb91248e346600d19021249152a9688efea72905aa1996bb16a4c8de	https://raw.githubusercontent.com/google/fonts/0971bed9ebd93c249db44ee5a31ec097da47fe24/ofl/archivonarrow/OFL.txt
 JetBrainsMono-2.304.zip	5622857	sha256=6f6376c6ed2960ea8a963cd7387ec9d76e3f629125bc33d1fdcd7eb7012f7bbf	https://github.com/JetBrains/JetBrainsMono/releases/download/v2.304/JetBrainsMono-2.304.zip
 
-[outputs]
-NotoSerifKR-Bold.subset.ttf	family=Noto Serif KR	weight=700	bytes=1479268	glyphs=2838	cmap=2457	hangul_2350_missing=0	ascii_missing=0	symbols_missing=0	sha256=dd18439ca0ff859431fc2924ad851b4a0e86c59a3be8e84705078b8a87873714	from=NotoSerifKR[wght].ttf
-NotoSerifKR-Black.subset.ttf	family=Noto Serif KR	weight=900	bytes=1478256	glyphs=2838	cmap=2457	hangul_2350_missing=0	ascii_missing=0	symbols_missing=0	sha256=134b7ff46d21606bb34f02723b8bf61bd0c3c575a21c546c2e0fc6ca40534b05	from=NotoSerifKR[wght].ttf
-SealSansKR-Regular.subset.ttf	family=Seal Sans KR	weight=400	bytes=741528	glyphs=2745	cmap=2457	hangul_2350_missing=0	ascii_missing=0	symbols_missing=0	sha256=cbb7695fde42d32a9f47e70504137d9625afb4152ba39c0647560fb16d62cd0f	from=IBMPlexSansKR-Regular.ttf
-SealSansKR-Medium.subset.ttf	family=Seal Sans KR	weight=500	bytes=807164	glyphs=2745	cmap=2457	hangul_2350_missing=0	ascii_missing=0	symbols_missing=0	sha256=16a1dafbbdae1e8370a5af3cc6fe7a7e13587ac67d91fb6e622fdf25b897a836	from=IBMPlexSansKR-Medium.ttf
-ArchivoNarrow-Regular.ttf	family=Archivo Narrow	weight=400	bytes=63728	glyphs=798	cmap=657	hangul_2350_missing=n/a	ascii_missing=0	symbols_missing=0	sha256=dfc20ddbb49c2553d27f6da77859c43a904352e7f68a9c4b1030efd81f37f859	from=ArchivoNarrow[wght].ttf
-ArchivoNarrow-Medium.ttf	family=Archivo Narrow	weight=500	bytes=64100	glyphs=798	cmap=657	hangul_2350_missing=n/a	ascii_missing=0	symbols_missing=0	sha256=cdffa968c476dc25b4fbb8e6822f5a1b13696b706d0ba5b5c67e76bc6c9fbfeb	from=ArchivoNarrow[wght].ttf
-JetBrainsMono-Regular.ttf	family=JetBrains Mono	weight=400	bytes=273900	glyphs=1743	cmap=1363	hangul_2350_missing=n/a	ascii_missing=0	symbols_missing=0	sha256=a0bf60ef0f83c5ed4d7a75d45838548b1f6873372dfac88f71804491898d138f	from=JetBrainsMono-2.304.zip:fonts/ttf/JetBrainsMono-Regular.ttf
-JetBrainsMono-Medium.ttf	family=JetBrains Mono	weight=500	bytes=273860	glyphs=1743	cmap=1363	hangul_2350_missing=n/a	ascii_missing=0	symbols_missing=0	sha256=31c92d01a8a08528b718a43addf0ad3df0af2ca4b7b3290a452f70f358e14d3d	from=JetBrainsMono-2.304.zip:fonts/ttf/JetBrainsMono-Medium.ttf
+[licenses]
+OFL-NotoSerifKR.txt	RFN=none	bytes=4350	sha256=5e0da210fb04058a8c0087985d2d456b931c2579811a49655721d3cf0c36b6d6
+OFL-IBMPlexSansKR.txt	RFN=Plex	bytes=4362	sha256=d741e57d5f865e294df801f96b7b5161a88b211df65887e4358d271c9fc5fb4f
+OFL-ArchivoNarrow.txt	RFN=none	bytes=4401	sha256=24f255d438a2839ab565452eaebc3c14e530358e594109c0051dca4a56a3a0ce
+OFL-NotoSerifJP.txt	RFN=none	bytes=4350	sha256=5e0da210fb04058a8c0087985d2d456b931c2579811a49655721d3cf0c36b6d6
+OFL-NotoSansJP.txt	RFN=Source	bytes=4387	sha256=babcfe66c8a098b2fa279bc724a3a342f8124f77ce18941fbcc1bbb39823cded
+OFL-NotoSerifSC.txt	RFN=none	bytes=4350	sha256=5e0da210fb04058a8c0087985d2d456b931c2579811a49655721d3cf0c36b6d6
+OFL-NotoSansSC.txt	RFN=Source	bytes=4387	sha256=babcfe66c8a098b2fa279bc724a3a342f8124f77ce18941fbcc1bbb39823cded
+OFL-JetBrainsMono.txt	RFN=none	bytes=4398	sha256=60d55f23c6ce05a81099a762cb67ca2c9b6ea251c7912720998b4c89ebfd4faa
 
-hangul_set=2350 ascii_set=95 symbols=·×–—…←→↑↓≤°
+[outputs]
+NotoSerifKR-Bold.subset.ttf	family=Noto Serif KR	weight=700	bytes=1479268	glyphs=2838	cmap=2457	required_missing=0	ascii_missing=0	symbols_missing=0	sha256=dd18439ca0ff859431fc2924ad851b4a0e86c59a3be8e84705078b8a87873714	from=NotoSerifKR[wght].ttf
+NotoSerifKR-Black.subset.ttf	family=Noto Serif KR	weight=900	bytes=1478256	glyphs=2838	cmap=2457	required_missing=0	ascii_missing=0	symbols_missing=0	sha256=134b7ff46d21606bb34f02723b8bf61bd0c3c575a21c546c2e0fc6ca40534b05	from=NotoSerifKR[wght].ttf
+SealSansKR-Regular.subset.ttf	family=Seal Sans KR	weight=400	bytes=741528	glyphs=2745	cmap=2457	required_missing=0	ascii_missing=0	symbols_missing=0	sha256=cbb7695fde42d32a9f47e70504137d9625afb4152ba39c0647560fb16d62cd0f	from=IBMPlexSansKR-Regular.ttf
+SealSansKR-Medium.subset.ttf	family=Seal Sans KR	weight=500	bytes=807164	glyphs=2745	cmap=2457	required_missing=0	ascii_missing=0	symbols_missing=0	sha256=16a1dafbbdae1e8370a5af3cc6fe7a7e13587ac67d91fb6e622fdf25b897a836	from=IBMPlexSansKR-Medium.ttf
+NotoSerifJP-Bold.subset.ttf	family=Noto Serif JP	weight=700	bytes=1931824	glyphs=4704	cmap=3545	required_missing=0	ascii_missing=0	symbols_missing=0	sha256=868d02b843172e0b3dd1141a82bb14a4f43c5184947e354da16de264e4d71e69	from=NotoSerifJP[wght].ttf
+NotoSerifJP-Black.subset.ttf	family=Noto Serif JP	weight=900	bytes=1931288	glyphs=4704	cmap=3545	required_missing=0	ascii_missing=0	symbols_missing=0	sha256=16681b71fd54a669968e45bed87c3804cb306d8308b0613a568b7ff1501090c6	from=NotoSerifJP[wght].ttf
+NotoSansJP-Regular.subset.ttf	family=Noto Sans JP	weight=400	bytes=1375788	glyphs=4705	cmap=3545	required_missing=0	ascii_missing=0	symbols_missing=0	sha256=3ed6400ce0f8a1a499b39c889cb36d924fe1f8d6e4a1fa5f18491ef7eb5facb5	from=NotoSansJP[wght].ttf
+NotoSansJP-Medium.subset.ttf	family=Noto Sans JP	weight=500	bytes=1374844	glyphs=4705	cmap=3545	required_missing=0	ascii_missing=0	symbols_missing=0	sha256=1eb8d21177c7d80ad7498cfe1027714556ac1cb74ac2cee8319b7b1c919cf298	from=NotoSansJP[wght].ttf
+NotoSerifSC-Bold.subset.ttf	family=Noto Serif SC	weight=700	bytes=1699160	glyphs=4485	cmap=4120	required_missing=0	ascii_missing=0	symbols_missing=0	sha256=d908f0b2bbd95033c7595279954e0beca6e371bad3af326b675aa8373033e364	from=NotoSerifSC[wght].ttf
+NotoSerifSC-Black.subset.ttf	family=Noto Serif SC	weight=900	bytes=1699012	glyphs=4485	cmap=4120	required_missing=0	ascii_missing=0	symbols_missing=0	sha256=25def34a7d4e9725c0c59f152bf03a5838296814167b248b15bd75105a7c295d	from=NotoSerifSC[wght].ttf
+NotoSansSC-Regular.subset.ttf	family=Noto Sans SC	weight=400	bytes=1239308	glyphs=4486	cmap=4120	required_missing=0	ascii_missing=0	symbols_missing=0	sha256=1603daa725c790fd37214059176c2fe1b3a8756c8a6b55f5ec16facce585c52e	from=NotoSansSC[wght].ttf
+NotoSansSC-Medium.subset.ttf	family=Noto Sans SC	weight=500	bytes=1238640	glyphs=4486	cmap=4120	required_missing=0	ascii_missing=0	symbols_missing=0	sha256=189e1ecfc554c899b648e5d5a38950d8e13e99ddd1a8ec5aba7b7ca92d51fe39	from=NotoSansSC[wght].ttf
+ArchivoNarrow-Regular.ttf	family=Archivo Narrow	weight=400	bytes=63728	glyphs=798	cmap=657	required_missing=0	ascii_missing=0	symbols_missing=0	sha256=dfc20ddbb49c2553d27f6da77859c43a904352e7f68a9c4b1030efd81f37f859	from=ArchivoNarrow[wght].ttf
+ArchivoNarrow-Medium.ttf	family=Archivo Narrow	weight=500	bytes=64100	glyphs=798	cmap=657	required_missing=0	ascii_missing=0	symbols_missing=0	sha256=cdffa968c476dc25b4fbb8e6822f5a1b13696b706d0ba5b5c67e76bc6c9fbfeb	from=ArchivoNarrow[wght].ttf
+JetBrainsMono-Regular.ttf	family=JetBrains Mono	weight=400	bytes=273900	glyphs=1743	cmap=1363	required_missing=0	ascii_missing=0	symbols_missing=0	sha256=a0bf60ef0f83c5ed4d7a75d45838548b1f6873372dfac88f71804491898d138f	from=JetBrainsMono-2.304.zip:fonts/ttf/JetBrainsMono-Regular.ttf
+JetBrainsMono-Medium.ttf	family=JetBrains Mono	weight=500	bytes=273860	glyphs=1743	cmap=1363	required_missing=0	ascii_missing=0	symbols_missing=0	sha256=31c92d01a8a08528b718a43addf0ad3df0af2ca4b7b3290a452f70f358e14d3d	from=JetBrainsMono-2.304.zip:fonts/ttf/JetBrainsMono-Medium.ttf
+
+KR=2350 JIS1=2965 joyo_extra=34 GB1=3755 ASCII=95 symbols=·×–—…←→↑↓≤°
+selector=한국어(KR) 日本語(JP) 中文(SC) EN selector_missing=0
+fonts_and_licenses_bytes=17706653
+assets_total_bytes=17715774

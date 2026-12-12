@@ -1,27 +1,15 @@
-"""seal-timer HUD 폰트 번들 재현 스크립트 (N10a).
+"""seal-timer HUD: uvx --with fonttools==4.69.1 python tools/fonts/build_fonts.py
 
-출처(이것만):
-  - google/fonts @ 0971bed9ebd93c249db44ee5a31ec097da47fe24 : ofl/notoserifkr, ofl/ibmplexsanskr, ofl/archivonarrow
-  - JetBrains/JetBrainsMono 릴리스 v2.304 (태그 커밋 cd5227bd1f61dff3bbd6c814ceaf7ffd95e947d9)
-
-하는 일:
-  1. 원본을 내려받아(캐시 target/font-src, 이미 있으면 재사용) sha256을 확인한다.
-  2. 한글 2종: 가변 폰트면 정적 인스턴스로 만든 뒤 KS X 1001 한글 2,350자(EUC-KR 0xB0A1–0xC8FE)
-     + ASCII + UI 기호로 서브셋한다. 영문 2종: Archivo Narrow는 가변 원본을 정적 인스턴스(글리프 전부 유지),
-     JetBrains Mono는 릴리스의 정적 TTF를 그대로 복사.
-  3. assets/fonts/ 에 결과와 각 OFL 라이선스, MANIFEST.txt(출처·sha256·크기·글리프 수)를 쓴다.
-  4. 2,350자 누락 검사. 누락이 있으면 exit 1.
-
-OFL §3: IBM Plex는 Reserved Font Name "Plex"가 있어 서브셋(수정본)은 그 이름을 쓸 수 없다.
-그래서 서브셋 패밀리 이름을 "Seal Sans KR"로 바꾼다. Noto·Archivo·JetBrains Mono는 RFN 없음.
-
-실행(저장소 루트에서): python tools/fonts/build_fonts.py
-필요: fontTools 4.x (python -m pip install fonttools)
+고정 원본은 target/font-src에만 캐시한다. KR/EN 기존 산출물을 유지하고 JP/SC는
+가변 폰트를 먼저 서브셋한 뒤 정적 인스턴스로 만든다. --catalog 경로를 주면
+외부 번역 검수표의 네 열도 실제 번들 폴백 순서로 검사한다.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
+import re
 import sys
 import urllib.request
 import zipfile
@@ -40,7 +28,7 @@ GF = f"https://raw.githubusercontent.com/google/fonts/{GF_COMMIT}/ofl"
 JB_TAG = "v2.304"
 JB_ZIP = f"https://github.com/JetBrains/JetBrainsMono/releases/download/{JB_TAG}/JetBrainsMono-2.304.zip"
 
-# 캐시 파일 이름 -> (URL, 기대 sha256). sha256은 2026-12-11 처음 받은 파일에서 고정했다.
+# 캐시 파일 이름 -> (URL, 기대 sha256)
 SOURCES = {
     "NotoSerifKR[wght].ttf": (
         f"{GF}/notoserifkr/NotoSerifKR%5Bwght%5D.ttf",
@@ -49,6 +37,38 @@ SOURCES = {
     "notoserifkr-OFL.txt": (
         f"{GF}/notoserifkr/OFL.txt",
         "5e0da210fb04058a8c0087985d2d456b931c2579811a49655721d3cf0c36b6d6",
+    ),
+    "NotoSerifJP[wght].ttf": (
+        f"{GF}/notoserifjp/NotoSerifJP%5Bwght%5D.ttf",
+        "2fd527ba12b6a44ec30d796d633360da0aeba6c5d4af1304ce12bb4dc15a7dfc",
+    ),
+    "NotoSansJP[wght].ttf": (
+        f"{GF}/notosansjp/NotoSansJP%5Bwght%5D.ttf",
+        "c2f3b4d463500a2ddcd3849cded1fceeb9fd6d1c32e6cbecd568453ba50fc68f",
+    ),
+    "NotoSerifSC[wght].ttf": (
+        f"{GF}/notoserifsc/NotoSerifSC%5Bwght%5D.ttf",
+        "050080d9255a86808f2945bffac582b31ef32bc36411ce29563b4961670c66f9",
+    ),
+    "NotoSansSC[wght].ttf": (
+        f"{GF}/notosanssc/NotoSansSC%5Bwght%5D.ttf",
+        "a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da",
+    ),
+    "notoserifjp-OFL.txt": (
+        f"{GF}/notoserifjp/OFL.txt",
+        "5e0da210fb04058a8c0087985d2d456b931c2579811a49655721d3cf0c36b6d6",
+    ),
+    "notoserifsc-OFL.txt": (
+        f"{GF}/notoserifsc/OFL.txt",
+        "5e0da210fb04058a8c0087985d2d456b931c2579811a49655721d3cf0c36b6d6",
+    ),
+    "notosansjp-OFL.txt": (
+        f"{GF}/notosansjp/OFL.txt",
+        "1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9",
+    ),
+    "notosanssc-OFL.txt": (
+        f"{GF}/notosanssc/OFL.txt",
+        "1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9",
     ),
     "IBMPlexSansKR-Regular.ttf": (
         f"{GF}/ibmplexsanskr/IBMPlexSansKR-Regular.ttf",
@@ -80,19 +100,37 @@ SOURCES = {
 SYMBOLS = "·×–—…←→↑↓≤°"
 
 
-def ks_x_1001_hangul() -> str:
-    out = []
-    for hi in range(0xB0, 0xC9):
-        for lo in range(0xA1, 0xFF):
-            try:
-                out.append(bytes([hi, lo]).decode("euc-kr"))
-            except UnicodeDecodeError:
-                pass
-    return "".join(out)
+def grid(codec: str, first: int, last: int, count: int) -> str:
+    text = "".join(
+        bytes([row + 0xA0, col]).decode(codec, errors="ignore")
+        for row in range(first, last + 1)
+        for col in range(0xA1, 0xFF)
+    )
+    if len(set(text)) != count:
+        sys.exit(f"{codec}: expected {count} unique characters")
+    return text
 
 
-HANGUL = ks_x_1001_hangul()
-ASCII = "".join(chr(c) for c in range(0x20, 0x7F))
+def block(first: int, last: int) -> str:
+    return "".join(map(chr, range(first, last + 1)))
+
+
+ASCII = block(0x20, 0x7E)
+HANGUL = grid("euc-kr", 16, 40, 2350)
+JIS = grid("euc_jp", 16, 47, 2965)
+GB = grid("gb2312", 16, 55, 3755)
+# Unicode 17.0 Unihan_OtherMappings.txt: kJoyoKanji=2010 (2,136) minus JIS level 1.
+JOYO_EXTRA = "丼傲刹剝哺喩嗅嘲塡彙恣惧慄憬拉摯曖楷毀璧瘍箋籠緻羞訃諧貪踪辣錮頰鬱𠮟"
+KANA = block(0x3041, 0x3096) + block(0x3099, 0x30FF) + block(0x31F0, 0x31FF)
+CJK = block(0x3000, 0x303F) + block(0xFF01, 0xFF9F) + block(0xFFE0, 0xFFE6)
+# N16 번역표에서 기본 문자 집합 밖의 기호·자칭. 한국어는 JP/SC 원본에 없어 KR로 표시.
+SELECTOR = "한국어日本語中文EN"
+EXTRA = "▲▼“”・日本語中文"
+REQUIRED = {
+    "KR": HANGUL,
+    "JP": JIS + JOYO_EXTRA + KANA + CJK + EXTRA,
+    "SC": GB + CJK + EXTRA + "残余時間次回発動切迫待機作動中停止完了未実行異常結果喪失承認要請拒否閉鎖格納展開追加設定終了編集履歴削除再開再始動試聴全件正常外部登録",
+}
 
 
 def sha256(p: Path) -> str:
@@ -108,7 +146,7 @@ def fetch(name: str) -> Path:
         with urllib.request.urlopen(url) as r:
             p.write_bytes(r.read())
     got = sha256(p)
-    if want is not None and got != want:
+    if got != want:
         sys.exit(f"sha256 불일치 {name}: {got} != {want}")
     return p
 
@@ -173,7 +211,39 @@ def save(f: TTFont, name: str) -> Path:
     return p
 
 
+def check_glyphs(label: str, text: str, available: set[int]) -> None:
+    missing = sorted(set(map(ord, text)) - available)
+    if missing:
+        sys.exit(f"{label}: missing " + " ".join(f"U+{cp:04X}" for cp in missing))
+
+
+def check_catalog(path: Path, maps: dict[str, set[int]]) -> None:
+    # 각 지역 maps는 네 굵기 교집합이다. 현지 문자는 현지 서체에서, 자칭은 해당 언어로.
+    columns = {lang: set() for lang in ("ko", "ja", "zh", "en")}
+    rows = 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.startswith("| ") or line.startswith("| Caption / context |"):
+            continue
+        _, caption, *cells, end = line.split("|")
+        if end or len(cells) != 4 or not all(cell.strip() for cell in cells):
+            sys.exit(f"invalid catalog row: {line}")
+        for chars, cell in zip(columns.values(), cells):
+            chars.update(caption + cell)
+        rows += 1
+    if not rows:
+        sys.exit("empty catalog")
+    coverage = maps["JP"] | maps["KR"] | maps["SC"]
+    for lang, region in zip(columns, ("KR", "JP", "SC", "KR")):
+        text = "".join(columns[lang])
+        check_glyphs(lang, text, coverage)
+        check_glyphs(lang, "".join(columns[lang] - set(SELECTOR + "▲▼")), maps[region])
+        print(f"catalog={lang} rows={rows} chars={len(text)} missing=0")
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--catalog", type=Path, help="N16 four-language Markdown copy table")
+    args = parser.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     for n in SOURCES:
         fetch(n)
@@ -193,6 +263,24 @@ def main() -> int:
         set_names(f, "Seal Sans KR", style, w)
         built.append((save(f, f"SealSansKR-{style}.subset.ttf"), "Seal Sans KR", src.name))
 
+    licenses = ["NotoSerifKR", "IBMPlexSansKR", "ArchivoNarrow"]
+    for region in ("JP", "SC"):
+        for face in ("Serif", "Sans"):
+            family = f"Noto {face} {region}"
+            stem = family.replace(" ", "")
+            licenses.append(stem)
+            src = CACHE / f"{stem}[wght].ttf"
+            vf = TTFont(src, recalcTimestamp=False)
+            text = REQUIRED[region] + ASCII + SYMBOLS
+            upstream = vf.getBestCmap()
+            text += "".join(c for c in SELECTOR if ord(c) in upstream)
+            subset_font(vf, text)
+            weights = ((700, "Bold"), (900, "Black")) if face == "Serif" else ((400, "Regular"), (500, "Medium"))
+            for weight, style in weights:
+                f = instancer.instantiateVariableFont(vf, {"wght": weight})
+                set_names(f, family, style, weight)
+                built.append((save(f, f"{stem}-{style}.subset.ttf"), family, src.name))
+
     archivo = CACHE / "ArchivoNarrow[wght].ttf"
     for w, style in ((400, "Regular"), (500, "Medium")):
         f = instance(archivo, w)
@@ -207,14 +295,10 @@ def main() -> int:
             built.append((p, "JetBrains Mono", f"JetBrainsMono-2.304.zip:fonts/ttf/JetBrainsMono-{style}.ttf"))
         (OUT / "OFL-JetBrainsMono.txt").write_bytes(norm_text(z.read("OFL.txt")))
 
-    for src, dst in (
-        ("notoserifkr-OFL.txt", "OFL-NotoSerifKR.txt"),
-        ("ibmplexsanskr-OFL.txt", "OFL-IBMPlexSansKR.txt"),
-        ("archivonarrow-OFL.txt", "OFL-ArchivoNarrow.txt"),
-    ):
-        (OUT / dst).write_bytes(norm_text((CACHE / src).read_bytes()))
+    for stem in licenses:
+        data = (CACHE / f"{stem.lower()}-OFL.txt").read_bytes()
+        (OUT / f"OFL-{stem}.txt").write_bytes(norm_text(data))
 
-    # 검사: 한글 2,350자 + ASCII + 기호 누락, 글리프 수.
     lines = [
         "seal-timer 번들 폰트 (tools/fonts/build_fonts.py 생성, 손으로 고치지 않는다)",
         f"google/fonts commit {GF_COMMIT}; JetBrains Mono release {JB_TAG}",
@@ -226,30 +310,51 @@ def main() -> int:
     for n in SOURCES:
         p = CACHE / n
         lines.append(f"{n}\t{p.stat().st_size}\tsha256={sha256(p)}\t{SOURCES[n][0]}")
+    lines += ["", "[licenses]"]
+    assets = 0
+    for stem in licenses + ["JetBrainsMono"]:
+        p = OUT / f"OFL-{stem}.txt"
+        notice = p.read_text(encoding="utf-8").split("This Font Software", 1)[0]
+        names = re.findall(r"""Reserved Font Name ['"]([^'"]+)['"]""", notice)
+        expected = {"IBMPlexSansKR": ["Plex"], "NotoSansJP": ["Source"], "NotoSansSC": ["Source"]}
+        if names != expected.get(stem, []):
+            sys.exit(f"{stem}: unexpected OFL Reserved Font Name: {names}")
+        assets += p.stat().st_size
+        lines.append(f"{p.name}\tRFN={','.join(names) or 'none'}\tbytes={p.stat().st_size}\tsha256={sha256(p)}")
+
     lines += ["", "[outputs]"]
-    failed = False
+    maps = {}
     for p, family, src in built:
         f = TTFont(p)
         cmap = f.getBestCmap()
-        miss_h = [c for c in HANGUL if ord(c) not in cmap]
-        miss_a = [c for c in ASCII if ord(c) not in cmap]
-        miss_s = [c for c in SYMBOLS if ord(c) not in cmap]
-        korean = family in ("Noto Serif KR", "Seal Sans KR")
-        if korean and (miss_h or miss_a or miss_s):
-            failed = True
+        available = {cp for cp, glyph in cmap.items() if f.getGlyphID(glyph)}
+        region = family[-2:]
+        check_glyphs(p.name, ASCII + SYMBOLS + REQUIRED.get(region, ""), available)
+        if region in REQUIRED:
+            maps[region] = maps[region] & available if region in maps else available
+            if "fvar" in f or f["name"].getDebugName(16) != family:
+                sys.exit(f"{p.name}: invalid static family")
+        assets += p.stat().st_size
         lines.append(
             f"{p.name}\tfamily={family}\tweight={f['OS/2'].usWeightClass}\tbytes={p.stat().st_size}"
-            f"\tglyphs={len(f.getGlyphOrder())}\tcmap={len(cmap)}\thangul_2350_missing={len(miss_h) if korean else 'n/a'}"
-            f"\tascii_missing={len(miss_a)}\tsymbols_missing={''.join(miss_s) or 0}"
-            f"\tsha256={sha256(p)}\tfrom={src}"
+            f"\tglyphs={len(f.getGlyphOrder())}\tcmap={len(cmap)}\trequired_missing=0"
+            f"\tascii_missing=0\tsymbols_missing=0\tsha256={sha256(p)}\tfrom={src}"
         )
-    lines.append("")
-    lines.append(f"hangul_set={len(HANGUL)} ascii_set={len(ASCII)} symbols={SYMBOLS}")
-    (OUT / "MANIFEST.txt").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
-    print("\n".join(lines))
-    if failed:
-        print("FAIL: 한글 2,350자, ASCII 또는 UI 기호 누락", file=sys.stderr)
-        return 1
+    check_glyphs("selector", SELECTOR + "▲▼", maps["KR"] | maps["JP"] | maps["SC"])
+    if args.catalog:
+        check_catalog(args.catalog, maps)
+    lines += [
+        "",
+        f"KR={len(HANGUL)} JIS1={len(JIS)} joyo_extra={len(JOYO_EXTRA)} GB1={len(GB)} ASCII={len(ASCII)} symbols={SYMBOLS}",
+        "selector=한국어(KR) 日本語(JP) 中文(SC) EN selector_missing=0",
+        f"fonts_and_licenses_bytes={assets}",
+    ]
+    text = "\n".join(lines) + "\n"
+    # Fixed-width field includes this UTF-8 manifest itself.
+    total = assets + len(text.encode()) + len("assets_total_bytes=00000000\n")
+    text += f"assets_total_bytes={total:08d}\n"
+    (OUT / "MANIFEST.txt").write_text(text, encoding="utf-8", newline="\n")
+    sys.stdout.buffer.write(text.encode("utf-8"))
     return 0
 
 
