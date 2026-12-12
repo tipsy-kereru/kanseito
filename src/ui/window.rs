@@ -58,7 +58,7 @@ use super::hud::views::{
     render_history, step_selection,
 };
 use super::model::{self, Done};
-use super::sound;
+use super::sound::{self, SoundCue};
 use super::tray::{TrayCmd, TrayController, compute_tray_state};
 
 const REFRESH: Duration = Duration::from_millis(500);
@@ -269,6 +269,22 @@ impl SharedApprovalPopup {
         }
     }
 
+    fn sound_for_display(&self, cx: &App) {
+        let mut inner = self.inner.borrow_mut();
+        let ApprovalPopupSlot::Open { view, .. } = &inner.slot else {
+            return;
+        };
+        let (id, hash) = view.read(cx).item_key();
+        if let Ok(Some(timer)) = self.store.get(id, Timestamp::now())
+            && let Some(sound_on) =
+                inner
+                    .tracker
+                    .approval_sound_on_display(id, hash, &timer, &self.settings.borrow())
+        {
+            sound::handle_event(SoundCue::Approval, sound_on);
+        }
+    }
+
     fn sync_window(&self, timers: &Timers, cx: &mut App) {
         let open_windows = cx.windows();
         let mut to_close: Option<AnyWindowHandle> = None;
@@ -346,6 +362,7 @@ impl SharedApprovalPopup {
                         ApprovalPopupItem::from_timer(id.clone(), t, self.store.dir().to_path_buf())
                     }) {
                         view.update(cx, |v, cx| v.set_item(item, queue_len, cx));
+                        self.sound_for_display(cx);
                     } else {
                         self.inner.borrow_mut().slot = ApprovalPopupSlot::Closed;
                         to_close = Some(window);
@@ -384,7 +401,7 @@ impl SharedApprovalPopup {
         let titlebar = None;
 
         let ctrl_build = self.clone();
-        let ctrl_err = self.clone();
+        let ctrl_open = self.clone();
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -410,7 +427,7 @@ impl SharedApprovalPopup {
                 };
                 let (item, qlen, should_abort) = if closing {
                     (initial_item, 1, true)
-                } else if let Some((id, _)) = latest_active {
+                } else if let Some((id, hash)) = latest_active {
                     let fresh = ctrl_build
                         .store
                         .get(&id, Timestamp::now())
@@ -426,8 +443,8 @@ impl SharedApprovalPopup {
                             })
                         });
                     match fresh {
-                        Some(it) => (it, latest_q.max(1), false),
-                        None => (initial_item, 1, true),
+                        Some(it) if it.snapshot.hash.0 == hash => (it, latest_q.max(1), false),
+                        _ => (initial_item, 1, true),
                     }
                 } else {
                     (initial_item, 1, true)
@@ -487,9 +504,11 @@ impl SharedApprovalPopup {
             },
         );
         cx.spawn(async move |cx| {
-            if opening.await.is_err() {
+            if opening.await.is_ok() {
+                cx.update(|cx| ctrl_open.sound_for_display(cx));
+            } else {
                 cx.update(|_| {
-                    let mut inner = ctrl_err.inner.borrow_mut();
+                    let mut inner = ctrl_open.inner.borrow_mut();
                     if matches!(inner.slot, ApprovalPopupSlot::Opening) {
                         inner.slot = ApprovalPopupSlot::Closed;
                     }
@@ -611,6 +630,7 @@ impl SharedApprovalPopup {
             && let Some(v) = view_opt
         {
             v.update(cx, |v, cx| v.set_item(next_item, queue_len, cx));
+            self.sound_for_display(cx);
             return;
         }
 
@@ -3118,8 +3138,8 @@ pub fn run(
                         notice_settings.borrow().clone()
                     };
                     let dispatch = resolve_notify_dispatch(&n, &cfg);
-                    if let Some((sk, sound_on)) = dispatch.sound_event {
-                        sound::handle_fired(sk, sound_on);
+                    if let Some((cue, sound_on)) = dispatch.sound_event {
+                        sound::handle_event(cue, sound_on);
                     }
                     if dispatch.os_toast {
                         let title = n.title.clone();

@@ -1,15 +1,10 @@
-//! 타이머 종류별 알림 소리 합성·비차단 재생(N12c 요구 6).
-//! - 외부 오디오 파일·전역 OS 설정 없이 메모리 PCM WAV를 합성한다.
-//! - Windows: 전용 백그라운드 스레드에서 `PlaySoundW(SND_MEMORY | SND_SYNC | SND_NODEFAULT)`.
-//! - macOS: 전용 백그라운드 스레드에서 임시 WAV + `/usr/bin/afplay` 실행 후 삭제.
-//! - Linux/기타: 안전 no-op.
-//! - `SEAL_TIMER_SOUND_LOG=<경로>` 설정 시 재생 요청(종류·프로파일·켜짐/꺼짐·실제 재생 여부)을 기록한다.
+//! 메모리 PCM WAV 합성·비차단 재생. 선택적 로그의 `played`는 재생 큐 수락 여부다.
 
-#[cfg(any(windows, target_os = "macos", test))]
-use std::f32::consts::TAU;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+#[cfg(any(windows, target_os = "macos", test))]
 use std::sync::OnceLock;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,209 +12,254 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use seal_timer::schedule::ScheduleKind;
 
 pub const SOUND_LOG_ENV: &str = "SEAL_TIMER_SOUND_LOG";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundCue {
+    Countdown,
+    Interval,
+    Alarm,
+    Failed,
+    Approval,
+}
+
+impl From<ScheduleKind> for SoundCue {
+    fn from(kind: ScheduleKind) -> Self {
+        match kind {
+            ScheduleKind::Countdown => Self::Countdown,
+            ScheduleKind::Interval => Self::Interval,
+            ScheduleKind::Alarm => Self::Alarm,
+        }
+    }
+}
+
+impl SoundCue {
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Countdown => "countdown",
+            Self::Interval => "interval",
+            Self::Alarm => "alarm",
+            Self::Failed => "failed",
+            Self::Approval => "approval",
+        }
+    }
+
+    fn profile(self) -> &'static str {
+        match self {
+            Self::Countdown => "eva_countdown_lock",
+            Self::Interval => "eva_interval_telemetry",
+            Self::Alarm => "eva_alarm_klaxon",
+            Self::Failed => "eva_command_fault",
+            Self::Approval => "eva_approval_ping",
+        }
+    }
+}
+
+// 기존 ScheduleKind 호출자를 위한 호환 API. 앱 내부는 실패·승인을 포함하는 SoundCue를 쓴다.
+#[cfg_attr(not(test), expect(dead_code))]
+pub fn kind_slug(kind: ScheduleKind) -> &'static str {
+    SoundCue::from(kind).slug()
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+pub fn profile_name(kind: ScheduleKind) -> &'static str {
+    SoundCue::from(kind).profile()
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+#[cfg_attr(not(test), expect(dead_code))]
+pub fn synthesize_wav(kind: ScheduleKind) -> Vec<u8> {
+    synthesize_cue_wav(kind.into())
+}
+
+#[expect(dead_code)]
+pub fn handle_fired(kind: ScheduleKind, sound_on: bool) {
+    handle_event(kind.into(), sound_on);
+}
+
 #[cfg(any(windows, target_os = "macos", test))]
 pub const SAMPLE_RATE: u32 = 44_100;
 
+/// 44.1 kHz, 16-bit 모노 PCM. 펄스마다 위상과 DC 차단 필터를 초기화한다.
 #[cfg(any(windows, target_os = "macos", test))]
-struct ToneSeg {
-    /// `0.0`이면 무음 구간.
-    freq_hz: f32,
-    duration_ms: u32,
-}
+pub fn synthesize_cue_wav(cue: SoundCue) -> Vec<u8> {
+    use std::f64::consts::TAU;
 
-pub fn kind_slug(kind: ScheduleKind) -> &'static str {
-    match kind {
-        ScheduleKind::Countdown => "countdown",
-        ScheduleKind::Interval => "interval",
-        ScheduleKind::Alarm => "alarm",
+    // 시작·길이(ms), 시작·목표 주파수(Hz), 활주·감쇠(ms), 진폭
+    struct Pulse(u32, u32, f64, f64, f64, f64, f64);
+    let (ratio, index, click, pulses): (f64, f64, f64, &[Pulse]) = match cue {
+        SoundCue::Countdown => (
+            1.46,
+            0.78,
+            0.16,
+            &[
+                Pulse(0, 90, 535., 615., 14., 53., 0.68),
+                Pulse(90, 370, 806., 922., 23., 119., 0.86),
+            ],
+        ),
+        SoundCue::Interval => (
+            1.27,
+            0.52,
+            0.14,
+            &[
+                Pulse(0, 100, 1510., 1304., 9., 36., 0.63),
+                Pulse(130, 190, 1618., 1467., 11., 55., 0.68),
+            ],
+        ),
+        SoundCue::Alarm => (
+            1.72,
+            1.20,
+            0.21,
+            &[
+                Pulse(0, 190, 620., 744., 40., 185., 0.94),
+                Pulse(260, 190, 620., 744., 40., 185., 0.94),
+                Pulse(520, 300, 763., 901., 47., 176., 1.00),
+            ],
+        ),
+        SoundCue::Failed => (
+            2.37,
+            1.36,
+            0.19,
+            &[
+                Pulse(0, 200, 485., 336., 55., 112., 0.91),
+                Pulse(220, 340, 324., 191., 91., 141., 0.99),
+            ],
+        ),
+        SoundCue::Approval => (
+            1.58,
+            0.36,
+            0.09,
+            &[Pulse(0, 290, 1043., 1155., 12., 79., 0.53)],
+        ),
+    };
+    fn frames(ms: u32) -> u32 {
+        SAMPLE_RATE * ms / 1000
     }
-}
-
-pub fn profile_name(kind: ScheduleKind) -> &'static str {
-    match kind {
-        ScheduleKind::Countdown => "countdown_rise",
-        ScheduleKind::Interval => "interval_pulse",
-        ScheduleKind::Alarm => "alarm_chime",
+    fn smooth(z: f64) -> f64 {
+        let u = z.min(1.0);
+        u * u * (3.0 - 2.0 * u)
     }
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-fn pattern(kind: ScheduleKind) -> &'static [ToneSeg] {
-    match kind {
-        // 카운트다운: 2음 상승(C5 → G5)
-        ScheduleKind::Countdown => &[
-            ToneSeg {
-                freq_hz: 523.25,
-                duration_ms: 110,
-            },
-            ToneSeg {
-                freq_hz: 0.0,
-                duration_ms: 25,
-            },
-            ToneSeg {
-                freq_hz: 783.99,
-                duration_ms: 180,
-            },
-        ],
-        // 반복: 짧고 경쾌한 2연 펄스(A5 × 2)
-        ScheduleKind::Interval => &[
-            ToneSeg {
-                freq_hz: 880.0,
-                duration_ms: 65,
-            },
-            ToneSeg {
-                freq_hz: 0.0,
-                duration_ms: 55,
-            },
-            ToneSeg {
-                freq_hz: 880.0,
-                duration_ms: 65,
-            },
-        ],
-        // 알람: 밝은 3음 차임(E5 → G#5 → B5)
-        ScheduleKind::Alarm => &[
-            ToneSeg {
-                freq_hz: 659.25,
-                duration_ms: 110,
-            },
-            ToneSeg {
-                freq_hz: 0.0,
-                duration_ms: 25,
-            },
-            ToneSeg {
-                freq_hz: 830.61,
-                duration_ms: 110,
-            },
-            ToneSeg {
-                freq_hz: 0.0,
-                duration_ms: 25,
-            },
-            ToneSeg {
-                freq_hz: 987.77,
-                duration_ms: 220,
-            },
-        ],
-    }
-}
-
-/// 44.1kHz 16-bit 모노 PCM WAV 바이트를 합성한다(부드러운 어택·릴리즈 엔벨로프, 과도한 볼륨 방지).
-#[cfg(any(windows, target_os = "macos", test))]
-pub fn synthesize_wav(kind: ScheduleKind) -> Vec<u8> {
-    let segs = pattern(kind);
-    let total_samples: usize = segs
-        .iter()
-        .map(|s| (SAMPLE_RATE as usize * s.duration_ms as usize) / 1000)
-        .sum();
-    let data_bytes = (total_samples * 2) as u32;
-    let riff_size = 36 + data_bytes;
-
+    let data_bytes = 2 * pulses.last().map_or(0, |p| frames(p.0) + frames(p.1));
     let mut out = Vec::with_capacity(44 + data_bytes as usize);
     out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&riff_size.to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
-    out.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
     out.extend_from_slice(&1u16.to_le_bytes()); // mono
     out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
-    out.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes()); // byte rate
-    out.extend_from_slice(&2u16.to_le_bytes()); // block align
-    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_bytes.to_le_bytes());
 
-    let ramp = (SAMPLE_RATE as usize * 8) / 1000; // 8ms 부드러운 페이드
-    let gain = 0.24_f32;
-    for seg in segs {
-        let count = (SAMPLE_RATE as usize * seg.duration_ms as usize) / 1000;
-        if seg.freq_hz <= 0.0 {
-            out.resize(out.len() + count * 2, 0);
-            continue;
-        }
-        let fade = ramp.min(count / 3).max(1);
-        for i in 0..count {
-            let env = if i < fade {
-                i as f32 / fade as f32
-            } else if i + fade >= count {
-                (count - 1 - i) as f32 / fade as f32
-            } else {
-                1.0
-            };
-            let t = i as f32 / SAMPLE_RATE as f32;
-            let raw =
-                (TAU * seg.freq_hz * t).sin() * 0.8 + (TAU * seg.freq_hz * 2.0 * t).sin() * 0.2;
-            let sample = (raw * env * gain * i16::MAX as f32).round() as i16;
-            out.extend_from_slice(&sample.to_le_bytes());
+    let rate = f64::from(SAMPLE_RATE);
+    for &Pulse(start, length, f0, f1, glide, decay, gain) in pulses {
+        out.resize(44 + 2 * frames(start) as usize, 0);
+        let n = frames(length);
+        let (mut prev, mut hp) = (0., 0.);
+        for j in 0..n {
+            let t = f64::from(j) / rate;
+            let m = 1000.0 * t;
+            // 순간 주파수가 아니라 지수 활주의 적분으로 위상을 구한다.
+            let phi = TAU * (f1 * t + (f0 - f1) * (glide / 1000.) * (1. - (-m / glide).exp()));
+            let e = (-m / decay).exp();
+            let metal = (2.71 * phi + index * (-m / 32.).exp() * (ratio * phi).sin()).sin();
+            let tick = ((TAU * 3230. * t).sin() + 0.62 * (TAU * 4817. * t).sin()
+                - 0.37 * (TAU * 6133. * t).sin())
+                * (-m / 2.8).exp();
+            let raw = gain
+                * (e * (0.70 * phi.sin() + 0.17 * (2. * phi).sin())
+                    + e * e * (0.21 * metal + 0.08 * (4.09 * phi).sin())
+                    + click * tick);
+            hp = raw - prev + 0.997 * hp;
+            prev = raw;
+            let value = 20000.
+                * (1.18 * hp).tanh()
+                * smooth(m / 3.)
+                * smooth(f64::from(n - 1 - j) * 1000. / rate / 24.);
+            out.extend_from_slice(&(value.round() as i16).to_le_bytes());
         }
     }
     out
 }
 
-/// 발화 시 소리 설정(`sound_on`)을 해석해 비차단 재생하고 선택적 로그(`SEAL_TIMER_SOUND_LOG`)를 남긴다.
-/// `sound_on == false`이면 절대 재생하지 않는다.
-pub fn handle_fired(kind: ScheduleKind, sound_on: bool) {
-    let log_path = std::env::var_os(SOUND_LOG_ENV)
+fn log_path() -> Option<PathBuf> {
+    std::env::var_os(SOUND_LOG_ENV)
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    handle_fired_with(kind, sound_on, log_path.as_deref(), enqueue_play);
+        .map(PathBuf::from)
 }
 
-fn handle_fired_with(
-    kind: ScheduleKind,
+pub fn handle_event(cue: SoundCue, sound_on: bool) {
+    handle_event_with(cue, sound_on, log_path().as_deref(), enqueue_play);
+}
+
+fn handle_event_with(
+    cue: SoundCue,
     sound_on: bool,
-    log_path: Option<&Path>,
-    play_fn: impl FnOnce(ScheduleKind),
+    path: Option<&Path>,
+    play: impl FnOnce(SoundCue) -> bool,
 ) {
-    if sound_on {
-        play_fn(kind);
-    }
-    if let Some(p) = log_path {
+    let played = sound_on && play(cue);
+    log_request(path, cue, sound_on, played, "event");
+}
+
+pub fn preview(cue: SoundCue) {
+    preview_with(cue, log_path().as_deref(), enqueue_play);
+}
+
+fn preview_with(cue: SoundCue, path: Option<&Path>, play: impl FnOnce(SoundCue) -> bool) {
+    log_request(path, cue, true, play(cue), "preview");
+}
+
+fn log_request(path: Option<&Path>, cue: SoundCue, sound: bool, played: bool, source: &str) {
+    if let Some(path) = path
+        && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path)
+    {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
-            let _ = writeln!(
-                f,
-                "ts_ms={ts} kind={} profile={} sound={} played={}",
-                kind_slug(kind),
-                profile_name(kind),
-                sound_on,
-                sound_on,
-            );
-        }
+        let _ = writeln!(
+            f,
+            "ts_ms={ts} kind={} profile={} sound={sound} played={played} source={source}",
+            cue.slug(),
+            cue.profile()
+        );
     }
 }
 
-fn enqueue_play(kind: ScheduleKind) {
-    static AUDIO_TX: OnceLock<SyncSender<ScheduleKind>> = OnceLock::new();
-    let tx = AUDIO_TX.get_or_init(|| {
-        let (tx, rx) = sync_channel::<ScheduleKind>(8);
+fn enqueue_play(cue: SoundCue) -> bool {
+    static AUDIO_TX: LazyLock<SyncSender<SoundCue>> = LazyLock::new(|| {
+        let (tx, rx) = sync_channel::<SoundCue>(8);
         let _ = std::thread::Builder::new()
             .name("seal-timer-audio".into())
             .spawn(move || {
-                while let Ok(k) = rx.recv() {
-                    play_blocking(k);
+                while let Ok(cue) = rx.recv() {
+                    play_blocking(cue);
                 }
             });
         tx
     });
-    // UI 스레드를 절대 막지 않는다.
-    let _ = tx.try_send(kind);
+    AUDIO_TX.try_send(cue).is_ok()
 }
 
-#[cfg(windows)]
-fn cached_wav_u16(kind: ScheduleKind) -> &'static [u16] {
-    static COUNTDOWN: OnceLock<Vec<u16>> = OnceLock::new();
-    static INTERVAL: OnceLock<Vec<u16>> = OnceLock::new();
-    static ALARM: OnceLock<Vec<u16>> = OnceLock::new();
-    let slot = match kind {
-        ScheduleKind::Countdown => &COUNTDOWN,
-        ScheduleKind::Interval => &INTERVAL,
-        ScheduleKind::Alarm => &ALARM,
-    };
-    slot.get_or_init(|| {
-        let bytes = synthesize_wav(kind);
-        bytes
+#[cfg(any(windows, target_os = "macos", test))]
+fn cache_slot<T>(slots: &[OnceLock<Vec<T>>; 5], cue: SoundCue) -> &OnceLock<Vec<T>> {
+    let [countdown, interval, alarm, failed, approval] = slots;
+    match cue {
+        SoundCue::Countdown => countdown,
+        SoundCue::Interval => interval,
+        SoundCue::Alarm => alarm,
+        SoundCue::Failed => failed,
+        SoundCue::Approval => approval,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn cached_wav_u16(cue: SoundCue) -> &'static [u16] {
+    static SLOTS: [OnceLock<Vec<u16>>; 5] = [const { OnceLock::new() }; 5];
+    cache_slot(&SLOTS, cue).get_or_init(|| {
+        synthesize_cue_wav(cue)
             .as_chunks::<2>()
             .0
             .iter()
@@ -229,10 +269,10 @@ fn cached_wav_u16(kind: ScheduleKind) -> &'static [u16] {
 }
 
 #[cfg(windows)]
-fn play_blocking(kind: ScheduleKind) {
+fn play_blocking(cue: SoundCue) {
     use windows::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
     use windows::core::PCWSTR;
-    let wav = cached_wav_u16(kind);
+    let wav = cached_wav_u16(cue);
     // SAFETY: `wav`는 `'static` 수명의 2바이트 정렬된 유효한 RIFF/WAVE 버퍼이며
     // `SND_SYNC`로 호출 동안 버퍼가 유지되고 `SND_MEMORY`가 바이트 이미지로 해석한다.
     unsafe {
@@ -244,24 +284,15 @@ fn play_blocking(kind: ScheduleKind) {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn cached_wav_bytes(kind: ScheduleKind) -> &'static [u8] {
-    static COUNTDOWN: OnceLock<Vec<u8>> = OnceLock::new();
-    static INTERVAL: OnceLock<Vec<u8>> = OnceLock::new();
-    static ALARM: OnceLock<Vec<u8>> = OnceLock::new();
-    let slot = match kind {
-        ScheduleKind::Countdown => &COUNTDOWN,
-        ScheduleKind::Interval => &INTERVAL,
-        ScheduleKind::Alarm => &ALARM,
-    };
-    slot.get_or_init(|| synthesize_wav(kind))
+#[cfg(any(target_os = "macos", test))]
+fn cached_wav_bytes(cue: SoundCue) -> &'static [u8] {
+    static SLOTS: [OnceLock<Vec<u8>>; 5] = [const { OnceLock::new() }; 5];
+    cache_slot(&SLOTS, cue).get_or_init(|| synthesize_cue_wav(cue))
 }
 
 #[cfg(target_os = "macos")]
-fn play_blocking(kind: ScheduleKind) {
-    use std::io::Write;
-    // `tempfile`은 난수 이름 + `O_CREAT|O_EXCL` + `0o600`으로 만들어 심볼릭 링크를
-    // 따라가지 않고(CWE-377/59), `NamedTempFile` Drop 시 자동 삭제한다.
+fn play_blocking(cue: SoundCue) {
+    // NamedTempFile은 임의 이름·O_EXCL·0600으로 만들고 afplay 종료 후 삭제된다.
     let Ok(mut tmp) = tempfile::Builder::new()
         .prefix("seal-timer-sound-")
         .suffix(".wav")
@@ -269,7 +300,7 @@ fn play_blocking(kind: ScheduleKind) {
     else {
         return;
     };
-    if tmp.write_all(cached_wav_bytes(kind)).is_ok() && tmp.flush().is_ok() {
+    if tmp.write_all(cached_wav_bytes(cue)).is_ok() && tmp.flush().is_ok() {
         let _ = std::process::Command::new("/usr/bin/afplay")
             .arg(tmp.path())
             .status();
@@ -277,113 +308,127 @@ fn play_blocking(kind: ScheduleKind) {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn play_blocking(kind: ScheduleKind) {
-    let _ = kind;
-}
+fn play_blocking(_: SoundCue) {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    fn parse_samples(wav: &[u8]) -> Vec<i16> {
-        assert!(wav.len() >= 44);
-        assert_eq!(&wav[0..4], b"RIFF");
-        assert_eq!(&wav[8..12], b"WAVE");
-        assert_eq!(&wav[12..16], b"fmt ");
-        assert_eq!(u16::from_le_bytes([wav[20], wav[21]]), 1, "PCM");
-        assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1, "mono");
-        assert_eq!(
-            u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]),
-            SAMPLE_RATE
-        );
-        assert_eq!(u16::from_le_bytes([wav[34], wav[35]]), 16, "16-bit");
-        assert_eq!(&wav[36..40], b"data");
-        let data_len = u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]) as usize;
-        assert_eq!(wav.len(), 44 + data_len);
-        assert_eq!(wav.len() % 2, 0);
-        wav[44..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| i16::from_le_bytes(*c))
-            .collect()
-    }
-
-    fn zero_crossings_hz(samples: &[i16]) -> f32 {
-        let crossings = samples
-            .windows(2)
-            .filter(|w| (w[0] <= 0 && w[1] > 0) || (w[0] >= 0 && w[1] < 0))
-            .count();
-        (crossings as f32 * SAMPLE_RATE as f32) / (2.0 * samples.len() as f32)
-    }
 
     #[test]
-    fn synthesized_wavs_are_valid_comfortable_and_distinct_per_kind() {
-        let cd = synthesize_wav(ScheduleKind::Countdown);
-        let iv = synthesize_wav(ScheduleKind::Interval);
-        let al = synthesize_wav(ScheduleKind::Alarm);
-        assert_ne!(cd, iv);
-        assert_ne!(cd, al);
-        assert_ne!(iv, al);
-
-        let mut freqs = Vec::new();
-        for (kind, wav) in [
-            (ScheduleKind::Countdown, &cd),
-            (ScheduleKind::Interval, &iv),
-            (ScheduleKind::Alarm, &al),
+    fn cues_are_distinct_deterministic_pcm_with_soft_edges_and_headroom() {
+        let mut previous = Vec::new();
+        for (cue, frames, duration) in [
+            (SoundCue::Countdown, 20286usize, 380..=520),
+            (SoundCue::Interval, 14112, 260..=380),
+            (SoundCue::Alarm, 36162, 650..=950),
+            (SoundCue::Failed, 24696, 420..=620),
+            (SoundCue::Approval, 12789, 220..=360),
         ] {
-            let s = parse_samples(wav);
-            let ms = (s.len() * 1000) / SAMPLE_RATE as usize;
+            let wav = synthesize_cue_wav(cue);
+            assert_eq!(wav.len(), 44 + frames * 2);
+            assert_eq!(&wav[..4], b"RIFF");
+            assert_eq!(&wav[4..8], &((wav.len() - 8) as u32).to_le_bytes());
+            assert_eq!(&wav[8..24], b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+            assert_eq!(&wav[24..28], &44100u32.to_le_bytes());
+            assert_eq!(&wav[28..32], &88200u32.to_le_bytes());
+            assert_eq!(&wav[32..40], b"\x02\0\x10\0data");
+            assert_eq!(&wav[40..44], &((frames * 2) as u32).to_le_bytes());
+            assert!(duration.contains(&(frames * 1000 / 44100)));
+            let samples = wav[44..].as_chunks::<2>().0;
+            let mut sum = 0i64;
+            let mut peak = 0;
+            for (i, bytes) in samples.iter().enumerate() {
+                let sample = i16::from_le_bytes(*bytes);
+                sum += i64::from(sample);
+                peak = peak.max(sample.unsigned_abs());
+                if i < 16 || i >= frames - 16 {
+                    assert!(sample.unsigned_abs() < 500, "{cue:?} edge {i}");
+                }
+            }
+            assert_eq!(samples[0], [0, 0]);
+            assert_eq!(samples[frames - 1], [0, 0]);
             assert!(
-                (150..=700).contains(&ms),
-                "{kind:?} duration {ms}ms out of range"
+                (2000..=22000).contains(&peak) && peak < 31000,
+                "{cue:?}: {peak}"
             );
-            let peak = s.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
+            assert!(sum.abs() < 150 * frames as i64, "{cue:?}: DC offset");
+            assert!(wav == synthesize_cue_wav(cue));
+            assert!(cached_wav_bytes(cue) == wav);
             assert!(
-                peak > 1500 && peak < 16_000,
-                "{kind:?} peak {peak} not comfortable"
+                cached_wav_u16(cue)
+                    .iter()
+                    .flat_map(|w| w.to_ne_bytes())
+                    .eq(wav.iter().copied())
             );
-            // 첫 음 안정 구간(15ms..55ms)의 추정 주파수
-            let a = (SAMPLE_RATE as usize * 15) / 1000;
-            let b = (SAMPLE_RATE as usize * 55) / 1000;
-            freqs.push(zero_crossings_hz(&s[a..b]));
+            assert!(!previous.contains(&wav));
+            previous.push(wav);
         }
-        // Countdown(523Hz) < Alarm(659Hz) < Interval(880Hz)
-        assert!(
-            freqs[0] + 60.0 < freqs[2] && freqs[2] + 100.0 < freqs[1],
-            "distinct first-note frequencies expected: {freqs:?}"
-        );
     }
 
     #[test]
-    fn sound_off_never_plays_and_logs_played_false() {
+    fn schedule_api_maps_to_the_same_cues() {
+        for (kind, cue, slug, profile) in [
+            (
+                ScheduleKind::Countdown,
+                SoundCue::Countdown,
+                "countdown",
+                "eva_countdown_lock",
+            ),
+            (
+                ScheduleKind::Interval,
+                SoundCue::Interval,
+                "interval",
+                "eva_interval_telemetry",
+            ),
+            (
+                ScheduleKind::Alarm,
+                SoundCue::Alarm,
+                "alarm",
+                "eva_alarm_klaxon",
+            ),
+        ] {
+            assert_eq!(SoundCue::from(kind), cue);
+            assert_eq!(kind_slug(kind), slug);
+            assert_eq!(profile_name(kind), profile);
+            assert!(synthesize_wav(kind) == synthesize_cue_wav(cue));
+        }
+    }
+
+    #[test]
+    fn mute_skips_playback_and_logs_distinguish_rejection_from_mute() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("sound.log");
-        let calls = AtomicUsize::new(0);
-
-        handle_fired_with(ScheduleKind::Countdown, false, Some(&log), |_| {
-            calls.fetch_add(1, Ordering::SeqCst);
-        });
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "sound=false must not play");
-
-        handle_fired_with(ScheduleKind::Interval, true, Some(&log), |_| {
-            calls.fetch_add(1, Ordering::SeqCst);
-        });
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "sound=true must play once");
-
-        handle_fired_with(ScheduleKind::Alarm, true, Some(&log), |_| {
-            calls.fetch_add(1, Ordering::SeqCst);
-        });
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-
-        let text = std::fs::read_to_string(&log).unwrap();
-        let lines: Vec<_> = text.lines().collect();
-        assert_eq!(lines.len(), 3);
-        assert!(
-            lines[0].contains("kind=countdown profile=countdown_rise sound=false played=false")
+        handle_event_with(SoundCue::Failed, false, Some(&log), |_| panic!("muted"));
+        let (tx, rx) = sync_channel(1);
+        for cue in [SoundCue::Failed, SoundCue::Approval] {
+            for _ in 0..2 {
+                let play = |c| tx.try_send(c).is_ok();
+                if cue == SoundCue::Failed {
+                    handle_event_with(cue, true, Some(&log), play);
+                } else {
+                    preview_with(cue, Some(&log), play);
+                }
+            }
+            assert_eq!(rx.try_recv(), Ok(cue));
+        }
+        let text = std::fs::read_to_string(log).unwrap();
+        let lines: Vec<_> = text
+            .lines()
+            .map(|line| {
+                let (ts, rest) = line.split_once(' ').unwrap();
+                assert!(ts.strip_prefix("ts_ms=").unwrap().parse::<u64>().is_ok());
+                rest
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "kind=failed profile=eva_command_fault sound=false played=false source=event",
+                "kind=failed profile=eva_command_fault sound=true played=true source=event",
+                "kind=failed profile=eva_command_fault sound=true played=false source=event",
+                "kind=approval profile=eva_approval_ping sound=true played=true source=preview",
+                "kind=approval profile=eva_approval_ping sound=true played=false source=preview",
+            ]
         );
-        assert!(lines[1].contains("kind=interval profile=interval_pulse sound=true played=true"));
-        assert!(lines[2].contains("kind=alarm profile=alarm_chime sound=true played=true"));
     }
 }

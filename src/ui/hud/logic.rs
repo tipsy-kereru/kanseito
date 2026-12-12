@@ -11,6 +11,7 @@ use seal_timer::settings::{CloseAction, KindNotify, NotifyMethod, NotifyOverride
 use seal_timer::store::{CommandSpec, HistoryEntry, Kind as HistoryKind, Timer, Timers};
 
 use super::super::model::{self, Done};
+use super::super::sound::SoundCue;
 use super::theme::opacity;
 
 /// 남은 시간 표기 단위(UC-14) 및 실행 중 경과(UC-08).
@@ -609,8 +610,8 @@ pub fn map_form_error(err: &str) -> FormErrorField {
 /// 발화·실패·놓침 알림 하나에 대해 실제로 실행할 알림 채널 조합.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotifyDispatch {
-    /// `Fired`일 때만 `Some((종류, 소리 켜짐 여부))`. `Failed`/`Missed`는 `None`.
-    pub sound_event: Option<(ScheduleKind, bool)>,
+    /// 발화·실패의 알림음과 유효한 소리 설정. 놓침은 무음이다.
+    pub sound_event: Option<(SoundCue, bool)>,
     pub banner: bool,
     pub edge_glow: bool,
     pub os_toast: bool,
@@ -627,20 +628,24 @@ pub fn resolve_notify_dispatch(notice: &Notice, settings: &Settings) -> NotifyDi
             let sk = notice.schedule_kind.unwrap_or(ScheduleKind::Countdown);
             let eff = settings.notify_for_kind(sk, &notice.notify_override);
             NotifyDispatch {
-                sound_event: Some((sk, eff.sound)),
+                sound_event: Some((sk.into(), eff.sound)),
                 banner: eff.methods.contains(&NotifyMethod::Banner),
                 edge_glow: eff.methods.contains(&NotifyMethod::EdgeGlow),
                 os_toast: eff.methods.contains(&NotifyMethod::OsToast),
                 app_popup: eff.methods.contains(&NotifyMethod::AppPopup),
             }
         }
-        NoticeKind::Failed => NotifyDispatch {
-            sound_event: None,
-            banner: false,
-            edge_glow: false,
-            os_toast: true,
-            app_popup: true,
-        },
+        NoticeKind::Failed => {
+            let sk = notice.schedule_kind.unwrap_or(ScheduleKind::Countdown);
+            let eff = settings.notify_for_kind(sk, &notice.notify_override);
+            NotifyDispatch {
+                sound_event: Some((SoundCue::Failed, eff.sound)),
+                banner: false,
+                edge_glow: false,
+                os_toast: true,
+                app_popup: true,
+            }
+        }
         NoticeKind::Missed => NotifyDispatch {
             sound_event: None,
             banner: false,
@@ -1390,6 +1395,8 @@ pub fn pending_approval_hash(timer: &Timer) -> Option<String> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PendingPopupTracker {
     seen_pending: HashSet<(String, String)>,
+    // 큐 등록과 실제 표시를 구분한다. 같은 세션에서 이전 해시로 되돌아가도 재생하지 않는다.
+    surfaced: HashSet<(String, String)>,
     pending_queue: VecDeque<(String, String)>,
     active: Option<(String, String)>,
 }
@@ -1401,6 +1408,26 @@ impl PendingPopupTracker {
 
     pub fn active_item(&self) -> Option<&(String, String)> {
         self.active.as_ref()
+    }
+
+    /// 창 열기 성공 또는 항목 교체 후에만 호출한다. 대기열·배지 갱신은 표시가 아니다.
+    pub fn approval_sound_on_display(
+        &mut self,
+        id: &str,
+        hash: &str,
+        timer: &Timer,
+        settings: &Settings,
+    ) -> Option<bool> {
+        let active = self.active.as_ref()?;
+        if !settings.auto_approval_popup
+            || active.0 != id
+            || active.1 != hash
+            || pending_approval_hash(timer).as_deref() != Some(hash)
+            || !self.surfaced.insert(active.clone())
+        {
+            return None;
+        }
+        Some(settings.notify_for(timer).sound)
     }
 
     /// 현재 표시 중인 항목을 포함한 전체 잔여 건수(`1 / N`의 `N`).
@@ -2132,7 +2159,7 @@ mod tests {
         assert_eq!(
             resolve_notify_dispatch(&all4, &cfg),
             NotifyDispatch {
-                sound_event: Some((ScheduleKind::Countdown, true)),
+                sound_event: Some((SoundCue::Countdown, true)),
                 banner: true,
                 edge_glow: true,
                 os_toast: true,
@@ -2151,7 +2178,7 @@ mod tests {
         assert_eq!(
             resolve_notify_dispatch(&none0, &cfg),
             NotifyDispatch {
-                sound_event: Some((ScheduleKind::Interval, false)),
+                sound_event: Some((SoundCue::Interval, false)),
                 banner: false,
                 edge_glow: false,
                 os_toast: false,
@@ -2173,7 +2200,7 @@ mod tests {
         assert_eq!(
             resolve_notify_dispatch(&ov, &cfg),
             NotifyDispatch {
-                sound_event: Some((ScheduleKind::Interval, true)),
+                sound_event: Some((SoundCue::Interval, true)),
                 banner: true,
                 edge_glow: true,
                 os_toast: false,
@@ -2181,29 +2208,51 @@ mod tests {
             }
         );
 
+        let mut alarm = Notice {
+            schedule_kind: Some(ScheduleKind::Alarm),
+            ..all4
+        };
+        for on in [true, false] {
+            alarm.notify_override.sound = Some(on);
+            assert_eq!(
+                resolve_notify_dispatch(&alarm, &cfg).sound_event,
+                Some((SoundCue::Alarm, on))
+            );
+        }
+
         // 보안 불변식: Failed는 설정/오버라이드가 모두 꺼져 있어도 항상 OS 토스트 + 앱 팝업!
         let silent_ov = NotifyOverride {
             sound: Some(false),
             methods: Some(Default::default()),
         };
         for body in [scheduler::FAILED_BODY, scheduler::LOST_BODY] {
-            let failed = Notice {
-                title: "실패".into(),
-                body: body.into(),
-                kind: NoticeKind::Failed,
-                schedule_kind: Some(ScheduleKind::Interval),
-                notify_override: silent_ov.clone(),
-            };
-            assert_eq!(
-                resolve_notify_dispatch(&failed, &cfg),
-                NotifyDispatch {
-                    sound_event: None,
-                    banner: false,
-                    edge_glow: false,
-                    os_toast: true,
-                    app_popup: true,
-                }
-            );
+            for (kind, sound, expected) in [
+                (None, None, true),
+                (Some(ScheduleKind::Interval), None, false),
+                (Some(ScheduleKind::Countdown), Some(false), false),
+                (Some(ScheduleKind::Interval), Some(true), true),
+            ] {
+                let failed = Notice {
+                    title: "실패".into(),
+                    body: body.into(),
+                    kind: NoticeKind::Failed,
+                    schedule_kind: kind,
+                    notify_override: NotifyOverride {
+                        sound,
+                        methods: Some(Default::default()),
+                    },
+                };
+                assert_eq!(
+                    resolve_notify_dispatch(&failed, &cfg),
+                    NotifyDispatch {
+                        sound_event: Some((SoundCue::Failed, expected)),
+                        banner: false,
+                        edge_glow: false,
+                        os_toast: true,
+                        app_popup: true,
+                    }
+                );
+            }
         }
 
         // 보안 불변식: Missed는 설정/오버라이드와 무관하게 항상 OS 토스트!
@@ -2738,6 +2787,56 @@ mod tests {
             },
             notify: Default::default(),
         }
+    }
+
+    #[test]
+    fn only_valid_newly_displayed_external_items_request_approval_sound() {
+        let now = Timestamp::now();
+        let mut cfg = Settings::default();
+        cfg.notify.interval.sound = false;
+        let first = mk_pending_cmd_timer(now, "echo one", Phase::Pending);
+        let mut second = mk_pending_cmd_timer(now, "echo two", Phase::Pending);
+        second.notify.sound = Some(true);
+        let h1 = pending_approval_hash(&first).unwrap();
+        let h2 = pending_approval_hash(&second).unwrap();
+        let mut timers = Timers::new();
+        timers.insert("a".into(), first.clone());
+        timers.insert("b".into(), second.clone());
+        let mut tr = PendingPopupTracker::new();
+        tr.sync_timers(&timers, true);
+        // 등록·열기 중단은 표시가 아니며 뒤의 항목·오래된 해시도 소비하지 않는다.
+        assert!(tr.surfaced.is_empty());
+        assert_eq!(tr.approval_sound_on_display("b", &h2, &second, &cfg), None);
+        assert_eq!(tr.approval_sound_on_display("a", &h1, &second, &cfg), None);
+        cfg.auto_approval_popup = false;
+        assert_eq!(tr.approval_sound_on_display("a", &h1, &first, &cfg), None);
+        cfg.auto_approval_popup = true;
+        assert_eq!(
+            tr.approval_sound_on_display("a", &h1, &first, &cfg),
+            Some(false)
+        );
+        tr.sync_timers(&timers, true);
+        assert_eq!(tr.approval_sound_on_display("a", &h1, &first, &cfg), None);
+        tr.advance_if_active("a", &h1);
+        assert_eq!(
+            tr.approval_sound_on_display("b", &h2, &second, &cfg),
+            Some(true)
+        );
+        assert_eq!(tr.approval_sound_on_display("b", &h2, &second, &cfg), None);
+        tr.advance_if_active("b", &h2);
+        tr.sync_timers(&timers, true);
+        assert_eq!(tr.approval_sound_on_display("a", &h1, &first, &cfg), None);
+        timers.insert("a".into(), second.clone());
+        tr.sync_timers(&timers, true);
+        assert_eq!(
+            tr.approval_sound_on_display("a", &h2, &second, &cfg),
+            Some(true)
+        );
+        assert_eq!(tr.approval_sound_on_display("a", &h2, &second, &cfg), None);
+        tr.mark_seen("c", &h1);
+        timers.insert("c".into(), first.clone());
+        tr.sync_timers(&timers, true);
+        assert_eq!(tr.approval_sound_on_display("c", &h1, &first, &cfg), None);
     }
 
     #[test]
