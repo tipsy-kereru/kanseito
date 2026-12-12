@@ -2,6 +2,7 @@
 //! 앱 안 알림(UC-06 `HudNotice`), 발화·실패·결과 유실 팝업(UC-10/11/11b).
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -1704,6 +1705,7 @@ pub struct SettingsDialogView {
     save_error: Option<String>,
     close_focus: [FocusHandle; 2],
     reuse_focus: FocusHandle,
+    auto_approval_focus: FocusHandle,
     sound_focus: [FocusHandle; 3],
     method_focus: [[FocusHandle; 4]; 3],
     cancel_focus: FocusHandle,
@@ -1726,6 +1728,7 @@ impl SettingsDialogView {
     ) -> Self {
         let close_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let reuse_focus = cx.focus_handle().tab_stop(true);
+        let auto_approval_focus = cx.focus_handle().tab_stop(true);
         let sound_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let method_focus =
             std::array::from_fn(|_| std::array::from_fn(|_| cx.focus_handle().tab_stop(true)));
@@ -1742,6 +1745,7 @@ impl SettingsDialogView {
             save_error: None,
             close_focus,
             reuse_focus,
+            auto_approval_focus,
             sound_focus,
             method_focus,
             cancel_focus,
@@ -1758,9 +1762,10 @@ impl SettingsDialogView {
     }
 
     pub fn focus_order(&self) -> Vec<FocusHandle> {
-        let mut out = Vec::with_capacity(20);
+        let mut out = Vec::with_capacity(21);
         out.extend(self.close_focus.iter().cloned());
         out.push(self.reuse_focus.clone());
+        out.push(self.auto_approval_focus.clone());
         for k in 0..3 {
             out.push(self.sound_focus[k].clone());
             out.extend(self.method_focus[k].iter().cloned());
@@ -2042,7 +2047,56 @@ impl Render for SettingsDialogView {
                             .child("끄면 완료 보드·끝난 행에서 \"다시 시작\" 버튼을 숨깁니다. 명령이 달린 타이머는 재사용 시 승인 대기로 돌아갑니다."),
                     ),
             )
-            // 3. 종류별 발화 알림
+            // 3. 외부 명령 승인 자동 팝업 (N14 · UC-24)
+            .child(
+                div()
+                    .w_full()
+                    .pb(px(dim::S3))
+                    .border_b_1()
+                    .border_color(t.line)
+                    .flex()
+                    .flex_col()
+                    .gap(px(dim::S2))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(dim::S2))
+                            .child(
+                                div()
+                                    .text_color(t.ink)
+                                    .hud_type(HudType::Sub)
+                                    .child("외부 명령 승인"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(t.ink_soft)
+                                    .hud_type(HudType::EnMicro)
+                                    .child("AUTO APPROVAL POPUP"),
+                            ),
+                    )
+                    .child(
+                        HudToggle::new(
+                            "set-auto-approval-popup",
+                            "외부 CLI·MCP 명령 등록 시 승인 팝업 자동 열기",
+                        )
+                        .checked(self.draft.auto_approval_popup)
+                        .theme(t)
+                        .track_focus(&self.auto_approval_focus)
+                        .accessibility_id("settings-auto-approval-popup")
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.draft.auto_approval_popup = !v.draft.auto_approval_popup;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        div()
+                            .text_color(t.ink_soft)
+                            .hud_type(HudType::Note)
+                            .child("끄면 자동 팝업을 띄우지 않으며, 메인 창 목록의 \"승인…\" 버튼으로 수동 승인은 계속할 수 있습니다(기본 켜짐 · UC-24)."),
+                    ),
+            )
+            // 4. 종류별 발화 알림
             .child(
                 div()
                     .w_full()
@@ -2502,6 +2556,639 @@ pub fn render_clear_done_dialog(
     .aria_label("완료 비우기 확인")
     .actions(actions)
     .theme(t)
+}
+
+// ───── N14 Option A: 독립 프레임리스 외부 명령 승인 팝업 (`UC-24`, 640×640, 비활성 최상위) ─────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApprovalPopupMode {
+    Review,
+    ConfirmReject,
+}
+
+#[derive(Clone, Debug)]
+pub struct ApprovalPopupItem {
+    pub id: String,
+    pub title: String,
+    pub schedule_desc: String,
+    pub spec: CommandSpec,
+    pub snapshot: ApproveSnapshot,
+    pub store_dir: PathBuf,
+}
+
+impl ApprovalPopupItem {
+    pub fn from_timer(id: String, timer: &Timer, store_dir: PathBuf) -> Option<Self> {
+        let spec = timer.command.clone()?;
+        let snapshot = ApproveSnapshot::from_spec(&spec);
+        Some(ApprovalPopupItem {
+            id,
+            title: timer.title.clone(),
+            schedule_desc: model::describe(&timer.schedule),
+            spec,
+            snapshot,
+            store_dir,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalPopupAction {
+    Approve,
+    RejectConfirm,
+    Defer,
+}
+
+pub type ApprovalActionFn =
+    Rc<dyn Fn(ApprovalPopupAction, &ApprovalPopupItem, &mut Window, &mut App)>;
+
+pub struct ApprovalPopupView {
+    item: ApprovalPopupItem,
+    queue_total: usize,
+    mode: ApprovalPopupMode,
+    error_banner: Option<(SharedString, SharedString)>,
+    on_action: ApprovalActionFn,
+    root_focus: FocusHandle,
+    reject_focus: FocusHandle,
+    close_focus: FocusHandle,
+    ok_focus: FocusHandle,
+    reject_cancel_focus: FocusHandle,
+    reject_confirm_focus: FocusHandle,
+}
+
+impl ApprovalPopupView {
+    pub fn new(
+        item: ApprovalPopupItem,
+        queue_total: usize,
+        on_action: ApprovalActionFn,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let root_focus = cx.focus_handle();
+        let reject_focus = cx.focus_handle().tab_stop(true);
+        let close_focus = cx.focus_handle().tab_stop(true);
+        let ok_focus = cx.focus_handle().tab_stop(true);
+        let reject_cancel_focus = cx.focus_handle().tab_stop(true);
+        let reject_confirm_focus = cx.focus_handle().tab_stop(true);
+        // Window::focus는 GPUI 내부 포커스만 설정한다(OS 창 활성화·포커스 탈취 없음).
+        root_focus.focus(window, cx);
+        ApprovalPopupView {
+            item,
+            queue_total: queue_total.max(1),
+            mode: ApprovalPopupMode::Review,
+            error_banner: None,
+            on_action,
+            root_focus,
+            reject_focus,
+            close_focus,
+            ok_focus,
+            reject_cancel_focus,
+            reject_confirm_focus,
+        }
+    }
+
+    pub fn item_key(&self) -> (&str, &str) {
+        (&self.item.id, &self.item.snapshot.hash.0)
+    }
+
+    pub fn queue_total(&self) -> usize {
+        self.queue_total
+    }
+
+    pub fn has_error_banner(&self) -> bool {
+        self.error_banner.is_some()
+    }
+
+    pub fn set_item(
+        &mut self,
+        item: ApprovalPopupItem,
+        queue_total: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.item = item;
+        self.queue_total = queue_total.max(1);
+        self.mode = ApprovalPopupMode::Review;
+        self.error_banner = None;
+        cx.notify();
+    }
+
+    pub fn set_queue_total(&mut self, queue_total: usize, cx: &mut Context<Self>) {
+        let next = queue_total.max(1);
+        if self.queue_total != next {
+            self.queue_total = next;
+            cx.notify();
+        }
+    }
+
+    pub fn set_error_banner(
+        &mut self,
+        heading: impl Into<SharedString>,
+        msg: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.mode = ApprovalPopupMode::Review;
+        self.error_banner = Some((heading.into(), msg.into()));
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if e.keystroke.key == "escape" {
+            cx.stop_propagation();
+            match self.mode {
+                ApprovalPopupMode::ConfirmReject => {
+                    self.mode = ApprovalPopupMode::Review;
+                    cx.notify();
+                }
+                ApprovalPopupMode::Review => {
+                    let cb = self.on_action.clone();
+                    let item = self.item.clone();
+                    cb(ApprovalPopupAction::Defer, &item, window, cx);
+                }
+            }
+        }
+    }
+}
+
+impl Render for ApprovalPopupView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = HudTheme::normal();
+        let up_id = self.item.id.to_ascii_uppercase();
+        let (title_ko, title_en, aria) = match self.mode {
+            ApprovalPopupMode::Review => (
+                "승인요청",
+                format!("APPROVAL REQUIRED · {up_id} · EXTERNAL"),
+                "외부 명령 승인 요청",
+            ),
+            ApprovalPopupMode::ConfirmReject => (
+                "거부·삭제",
+                format!("REJECT AND DELETE · {up_id}"),
+                "거부하고 삭제",
+            ),
+        };
+
+        let queue_chip = (self.queue_total > 1).then(|| {
+            let label = format!("대기 중 1 / {}", self.queue_total);
+            div()
+                .id("popup-approve-queue")
+                .role(Role::Status)
+                .accessibility_id("popup-approve-queue")
+                .aria_label(label.clone())
+                .flex_none()
+                .self_center()
+                .mr(px(dim::S2))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(28.))
+                .px(px(10.))
+                .border_2()
+                .border_color(t.amber)
+                .rounded(px(dim::RADIUS))
+                .child(div().size(px(8.)).flex_none().bg(t.amber))
+                .child(
+                    div()
+                        .text_color(t.amber)
+                        .hud_type(HudType::Caption)
+                        .whitespace_nowrap()
+                        .child(label),
+                )
+        });
+
+        let head = div()
+            .flex_none()
+            .flex()
+            .items_stretch()
+            .border_b_2()
+            .border_color(t.ink)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .py(px(10.))
+                    .pl(px(dim::S4))
+                    .pr(px(dim::S2))
+                    .child(
+                        div()
+                            .text_color(t.ink)
+                            .hud_type(HudType::Title)
+                            .child(title_ko),
+                    )
+                    .child(
+                        div()
+                            .mt(px(3.))
+                            .text_color(t.ink_soft)
+                            .hud_type(HudType::En)
+                            .child(title_en),
+                    ),
+            )
+            .children(queue_chip)
+            .child(
+                div()
+                    .w(px(48.))
+                    .flex_none()
+                    .flex()
+                    .items_stretch()
+                    .py(px(10.))
+                    .pl(px(10.))
+                    .pr(px(dim::S4))
+                    .child(hazard(7.0, 14.0, t.danger).w(px(22.)).h_full()),
+            );
+
+        let body_content: AnyElement = match self.mode {
+            ApprovalPopupMode::Review => {
+                let spec = &self.item.spec;
+                let chars = spec.command.chars().count();
+                let lines = spec.command.split('\n').count();
+
+                let what = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_baseline()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_color(t.ink)
+                                    .hud_type(HudType::Sub)
+                                    .child(self.item.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_color(t.ink_soft)
+                                    .hud_type(HudType::Note)
+                                    .child(format!("· {} · 외부 등록", self.item.schedule_desc)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_color(t.ink_soft)
+                            .hud_type(HudType::Note)
+                            .child(format!(
+                                "아래 명령을 이 내용 그대로 실행합니다. 총 {chars}자 · {lines}줄 — 스크롤해서 끝까지 확인하세요."
+                            )),
+                    );
+
+                let err_band = self.error_banner.as_ref().map(|(heading, msg)| {
+                    div()
+                        .id("popup-approve-error")
+                        .role(Role::Alert)
+                        .accessibility_id("popup-approve-error")
+                        .aria_label(msg.clone())
+                        .w_full()
+                        .flex()
+                        .items_stretch()
+                        .gap(px(dim::S3))
+                        .py(px(8.))
+                        .pl(px(10.))
+                        .pr(px(dim::S3))
+                        .border_2()
+                        .border_color(t.danger)
+                        .rounded(px(dim::RADIUS))
+                        .child(hazard(7.0, 14.0, t.danger).w(px(18.)).flex_none())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_color(t.danger)
+                                        .hud_type(HudType::Caption)
+                                        .child(heading.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(t.ink)
+                                        .hud_type(HudType::Note)
+                                        .child(msg.clone()),
+                                ),
+                        )
+                });
+
+                let cmd_box = div()
+                    .occlude()
+                    .w_full()
+                    .min_w_0()
+                    .border_2()
+                    .border_color(t.ink_soft)
+                    .rounded(px(dim::RADIUS))
+                    .child(
+                        div()
+                            .id("popup-approve-command")
+                            .w_full()
+                            .min_w_0()
+                            .max_h(px(164.))
+                            .py(px(dim::S2))
+                            .pl(px(10.))
+                            .pr(px(18.))
+                            .child(visible_mono(&spec.command, HudType::Code, &t))
+                            .overflow_y_scrollbar(),
+                    );
+
+                let cwd_el: AnyElement = match &spec.cwd {
+                    Some(raw) => div()
+                        .occlude()
+                        .id("popup-approve-cwd")
+                        .w_full()
+                        .min_w_0()
+                        .max_h(px(48.))
+                        .pr(px(16.))
+                        .child(visible_mono(raw, HudType::Code, &t))
+                        .overflow_y_scrollbar()
+                        .into_any_element(),
+                    None => div()
+                        .w_full()
+                        .min_w_0()
+                        .text_color(t.ink)
+                        .hud_type(HudType::Code)
+                        .child(format!("(데이터 폴더) {}", self.item.store_dir.display()))
+                        .into_any_element(),
+                };
+
+                let timeout_val = div().text_color(t.ink).hud_type(HudType::Ui).child(format!(
+                    "{} ({}초)",
+                    model::fmt_secs(spec.timeout_secs.into()).unwrap_or_default(),
+                    spec.timeout_secs
+                ));
+
+                let hash_val = div()
+                    .id("popup-approve-sha256")
+                    .w_full()
+                    .min_w_0()
+                    .text_color(t.ink)
+                    .hud_type(HudType::Code)
+                    .child(self.item.snapshot.hash_display.clone());
+
+                let f10_warn = div()
+                    .w_full()
+                    .pt(px(dim::S2))
+                    .border_t_1()
+                    .border_color(t.line)
+                    .text_color(t.ink_soft)
+                    .hud_type(HudType::Caption)
+                    .child(
+                        "승인은 명령·위치·제한시간 전체에 적용됩니다. 승인하면 바로 활성이 되어 다음 회차부터 실행됩니다(일시정지 해제). \
+                         이 창을 연 뒤 명령이 바뀌면 승인은 실패합니다.",
+                    );
+
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(dim::S3))
+                    .child(what)
+                    .children(model::command_warning(spec).map(|w| warning_line(w, &t)))
+                    .children(err_band)
+                    .child(form_field_row("명령", "COMMAND", false, cmd_box, &t))
+                    .child(form_field_row("위치", "CWD", false, cwd_el, &t))
+                    .child(form_field_row("제한", "TIMEOUT", false, timeout_val, &t))
+                    .child(form_field_row("해시", "SHA-256", false, hash_val, &t))
+                    .child(f10_warn)
+                    .into_any_element()
+            }
+            ApprovalPopupMode::ConfirmReject => {
+                let cmd_preview = div()
+                    .occlude()
+                    .w_full()
+                    .min_w_0()
+                    .border_1()
+                    .border_color(t.ink_soft)
+                    .rounded(px(dim::RADIUS))
+                    .child(
+                        div()
+                            .id("popup-reject-cmd-preview")
+                            .w_full()
+                            .min_w_0()
+                            .max_h(px(140.))
+                            .py(px(dim::S2))
+                            .pl(px(10.))
+                            .pr(px(18.))
+                            .child(visible_mono(&self.item.spec.command, HudType::Code, &t))
+                            .overflow_y_scrollbar(),
+                    );
+
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(dim::S3))
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(dim::S4))
+                            .border_2()
+                            .border_color(t.danger)
+                            .rounded(px(dim::RADIUS))
+                            .flex()
+                            .flex_col()
+                            .gap(px(dim::S3))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_baseline()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_color(t.ink)
+                                            .hud_type(HudType::Sub)
+                                            .child(self.item.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(t.ink_soft)
+                                            .hud_type(HudType::Note)
+                                            .child(format!("· {}", self.item.schedule_desc)),
+                                    ),
+                            )
+                            .child(div().text_color(t.ink).hud_type(HudType::Body).child(
+                                "이 명령을 승인하지 않고 타이머를 삭제합니다. 되돌릴 수 없습니다.",
+                            ))
+                            .child(cmd_preview),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        let body_wrap = div()
+            .id("popup-approve-body")
+            .occlude()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(dim::S4))
+                    .py(px(dim::S3))
+                    .child(body_content),
+            )
+            .overflow_y_scrollbar();
+
+        let (hint_text, buttons): (&'static str, Vec<AnyElement>) = match self.mode {
+            ApprovalPopupMode::Review => {
+                let on_close = self.on_action.clone();
+                let item_close = self.item.clone();
+                let on_ok = self.on_action.clone();
+                let item_ok = self.item.clone();
+                (
+                    "포인터 클릭 전용 · Enter/Space 차단",
+                    vec![
+                        div()
+                            .flex_none()
+                            .occlude()
+                            .child(
+                                HudButton::new("popup-approve-reject", "거부(삭제)…", "REJECT")
+                                    .danger()
+                                    .click_only()
+                                    .theme(t)
+                                    .track_focus(&self.reject_focus)
+                                    .accessibility_id("popup-approve-reject")
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.mode = ApprovalPopupMode::ConfirmReject;
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element(),
+                        div()
+                            .flex_none()
+                            .occlude()
+                            .child(
+                                HudButton::new("popup-approve-close", "닫기", "CLOSE")
+                                    .theme(t)
+                                    .track_focus(&self.close_focus)
+                                    .accessibility_id("popup-approve-close")
+                                    .on_click(move |_, w, cx| {
+                                        on_close(ApprovalPopupAction::Defer, &item_close, w, cx);
+                                    }),
+                            )
+                            .into_any_element(),
+                        div()
+                            .flex_none()
+                            .occlude()
+                            .child(
+                                HudButton::new("popup-approve-ok", "승인", "APPROVE")
+                                    .go()
+                                    .click_only()
+                                    .theme(t)
+                                    .track_focus(&self.ok_focus)
+                                    .accessibility_id("popup-approve-ok")
+                                    .on_click(move |_, w, cx| {
+                                        on_ok(ApprovalPopupAction::Approve, &item_ok, w, cx);
+                                    }),
+                            )
+                            .into_any_element(),
+                    ],
+                )
+            }
+            ApprovalPopupMode::ConfirmReject => {
+                let on_del = self.on_action.clone();
+                let item_del = self.item.clone();
+                (
+                    "삭제: 포인터 전용 · Enter/Space 차단",
+                    vec![
+                        div()
+                            .flex_none()
+                            .occlude()
+                            .child(
+                                HudButton::new("popup-reject-cancel", "취소", "CANCEL")
+                                    .theme(t)
+                                    .track_focus(&self.reject_cancel_focus)
+                                    .accessibility_id("popup-reject-cancel")
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.mode = ApprovalPopupMode::Review;
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element(),
+                        div()
+                            .flex_none()
+                            .occlude()
+                            .child(
+                                HudButton::new("popup-reject-confirm", "삭제", "DELETE")
+                                    .danger()
+                                    .click_only()
+                                    .theme(t)
+                                    .track_focus(&self.reject_confirm_focus)
+                                    .accessibility_id("popup-reject-confirm")
+                                    .on_click(move |_, w, cx| {
+                                        on_del(
+                                            ApprovalPopupAction::RejectConfirm,
+                                            &item_del,
+                                            w,
+                                            cx,
+                                        );
+                                    }),
+                            )
+                            .into_any_element(),
+                    ],
+                )
+            }
+        };
+
+        let footer = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(dim::S3))
+            .pt(px(dim::S2))
+            .px(px(dim::S4))
+            .pb(px(dim::S3))
+            .child(
+                div()
+                    .text_color(t.ink_soft)
+                    .hud_type(HudType::Caption)
+                    .child(hint_text),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(dim::S3))
+                    .children(buttons),
+            );
+
+        div()
+            .id("popup-approve-root")
+            .accessibility_id("popup-approve-root")
+            .role(Role::AlertDialog)
+            .aria_label(aria)
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(t.ground)
+            .text_color(t.ink)
+            .border_2()
+            .border_color(t.ink)
+            .rounded(px(dim::RADIUS))
+            .track_focus(&self.root_focus)
+            .on_key_down(cx.listener(Self::on_key_down))
+            // 빈 배경·헤더 드래그 이동(모든 버튼·스크롤 영역은 .occlude() 보호)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(head)
+                    .child(body_wrap)
+                    .child(footer),
+            )
+    }
 }
 
 // ───── 발화·실패·결과 유실 경보 팝업 (N13 요구 3: HudAlertDialog 356×396, UC-10/11/11b) ─────

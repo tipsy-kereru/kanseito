@@ -115,6 +115,10 @@ impl NotifyOverride {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -123,6 +127,10 @@ pub struct Settings {
     /// 보지 않는다(재사용은 승인을 해제할 뿐이라 보안 게이트가 아니다).
     pub reuse_finished: bool,
     pub notify: KindDefaults,
+    /// 외부 CLI·MCP 명령 타이머 등록 시 독립 승인 팝업(UC-24)을 자동으로 열지 여부(기본 true, N14).
+    /// GUI만 읽는다. 끄더라도 메인 창 목록의 수동 승인은 그대로다(승인 게이트 자체는 바뀌지 않음).
+    #[serde(default = "default_true", alias = "auto_approval_popup")]
+    pub auto_approval_popup: bool,
     /// 알 수 없는 최상위 필드(보존).
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -134,6 +142,7 @@ impl Default for Settings {
             close_action: CloseAction::default(),
             reuse_finished: true,
             notify: KindDefaults::default(),
+            auto_approval_popup: true,
             extra: Map::new(),
         }
     }

@@ -33,15 +33,17 @@ use seal_timer::store::{HistoryEntry, Store, Timer, Timers};
 
 use super::hud::debug_notify;
 use super::hud::dialogs::{
-    ApproveState, ClearDoneConfirmState, DeleteConfirmState, HudFormView, MISSED_MSG, NoticeData,
-    PopupView, SettingsDialogView, approve_now, render_approve_dialog, render_clear_done_dialog,
+    ApprovalActionFn, ApprovalPopupAction, ApprovalPopupItem, ApprovalPopupView, ApproveState,
+    ClearDoneConfirmState, DeleteConfirmState, HudFormView, MISSED_MSG, NoticeData, PopupView,
+    SettingsDialogView, approve_now, render_approve_dialog, render_clear_done_dialog,
     render_delete_dialog,
 };
 use super::hud::fonts::{HudText, HudType};
 use super::hud::logic::{
-    ALERT_H, ALERT_W, BANNER_H, BANNER_SLOT_GAP, BANNER_TOP_OFFSET, BANNER_W, BannerSlotTable,
-    COMPACT_HEADER_WIDTH, COMPACT_WIDTH, CloseOutcome, MAIN_H, MAIN_W, MAX_BANNER_SLOTS, MINIBAR_H,
-    MINIBAR_TOP_OFFSET, MINIBAR_W, clear_done_counts, resolve_close_action,
+    ALERT_H, ALERT_W, APPROVAL_POPUP_H, APPROVAL_POPUP_TOP_OFFSET, APPROVAL_POPUP_W, BANNER_H,
+    BANNER_SLOT_GAP, BANNER_TOP_OFFSET, BANNER_W, BannerSlotTable, COMPACT_HEADER_WIDTH,
+    COMPACT_WIDTH, CloseOutcome, MAIN_H, MAIN_W, MAX_BANNER_SLOTS, MINIBAR_H, MINIBAR_TOP_OFFSET,
+    MINIBAR_W, PendingPopupTracker, clear_done_counts, pending_approval_hash, resolve_close_action,
     resolve_notify_dispatch, should_auto_open_finished, sort_finished_recent_first,
     window_live_gate,
 };
@@ -153,6 +155,456 @@ const MAX_NOTICES: usize = 4;
 type SharedTray = Rc<RefCell<Option<TrayController>>>;
 type SharedSettings = Rc<RefCell<Settings>>;
 type SharedMiniBar = Rc<RefCell<Option<AnyWindowHandle>>>;
+type SharedMainSlot = Rc<RefCell<Option<Entity<Main>>>>;
+
+#[derive(Default)]
+enum ApprovalPopupSlot {
+    #[default]
+    Closed,
+    Opening,
+    Open {
+        window: AnyWindowHandle,
+        view: Entity<ApprovalPopupView>,
+    },
+}
+
+struct ApprovalPopupInner {
+    tracker: PendingPopupTracker,
+    slot: ApprovalPopupSlot,
+    closing: bool,
+}
+
+/// N14 Option A: 시작(콜드 스타트)·유휴 2초 감시·`Main`·독립 승인 팝업이 함께 쓰는 단일 팝업 컨트롤러.
+#[derive(Clone)]
+struct SharedApprovalPopup {
+    store: Store,
+    tray: SharedTray,
+    main_slot: SharedMainSlot,
+    settings: SharedSettings,
+    inner: Rc<RefCell<ApprovalPopupInner>>,
+}
+
+impl SharedApprovalPopup {
+    fn new(
+        store: Store,
+        tray: SharedTray,
+        main_slot: SharedMainSlot,
+        settings: SharedSettings,
+    ) -> Self {
+        SharedApprovalPopup {
+            store,
+            tray,
+            main_slot,
+            settings,
+            inner: Rc::new(RefCell::new(ApprovalPopupInner {
+                tracker: PendingPopupTracker::new(),
+                slot: ApprovalPopupSlot::Closed,
+                closing: false,
+            })),
+        }
+    }
+
+    fn seed_on_startup(
+        &self,
+        timers: &Timers,
+        startup_now: Timestamp,
+        auto_approval_popup: bool,
+        cx: &mut App,
+    ) {
+        self.inner
+            .borrow_mut()
+            .tracker
+            .seed_on_startup(timers, startup_now, auto_approval_popup);
+        self.sync_window(timers, cx);
+    }
+
+    fn mark_seen_only(&self, id: &str, hash: &str) -> bool {
+        self.inner.borrow_mut().tracker.mark_seen(id, hash)
+    }
+
+    fn sync_from_timers(&self, timers: &Timers, auto_approval_popup: bool, cx: &mut App) {
+        self.inner
+            .borrow_mut()
+            .tracker
+            .sync_timers(timers, auto_approval_popup);
+        self.sync_window(timers, cx);
+    }
+
+    fn reconcile(&self, timers: &Timers, cx: &mut App) {
+        self.inner.borrow_mut().tracker.reconcile(timers);
+        self.sync_window(timers, cx);
+    }
+
+    fn set_auto_approval_popup(&self, enabled: bool, timers: &Timers, cx: &mut App) {
+        self.inner
+            .borrow_mut()
+            .tracker
+            .set_auto_approval_popup(enabled, timers);
+        self.sync_window(timers, cx);
+    }
+
+    fn close(&self, cx: &mut App) {
+        let win = {
+            let mut inner = self.inner.borrow_mut();
+            inner.closing = true;
+            match std::mem::replace(&mut inner.slot, ApprovalPopupSlot::Closed) {
+                ApprovalPopupSlot::Open { window, .. } => Some(window),
+                ApprovalPopupSlot::Closed | ApprovalPopupSlot::Opening => None,
+            }
+        };
+        if let Some(window) = win {
+            let _ = window.update(cx, |_, w, _| w.remove_window());
+        }
+    }
+
+    fn notify_main_reload(&self, cx: &mut App) {
+        if let Some(main_ent) = self.main_slot.borrow().clone() {
+            cx.defer(move |cx| {
+                main_ent.update(cx, |m, cx| {
+                    if m.live {
+                        m.reload(cx);
+                    }
+                });
+            });
+        }
+    }
+
+    fn sync_window(&self, timers: &Timers, cx: &mut App) {
+        let open_windows = cx.windows();
+        let mut to_close: Option<AnyWindowHandle> = None;
+        let mut open_req: Option<(ApprovalPopupItem, usize)> = None;
+        let mut existing: Option<(AnyWindowHandle, Entity<ApprovalPopupView>)> = None;
+        let (active, queue_len) = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.closing {
+                return;
+            }
+            if let ApprovalPopupSlot::Open { window, .. } = &inner.slot
+                && !open_windows.contains(window)
+            {
+                inner.slot = ApprovalPopupSlot::Closed;
+            }
+            let active = inner.tracker.active_item().cloned();
+            let queue_len = inner.tracker.queue_len();
+            match &inner.slot {
+                ApprovalPopupSlot::Opening => return,
+                ApprovalPopupSlot::Open { window, view } => {
+                    existing = Some((*window, view.clone()));
+                }
+                ApprovalPopupSlot::Closed => {
+                    if let Some((ref id, _)) = active
+                        && let Some(item) = timers.get(id).and_then(|t| {
+                            ApprovalPopupItem::from_timer(
+                                id.clone(),
+                                t,
+                                self.store.dir().to_path_buf(),
+                            )
+                        })
+                    {
+                        inner.slot = ApprovalPopupSlot::Opening;
+                        open_req = Some((item, queue_len));
+                    }
+                }
+            }
+            (active, queue_len)
+        };
+
+        if let Some((item, qlen)) = open_req {
+            self.open_popup_window(item, qlen, cx);
+            return;
+        }
+
+        if let Some((window, view)) = existing {
+            let (has_err, cur_id, cur_hash, cur_q) = {
+                let v = view.read(cx);
+                let (id, hash) = v.item_key();
+                (
+                    v.has_error_banner(),
+                    id.to_string(),
+                    hash.to_string(),
+                    v.queue_total(),
+                )
+            };
+            // F12 해시 불일치 배너 표시 중에는 사용자가 닫기·재확인할 때까지 창을 유지한다(타이머가 사라지면 닫음).
+            if has_err
+                && timers
+                    .get(&cur_id)
+                    .is_some_and(|t| t.state.phase == Phase::Pending)
+            {
+                if queue_len > 0 && cur_q != queue_len {
+                    view.update(cx, |v, cx| v.set_queue_total(queue_len, cx));
+                }
+                return;
+            }
+            match active {
+                Some((id, hash)) => {
+                    if cur_id == id && cur_hash == hash {
+                        if cur_q != queue_len {
+                            view.update(cx, |v, cx| v.set_queue_total(queue_len, cx));
+                        }
+                    } else if let Some(item) = timers.get(&id).and_then(|t| {
+                        ApprovalPopupItem::from_timer(id.clone(), t, self.store.dir().to_path_buf())
+                    }) {
+                        view.update(cx, |v, cx| v.set_item(item, queue_len, cx));
+                    } else {
+                        self.inner.borrow_mut().slot = ApprovalPopupSlot::Closed;
+                        to_close = Some(window);
+                    }
+                }
+                None => {
+                    self.inner.borrow_mut().slot = ApprovalPopupSlot::Closed;
+                    to_close = Some(window);
+                }
+            }
+        }
+
+        if let Some(window) = to_close {
+            let _ = window.update(cx, |_, w, _| w.remove_window());
+        }
+    }
+
+    fn open_popup_window(&self, initial_item: ApprovalPopupItem, initial_q: usize, cx: &mut App) {
+        let vis = primary_work_bounds(cx);
+        let x = vis.origin.x + ((vis.size.width - px(APPROVAL_POPUP_W)) / 2.0).max(px(0.));
+        let max_y_off = (vis.size.height.as_f32() - APPROVAL_POPUP_H).max(12.0);
+        let y_off = APPROVAL_POPUP_TOP_OFFSET.clamp(12.0, max_y_off);
+        let y = vis.origin.y + px(y_off);
+        let bounds = Bounds::new(
+            point(x, y),
+            size(px(APPROVAL_POPUP_W), px(APPROVAL_POPUP_H)),
+        );
+
+        #[cfg(windows)]
+        let titlebar = Some(TitlebarOptions {
+            title: Some("seal-timer approval".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        });
+        #[cfg(not(windows))]
+        let titlebar = None;
+
+        let ctrl_build = self.clone();
+        let ctrl_err = self.clone();
+        let opening = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_decorations: Some(WindowDecorations::Client),
+                kind: WindowKind::PopUp,
+                focus: false,
+                show: true,
+                is_resizable: false,
+                is_minimizable: false,
+                is_movable: true,
+                titlebar,
+                ..Default::default()
+            },
+            move |window, cx| {
+                configure_approval_popup_window(window);
+                let (closing, latest_active, latest_q) = {
+                    let inner = ctrl_build.inner.borrow();
+                    (
+                        inner.closing,
+                        inner.tracker.active_item().cloned(),
+                        inner.tracker.queue_len(),
+                    )
+                };
+                let (item, qlen, should_abort) = if closing {
+                    (initial_item, 1, true)
+                } else if let Some((id, _)) = latest_active {
+                    let fresh = ctrl_build
+                        .store
+                        .get(&id, Timestamp::now())
+                        .ok()
+                        .flatten()
+                        .and_then(|t| {
+                            (t.state.phase == Phase::Pending).then_some(t).and_then(|t| {
+                                ApprovalPopupItem::from_timer(
+                                    id,
+                                    &t,
+                                    ctrl_build.store.dir().to_path_buf(),
+                                )
+                            })
+                        });
+                    match fresh {
+                        Some(it) => (it, latest_q.max(1), false),
+                        None => (initial_item, 1, true),
+                    }
+                } else {
+                    (initial_item, 1, true)
+                };
+
+                let ctrl_act = ctrl_build.clone();
+                let on_action: ApprovalActionFn = Rc::new(move |act, it, w, cx| {
+                    ctrl_act.handle_popup_action(act, it, w, cx);
+                });
+                let v = cx.new(|cx| ApprovalPopupView::new(item, qlen.max(initial_q.min(1)), on_action, window, cx));
+                let wh = Window::window_handle(window);
+                if should_abort {
+                    ctrl_build.inner.borrow_mut().slot = ApprovalPopupSlot::Closed;
+                    window.remove_window();
+                } else {
+                    ctrl_build.inner.borrow_mut().slot = ApprovalPopupSlot::Open {
+                        window: wh,
+                        view: v.clone(),
+                    };
+                    let ctrl_close = ctrl_build.clone();
+                    window.on_window_should_close(cx, move |_w, cx| {
+                        let has_next = {
+                            let mut inner = ctrl_close.inner.borrow_mut();
+                            if matches!(&inner.slot, ApprovalPopupSlot::Open { window: h, .. } if *h == wh)
+                            {
+                                inner.slot = ApprovalPopupSlot::Closed;
+                                inner.tracker.advance_after_action().is_some()
+                            } else {
+                                false
+                            }
+                        };
+                        if has_next {
+                            let ctrl_reopen = ctrl_close.clone();
+                            cx.defer(move |cx| {
+                                if let Ok(timers) = ctrl_reopen.store.list(Timestamp::now()) {
+                                    ctrl_reopen.reconcile(&timers, cx);
+                                }
+                            });
+                        }
+                        true
+                    });
+                }
+                cx.new(|cx| Root::new(v, window, cx))
+            },
+        );
+        cx.spawn(async move |cx| {
+            if opening.await.is_err() {
+                cx.update(|_| {
+                    let mut inner = ctrl_err.inner.borrow_mut();
+                    if matches!(inner.slot, ApprovalPopupSlot::Opening) {
+                        inner.slot = ApprovalPopupSlot::Closed;
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn handle_popup_action(
+        &self,
+        action: ApprovalPopupAction,
+        item: &ApprovalPopupItem,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let view_opt = match &self.inner.borrow().slot {
+            ApprovalPopupSlot::Open { view, .. } => Some(view.clone()),
+            _ => None,
+        };
+        match action {
+            ApprovalPopupAction::Approve => {
+                match self
+                    .store
+                    .approve(&item.id, &item.snapshot.hash, &Zoned::now())
+                {
+                    Ok(t) if t.state.approved.as_ref() == Some(&item.snapshot.hash) => {
+                        refresh_tray_from_store(&self.store, &self.tray);
+                        self.notify_main_reload(cx);
+                        self.advance_or_close(false, window, cx);
+                    }
+                    // F12: 팝업을 연 뒤 디스크의 명령·cwd·타임아웃이 변조됨 — 절대 승인하지 않고 인라인 오류 표시.
+                    Ok(_) => {
+                        refresh_tray_from_store(&self.store, &self.tray);
+                        self.notify_main_reload(cx);
+                        if let Some(v) = view_opt {
+                            v.update(cx, |v, cx| {
+                                v.set_error_banner(
+                                    "승인 실패 · COMMAND CHANGED (F12)",
+                                    "이 창을 연 뒤 디스크의 명령이 바뀌었습니다. 승인하지 않았으며, 새 명령 전문을 확인한 뒤 다시 승인하세요.",
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(v) = view_opt {
+                            v.update(cx, |v, cx| {
+                                v.set_error_banner(
+                                    "승인 실패 · APPROVE FAILED",
+                                    format!("승인 실패: {e}"),
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                }
+            }
+            ApprovalPopupAction::RejectConfirm => {
+                match self.store.remove(&item.id, Timestamp::now()) {
+                    Ok(_) => {
+                        refresh_tray_from_store(&self.store, &self.tray);
+                        self.notify_main_reload(cx);
+                        self.advance_or_close(false, window, cx);
+                    }
+                    Err(e) => {
+                        if let Some(v) = view_opt {
+                            v.update(cx, |v, cx| {
+                                v.set_error_banner(
+                                    "삭제 실패 · DELETE FAILED",
+                                    format!("삭제 실패: {e}"),
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                }
+            }
+            ApprovalPopupAction::Defer => {
+                let was_err = view_opt
+                    .as_ref()
+                    .is_some_and(|v| v.read(cx).has_error_banner());
+                self.advance_or_close(was_err, window, cx);
+            }
+        }
+    }
+
+    fn advance_or_close(&self, resync_new: bool, window: &mut Window, cx: &mut App) {
+        let fresh_timers = self.store.list(Timestamp::now()).unwrap_or_default();
+        let auto_popup = self.settings.borrow().auto_approval_popup;
+        let (next_active, queue_len, view_opt) = {
+            let mut inner = self.inner.borrow_mut();
+            let _ = inner.tracker.advance_after_action();
+            if resync_new {
+                inner.tracker.sync_timers(&fresh_timers, auto_popup);
+            } else {
+                inner.tracker.reconcile(&fresh_timers);
+            }
+            let next = inner.tracker.active_item().cloned();
+            let qlen = inner.tracker.queue_len();
+            let v = match &inner.slot {
+                ApprovalPopupSlot::Open { view, .. } => Some(view.clone()),
+                _ => None,
+            };
+            (next, qlen, v)
+        };
+
+        if let Some((next_id, _)) = next_active
+            && let Some(next_item) = fresh_timers.get(&next_id).and_then(|t| {
+                ApprovalPopupItem::from_timer(next_id.clone(), t, self.store.dir().to_path_buf())
+            })
+            && let Some(v) = view_opt
+        {
+            v.update(cx, |v, cx| v.set_item(next_item, queue_len, cx));
+            return;
+        }
+
+        self.inner.borrow_mut().slot = ApprovalPopupSlot::Closed;
+        window.remove_window();
+    }
+}
+
+fn pending_signature(timers: &Timers) -> Vec<(String, String)> {
+    timers
+        .iter()
+        .filter_map(|(id, t)| pending_approval_hash(t).map(|h| (id.clone(), h)))
+        .collect()
+}
 
 pub struct Main {
     ctx: Ctx,
@@ -163,6 +615,7 @@ pub struct Main {
     close_action: Rc<Cell<CloseAction>>,
     tray: SharedTray,
     mini_bar: SharedMiniBar,
+    approval: SharedApprovalPopup,
     main_handle: AnyWindowHandle,
     load_err: Option<String>,
     selected: Option<String>,
@@ -204,6 +657,7 @@ impl Main {
         close_action: Rc<Cell<CloseAction>>,
         tray: SharedTray,
         mini_bar: SharedMiniBar,
+        approval: SharedApprovalPopup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -266,6 +720,7 @@ impl Main {
             close_action,
             tray,
             mini_bar,
+            approval,
             main_handle: Window::window_handle(window),
             load_err: None,
             selected: None,
@@ -433,6 +888,7 @@ impl Main {
         let mut main_dirty = false;
         let old_keys: Vec<String> = self.timers.keys().cloned().collect();
         let old_pending = self.pending_count();
+        let old_pending_sig = pending_signature(&self.timers);
         let old_empty = self.timers.is_empty();
         let old_err = self.load_err.clone();
         let old_have_gif = self.have_gif;
@@ -447,6 +903,13 @@ impl Main {
         self.have_gif = s.have_gif;
 
         let new_keys: Vec<String> = self.timers.keys().cloned().collect();
+        let new_pending_sig = pending_signature(&self.timers);
+        if old_pending_sig != new_pending_sig {
+            let timers_snap = self.timers.clone();
+            let auto_popup = self.shared_settings.borrow().auto_approval_popup;
+            let ap = self.approval.clone();
+            cx.defer(move |cx| ap.sync_from_timers(&timers_snap, auto_popup, cx));
+        }
         if old_keys != new_keys
             || old_pending != self.pending_count()
             || old_empty != self.timers.is_empty()
@@ -960,6 +1423,9 @@ impl Main {
     fn reuse_timer(&mut self, id: &str, cx: &mut Context<Self>) {
         match self.ctx.store.reuse(id, &Zoned::now()) {
             Ok(t) => {
+                if let Some(hash) = pending_approval_hash(&t) {
+                    self.approval.mark_seen_only(id, &hash);
+                }
                 self.selected = Some(id.to_string());
                 self.dismissed_finished = None;
                 self.view_mode = ViewMode::Hud;
@@ -1064,6 +1530,7 @@ impl Main {
                 self.set_live(false, cx);
             }
             CloseOutcome::QuitApp { .. } => {
+                self.approval.close(cx);
                 close_minibar(&self.mini_bar, cx);
                 debug_notify::mark("quit", false);
                 cx.quit();
@@ -1113,6 +1580,12 @@ impl Main {
         let Some(spec) = t.command.clone() else {
             return;
         };
+        // N14: 메인 창에서 수동 승인 모달을 연 타이머는 중복 독립 팝업을 띄우지 않도록 표시·교차 정리.
+        if self.approval.mark_seen_only(&id, &spec.hash().0) {
+            let timers_snap = self.timers.clone();
+            let ap = self.approval.clone();
+            cx.defer(move |cx| ap.reconcile(&timers_snap, cx));
+        }
         let state = ApproveState::new(id, &t, spec, self.ctx.store.dir().to_path_buf(), window, cx);
         self.modals.push(Modal::Approve(state));
         debug_notify::inc_main();
@@ -1202,6 +1675,20 @@ impl Main {
                         .on_click(cx.listener(move |m, _, w, cx| {
                             let saved = form_save.update(cx, |f, cx| f.submit(&m.ctx.store, w, cx));
                             if let Some(outcome) = saved {
+                                // N14: GUI 폼으로 생성·편집한 명령 타이머는 독립 자동 승인 팝업을 중복 띄우지 않는다.
+                                if let Ok(Some(created)) =
+                                    m.ctx.store.get(&outcome.id, Timestamp::now())
+                                    && let Some(hash) = pending_approval_hash(&created)
+                                    && m.approval.mark_seen_only(&outcome.id, &hash)
+                                {
+                                    let ap = m.approval.clone();
+                                    let store = m.ctx.store.clone();
+                                    cx.defer(move |cx| {
+                                        if let Ok(ts) = store.list(Timestamp::now()) {
+                                            ap.reconcile(&ts, cx);
+                                        }
+                                    });
+                                }
                                 m.close_top_modal(w, cx);
                                 m.selected = Some(outcome.id);
                                 m.view_mode = ViewMode::Hud;
@@ -1308,6 +1795,12 @@ impl Main {
                                 *m.shared_settings.borrow_mut() = saved;
                                 m.settings_err = None;
                                 m.close_action.set(m.settings.close_action);
+                                let auto_popup = m.settings.auto_approval_popup;
+                                let timers_snap = m.timers.clone();
+                                let ap = m.approval.clone();
+                                cx.defer(move |cx| {
+                                    ap.set_auto_approval_popup(auto_popup, &timers_snap, cx);
+                                });
                                 m.close_top_modal(w, cx);
                                 m.sync_children(false, cx);
                                 m.push_notice(
@@ -1326,7 +1819,7 @@ impl Main {
                 HudDialogFrame::new(
                     ("settings-dialog", idx),
                     "설정",
-                    "SETTINGS · CLOSE · REUSE · NOTIFY",
+                    "SETTINGS · CLOSE · REUSE · APPROVAL · NOTIFY",
                     680.0,
                     dlg.clone(),
                 )
@@ -1424,6 +1917,7 @@ impl Main {
                 .tab_stop(true)
                 .accessibility_id("quit")
                 .on_click(cx.listener(|m, _, _, cx| {
+                    m.approval.close(cx);
                     close_minibar(&m.mini_bar, cx);
                     debug_notify::mark("quit", false);
                     cx.quit();
@@ -1437,6 +1931,7 @@ impl Main {
                 .tab_stop(true)
                 .accessibility_id("quit")
                 .on_click(cx.listener(|m, _, _, cx| {
+                    m.approval.close(cx);
                     close_minibar(&m.mini_bar, cx);
                     debug_notify::mark("quit", false);
                     cx.quit();
@@ -1957,6 +2452,48 @@ fn configure_main_window(window: &Window) {
 fn configure_main_window(_window: &Window) {}
 
 #[cfg(windows)]
+fn configure_approval_popup_window(window: &Window) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongW, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SetWindowLongW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    };
+    strip_resize_and_maximize(window);
+    let Some(hwnd) = hwnd_of(window) else {
+        return;
+    };
+    // SAFETY: 이 프로세스가 소유한 유효한 HWND.
+    unsafe {
+        let cur = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let next =
+            (cur & !WS_EX_APPWINDOW.0) | WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0;
+        SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn configure_approval_popup_window(window: &Window) {
+    use objc2_app_kit::{NSFloatingWindowLevel, NSWindowCollectionBehavior};
+    with_ns_window(window, |ns_window| {
+        ns_window.setLevel(NSFloatingWindowLevel);
+        let behavior = ns_window.collectionBehavior();
+        ns_window.setCollectionBehavior(behavior | NSWindowCollectionBehavior::CanJoinAllSpaces);
+    });
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn configure_approval_popup_window(_window: &Window) {}
+
+#[cfg(windows)]
 fn configure_minibar_window(window: &Window) {
     use windows::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongW, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -2436,31 +2973,48 @@ pub fn run(
         };
         let tray: SharedTray = Rc::new(RefCell::new(tray_ctrl));
         let mini_bar: SharedMiniBar = Rc::new(RefCell::new(None));
+        let init_settings = settings::load(ctx.store.dir()).settings;
+        let close_action = Rc::new(Cell::new(init_settings.close_action));
+        let init_auto_approval = init_settings.auto_approval_popup;
+        let shared_settings: SharedSettings = Rc::new(RefCell::new(init_settings));
+        let main_slot: SharedMainSlot = Default::default();
+        let approval = SharedApprovalPopup::new(
+            ctx.store.clone(),
+            tray.clone(),
+            main_slot.clone(),
+            shared_settings.clone(),
+        );
+        // N14: 시작 시(콜드 스타트 `--hidden` 포함) 15초 신선도 기준으로 기존 Pending을 시드·자동 팝업한다.
+        approval.seed_on_startup(&init_timers, Timestamp::now(), init_auto_approval, cx);
+
         let tray_for_quit = tray.clone();
         let mini_for_quit = mini_bar.clone();
+        let approval_for_quit = approval.clone();
         cx.on_app_quit(move |cx| {
-            // 종료 시 미니 바·트레이 아이콘을 깨끗이 해제해 유령 아이콘/오버레이를 남기지 않는다.
+            // 종료 시 독립 승인 팝업·미니 바·트레이 아이콘을 깨끗이 해제해 유령 아이콘/오버레이를 남기지 않는다.
+            approval_for_quit.close(cx);
             close_minibar(&mini_for_quit, cx);
             *tray_for_quit.borrow_mut() = None;
             async {}
         })
         .detach();
 
-        let init_settings = settings::load(ctx.store.dir()).settings;
-        let close_action = Rc::new(Cell::new(init_settings.close_action));
-        let shared_settings: SharedSettings = Rc::new(RefCell::new(init_settings));
         let main_ctx = ctx.clone();
         let main_settings = shared_settings.clone();
         let main_close = close_action.clone();
         let main_tray = tray.clone();
         let main_mini = mini_bar.clone();
+        let main_approval = approval.clone();
         let close_mini = mini_bar.clone();
+        let close_approval = approval.clone();
         let tray_mini = mini_bar.clone();
+        let tray_approval = approval.clone();
         let wake_mini = mini_bar.clone();
-        let main_slot: Rc<RefCell<Option<Entity<Main>>>> = Default::default();
         let main_for_show = main_slot.clone();
         let main_for_tray = main_slot.clone();
         let main_for_mtime = main_slot.clone();
+        let settings_for_mtime = shared_settings.clone();
+        let approval_for_mtime = approval.clone();
         let opening = cx.open_window(
             WindowOptions {
                 show: !hidden,
@@ -2491,6 +3045,7 @@ pub fn run(
                         main_close.clone(),
                         main_tray,
                         main_mini,
+                        main_approval,
                         window,
                         cx,
                     )
@@ -2507,6 +3062,7 @@ pub fn run(
                             false
                         }
                         CloseOutcome::QuitApp { .. } => {
+                            close_approval.close(cx);
                             close_minibar(&close_mini, cx);
                             debug_notify::mark("quit", false);
                             cx.quit();
@@ -2589,17 +3145,27 @@ pub fn run(
                     continue;
                 }
                 let store_read = mtime_store.clone();
-                let next_tray = cx
+                let loaded_bg = cx
                     .background_spawn(async move {
                         let timers = store_read.list(Timestamp::now()).ok()?;
-                        Some(compute_tray_state(&timers, &Zoned::now()))
+                        let tray = compute_tray_state(&timers, &Zoned::now());
+                        let loaded_cfg = settings::load(store_read.dir());
+                        Some((timers, tray, loaded_cfg))
                     })
                     .await;
-                if let Some((state, tip)) = next_tray {
-                    cx.update(|_| {
+                if let Some((timers, (state, tip), loaded_cfg)) = loaded_bg {
+                    cx.update(|cx| {
                         if let Some(t) = tray_for_mtime.borrow_mut().as_mut() {
                             t.update(state, &tip);
                         }
+                        let auto_popup = if loaded_cfg.error.is_none() {
+                            let enabled = loaded_cfg.settings.auto_approval_popup;
+                            *settings_for_mtime.borrow_mut() = loaded_cfg.settings;
+                            enabled
+                        } else {
+                            settings_for_mtime.borrow().auto_approval_popup
+                        };
+                        approval_for_mtime.sync_from_timers(&timers, auto_popup, cx);
                     });
                 }
             }
@@ -2642,6 +3208,7 @@ pub fn run(
                                     .ok();
                             }
                             TrayCmd::Quit => {
+                                tray_approval.close(cx);
                                 close_minibar(&mb_tray, cx);
                                 debug_notify::mark("quit", false);
                                 cx.quit();
