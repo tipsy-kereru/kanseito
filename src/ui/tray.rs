@@ -5,6 +5,7 @@
 //! - 좌클릭·더블클릭 → `TrayCmd::Open`
 //! - Windows/macOS 컴파일 호환, 그 외 OS에서는 안전한 no-op.
 
+use crate::ui::hud::i18n as tr;
 use jiff::Zoned;
 use seal_timer::model::{PauseReason, Phase};
 use seal_timer::store::Timers;
@@ -55,24 +56,18 @@ pub fn compute_tray_state(timers: &Timers, now: &Zoned) -> (TrayState, String) {
         }
     }
     if failed > 0 {
-        (
-            TrayState::Failed,
-            format!("seal-timer · 실패 정지 {failed}"),
-        )
+        (TrayState::Failed, tr::tray_failed(failed))
     } else if pending > 0 {
-        (
-            TrayState::Pending,
-            format!("seal-timer · 승인 대기 {pending}"),
-        )
+        (TrayState::Pending, tr::tray_pending(pending))
     } else {
-        (TrayState::Normal, format!("seal-timer · 활성 {active}"))
+        (TrayState::Normal, tr::tray_active(active))
     }
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
 fn decode_rgba(png: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     let img = image::load_from_memory(png)
-        .map_err(|e| format!("트레이 PNG 디코딩 실패: {e}"))?
+        .map_err(tr::png_error)?
         .to_rgba8();
     let (w, h) = img.dimensions();
     Ok((img.into_raw(), w, h))
@@ -89,13 +84,17 @@ mod imp {
     pub struct TrayController {
         tray: TrayIcon,
         icons: [Icon; 3],
+        open_item: MenuItem,
+        settings_item: MenuItem,
+        quit_item: MenuItem,
+        language: tr::UiLang,
         last_state: TrayState,
         last_tooltip: String,
     }
 
     fn load_icon(png: &[u8]) -> Result<Icon, String> {
         let (rgba, w, h) = decode_rgba(png)?;
-        Icon::from_rgba(rgba, w, h).map_err(|e| format!("트레이 아이콘 생성 실패: {e}"))
+        Icon::from_rgba(rgba, w, h).map_err(tr::icon_error)
     }
 
     fn icon_idx(state: TrayState) -> usize {
@@ -118,22 +117,19 @@ mod imp {
                 load_icon(PNG_FAILED)?,
             ];
 
-            let open_item = MenuItem::new("열기", true, None);
-            let settings_item = MenuItem::new("설정…", true, None);
-            let quit_item = MenuItem::new("종료", true, None);
+            let open_item = MenuItem::new(tr::open(), true, None);
+            let settings_item = MenuItem::new(tr::tray_settings(), true, None);
+            let quit_item = MenuItem::new(tr::tray_quit(), true, None);
             let open_id: MenuId = open_item.id().clone();
             let settings_id: MenuId = settings_item.id().clone();
             let quit_id: MenuId = quit_item.id().clone();
 
             let menu = Menu::new();
-            menu.append(&open_item)
-                .map_err(|e| format!("트레이 메뉴 추가 실패: {e}"))?;
-            menu.append(&settings_item)
-                .map_err(|e| format!("트레이 메뉴 추가 실패: {e}"))?;
+            menu.append(&open_item).map_err(tr::menu_error)?;
+            menu.append(&settings_item).map_err(tr::menu_error)?;
             menu.append(&PredefinedMenuItem::separator())
-                .map_err(|e| format!("트레이 구분선 추가 실패: {e}"))?;
-            menu.append(&quit_item)
-                .map_err(|e| format!("트레이 메뉴 추가 실패: {e}"))?;
+                .map_err(tr::separator_error)?;
+            menu.append(&quit_item).map_err(tr::menu_error)?;
 
             let (tx, rx) = unbounded::<TrayCmd>();
             let tx_menu = tx.clone();
@@ -174,12 +170,16 @@ mod imp {
                 .with_tooltip(initial_tooltip)
                 .with_icon(icons[icon_idx(initial_state)].clone())
                 .build()
-                .map_err(|e| format!("트레이 아이콘 빌드 실패: {e}"))?;
+                .map_err(tr::tray_build_error)?;
 
             Ok((
                 TrayController {
                     tray,
                     icons,
+                    open_item,
+                    settings_item,
+                    quit_item,
+                    language: tr::lang(),
                     last_state: initial_state,
                     last_tooltip: initial_tooltip.to_string(),
                 },
@@ -194,7 +194,14 @@ mod imp {
                     .set_icon(Some(self.icons[icon_idx(state)].clone()));
                 self.last_state = state;
             }
-            if self.last_tooltip != tooltip {
+            let changed = self.language != tr::lang();
+            if changed {
+                self.language = tr::lang();
+                self.open_item.set_text(tr::open());
+                self.settings_item.set_text(tr::tray_settings());
+                self.quit_item.set_text(tr::tray_quit());
+            }
+            if changed || self.last_tooltip != tooltip {
                 let _ = self.tray.set_tooltip(Some(tooltip));
                 self.last_tooltip = tooltip.to_string();
             }
@@ -326,5 +333,61 @@ mod tests {
             assert_eq!((w, h), (32, 32));
             assert_eq!(rgba.len(), 32 * 32 * 4);
         }
+    }
+
+    #[test]
+    fn tray_snapshot_uses_foreground_language_at_delivery() {
+        use tr::UiLang::*;
+
+        let timers = std::thread::spawn(|| {
+            let mut map = Timers::new();
+            map.insert("t1".into(), mk_timer(Phase::Active));
+            map
+        })
+        .join()
+        .unwrap();
+        let now = Zoned::now();
+        for (lang, label) in [(Ja, "作動中"), (Zh, "运行中"), (En, "ACTIVE"), (Ko, "활성")]
+        {
+            tr::activate(lang);
+            assert_eq!(
+                compute_tray_state(&timers, &now),
+                (TrayState::Normal, format!("seal-timer · {label} 1"))
+            );
+        }
+    }
+
+    #[test]
+    fn changing_locale_relabels_the_same_tray_counts() {
+        let now = Zoned::now();
+        for (language, _, _) in tr::LANGUAGES {
+            tr::activate(language);
+            let i = language as usize;
+            let mut map = Timers::new();
+            assert_eq!(
+                compute_tray_state(&map, &now).1,
+                format!(
+                    "seal-timer · {} 0",
+                    ["활성", "作動中", "运行中", "ACTIVE"][i]
+                )
+            );
+            map.insert("t1".into(), mk_timer(Phase::Pending));
+            assert_eq!(
+                compute_tray_state(&map, &now).1,
+                format!(
+                    "seal-timer · {} 1",
+                    ["승인 대기", "承認待ち", "待批", "PENDING"][i]
+                )
+            );
+            map.insert("t2".into(), mk_timer(Phase::Paused(PauseReason::Failed)));
+            assert_eq!(
+                compute_tray_state(&map, &now).1,
+                format!(
+                    "seal-timer · {} 1",
+                    ["실패 정지", "異常停止", "异常", "FAILED"][i]
+                )
+            );
+        }
+        tr::activate(tr::UiLang::Ko);
     }
 }

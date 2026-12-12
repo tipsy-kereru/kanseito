@@ -1,11 +1,12 @@
 //! HUD 디자인 시스템 기반(N10a + N13): 토큰·글자·번들 폰트·부품·도형·표시 규칙.
-//! 기준: `D:\agent-workspace\workspaces\seal-timer\design\screens\index.html` r9 (sha256 `25fc4d15b0c5afa4…`).
+//! 기준: 디자인 시안 r9 (sha256 `25fc4d15b0c5afa4…`).
 //! (Spec·토큰 / Spec·글자 / Spec·부품 상태 / Spec·GPUI 아트보드, Motion 보드).
 //! N10b(메인 창)·N10c(대화상자·팝업)가 이 모듈을 쓴다. 지금 창 동작은 바꾸지 않는다.
 
 pub mod dialogs;
 pub mod fonts;
 pub mod geom;
+pub mod i18n;
 pub mod logic;
 pub mod overlays;
 pub mod parts;
@@ -30,7 +31,7 @@ pub fn apply_component_theme(cx: &mut App, t: &HudTheme) {
     let t = *t;
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, move |th| {
-        th.font_family = fonts::SANS.into();
+        th.font_family = fonts::sans(i18n::lang()).into();
         th.mono_font_family = fonts::MONO.into();
         th.font_size = px(15.);
         th.radius = px(theme::dim::RADIUS);

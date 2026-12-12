@@ -1,5 +1,7 @@
 //! 화면 표시·폼 입력 해석(순수 함수). gpui와 무관해 단위 테스트한다.
 
+use super::hud::logic::{FormError, FormErrorField as Field};
+use crate::ui::hud::i18n as tr;
 use jiff::{Timestamp, Zoned};
 use seal_timer::cli::{normalize_cwd, parse_at, parse_duration};
 use seal_timer::model::{Outcome, PauseReason, Phase};
@@ -28,12 +30,12 @@ pub fn gif_name(t: &Timer) -> &'static str {
 
 pub fn phase_ko(p: Phase) -> String {
     match p {
-        Phase::Pending => "승인 대기".into(),
-        Phase::Active => "활성".into(),
-        Phase::Running => "실행 중".into(),
-        Phase::Retrying(n) => format!("재시도 대기({n}/3)"),
-        Phase::Paused(PauseReason::User) => "일시정지".into(),
-        Phase::Paused(PauseReason::Failed) => "일시정지(실패)".into(),
+        Phase::Pending => tr::pending_phase().into(),
+        Phase::Active => tr::active().into(),
+        Phase::Running => tr::running_phase().into(),
+        Phase::Retrying(n) => tr::retry_phase(n),
+        Phase::Paused(PauseReason::User) => tr::pause().into(),
+        Phase::Paused(PauseReason::Failed) => tr::failed_phase().into(),
     }
 }
 
@@ -66,67 +68,32 @@ pub fn done(t: &Timer, now: &Zoned) -> Done {
 pub fn next_text(t: &Timer, now: &Zoned) -> String {
     let ts = now.timestamp();
     match t.state.phase {
-        Phase::Pending => return "승인 전에는 실행되지 않음".into(),
-        Phase::Paused(_) => return "일시정지 중".into(),
+        Phase::Pending => return tr::blocked().into(),
+        Phase::Paused(_) => return tr::paused_hint().into(),
         Phase::Retrying(_) => {
             if let Some(r) = t.retry_at {
-                return format!("재시도까지 {}", left(r, ts));
+                return tr::retry_in(left(r, ts));
             }
         }
         _ => {}
     }
     match done(t, now) {
-        Done::Completed => return "완료".into(),
-        Done::Missed => return "완료(missed: 실행 없이 지나감)".into(),
+        Done::Completed => return tr::done().into(),
+        Done::Missed => return tr::missed_explain().into(),
         Done::No => {}
     }
     match next_due(t, now).filter(|_| live(t.state.phase)) {
-        Some(n) => format!("다음 발화까지 {} ({})", left(n, ts), local(n, now)),
-        None => "다음 회차 없음".into(),
+        Some(n) => tr::next(left(n, ts), local(n, now)),
+        None => tr::no_next().into(),
     }
 }
 
 fn left(at: Timestamp, now: Timestamp) -> String {
     let s = at.duration_since(now).as_secs().max(0) as u64;
-    fmt_secs(s).unwrap_or_else(|| "곧".into())
+    fmt_secs(s).unwrap_or_else(|| tr::soon().into())
 }
 
-pub fn fmt_secs(mut s: u64) -> Option<String> {
-    let mut out = String::new();
-    for (unit, n) in [("일", 86_400), ("시간", 3600), ("분", 60), ("초", 1)] {
-        if s >= n {
-            out += &format!("{}{unit} ", s / n);
-            s %= n;
-        }
-    }
-    (!out.is_empty()).then(|| out.trim_end().to_string())
-}
-
-pub fn local(ts: Timestamp, now: &Zoned) -> String {
-    ts.to_zoned(now.time_zone().clone())
-        .strftime("%m-%d %H:%M:%S")
-        .to_string()
-}
-
-pub const DAY_NAMES: [&str; 7] = ["월", "화", "수", "목", "금", "토", "일"];
-
-pub fn describe(s: &Schedule) -> String {
-    match s {
-        Schedule::Countdown { secs } => format!("{} 후 1회", fmt_secs(*secs).unwrap_or_default()),
-        Schedule::Interval { secs } => format!("매 {}", fmt_secs(*secs).unwrap_or_default()),
-        Schedule::Alarm { time, days } if days.is_empty() => {
-            format!("{} 알람 1회", time.strftime("%H:%M"))
-        }
-        Schedule::Alarm { time, days } => {
-            let d: String = days
-                .iter()
-                .filter_map(|d| DAY_NAMES.get(usize::from(*d).wrapping_sub(1)))
-                .copied()
-                .collect();
-            format!("{} 알람 ({d})", time.strftime("%H:%M"))
-        }
-    }
-}
+pub use tr::{describe, fmt_secs, local};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -149,25 +116,32 @@ pub struct AddInput<'a> {
 }
 
 /// CLI `add`와 같은 검증. 명령이 비어 있으면 알림 전용.
-pub fn build_add(i: &AddInput) -> Result<(String, Schedule, Option<CommandSpec>), String> {
+pub fn build_add(i: &AddInput) -> Result<(String, Schedule, Option<CommandSpec>), FormError> {
     let title = i.title.trim().to_string();
     if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS {
-        return Err(format!("제목은 1..={MAX_TITLE_CHARS}자"));
+        return Err(FormError(Field::Title, tr::title_length(MAX_TITLE_CHARS)));
     }
     if title.chars().any(char::is_control) {
-        return Err("제목에 제어 문자를 쓸 수 없음".into());
+        return Err(FormError(Field::Title, tr::title_control().into()));
     }
     let (schedule, period) = match i.kind {
         Kind::Countdown => {
-            let s = parse_duration(i.when).map_err(|e| format!("시간: {e}"))?;
+            let s = parse_duration(i.when)
+                .map_err(|e| FormError(Field::When, tr::duration_error(tr::diagnostic(e))))?;
             (Schedule::Countdown { secs: s }, s)
         }
         Kind::Interval => {
-            let s = parse_duration(i.when).map_err(|e| format!("간격: {e}"))?;
+            let s = parse_duration(i.when)
+                .map_err(|e| FormError(Field::When, tr::interval_error(tr::diagnostic(e))))?;
             (Schedule::Interval { secs: s }, s)
         }
         Kind::Alarm => {
-            let time = parse_at(i.when).map_err(|e| format!("시각: {e}"))?;
+            let time = parse_at(i.when).map_err(|_| {
+                FormError(
+                    Field::When,
+                    tr::time_error(tr::invalid_time(format_args!("{:?}", i.when))),
+                )
+            })?;
             let mut days = i.days.clone();
             days.sort_unstable();
             days.dedup();
@@ -176,7 +150,7 @@ pub fn build_add(i: &AddInput) -> Result<(String, Schedule, Option<CommandSpec>)
     };
     let spec = if i.command.trim().is_empty() {
         if !i.cwd.trim().is_empty() || !i.timeout.trim().is_empty() {
-            return Err("작업 폴더·타임아웃은 명령이 있을 때만".into());
+            return Err(FormError(Field::NeedsCommand, tr::needs_command().into()));
         }
         None
     } else {
@@ -191,25 +165,30 @@ pub fn build_spec(
     cwd: &str,
     timeout: &str,
     period: u64,
-) -> Result<CommandSpec, String> {
+) -> Result<CommandSpec, FormError> {
     if command.trim().is_empty() {
-        return Err(
-            "명령을 비울 수 없음. 알림 전용으로 바꾸려면 삭제 후 다시 추가하세요(F11)".into(),
-        );
+        return Err(FormError(Field::Command, tr::empty_command().into()));
     }
     if command.chars().count() > MAX_CMD_CHARS {
-        return Err(format!("명령은 1..={MAX_CMD_CHARS}자"));
+        return Err(FormError(Field::Command, tr::command_length(MAX_CMD_CHARS)));
     }
     let timeout = match timeout.trim() {
         "" => period.min(MAX_TIMEOUT_SECS.into()),
-        t => parse_duration(t).map_err(|e| format!("타임아웃: {e}"))?,
+        t => parse_duration(t)
+            .map_err(|e| FormError(Field::Timeout, tr::invalid_timeout(tr::diagnostic(e))))?,
     };
     if !(1..=u64::from(MAX_TIMEOUT_SECS)).contains(&timeout) {
-        return Err(format!("타임아웃은 1..={MAX_TIMEOUT_SECS}초"));
+        return Err(FormError(
+            Field::Timeout,
+            tr::timeout_length(MAX_TIMEOUT_SECS),
+        ));
     }
     let cwd = match cwd.trim() {
         "" => None,
-        c => Some(normalize_cwd(c).map_err(|e| format!("작업 폴더: {e}"))?),
+        c => Some(
+            normalize_cwd(c)
+                .map_err(|e| FormError(Field::Cwd, tr::folder_error(tr::diagnostic(e))))?,
+        ),
     };
     Ok(CommandSpec {
         command: command.to_string(),
@@ -266,26 +245,21 @@ pub fn command_warning(c: &CommandSpec) -> Option<String> {
     let lines = c.command.split('\n').count();
     let mut w = Vec::new();
     if n > 0 {
-        w.push(format!(
-            "보이지 않거나 표시 순서를 바꾸는 문자 {n}개(\\u{{…}}로 표시)"
-        ));
+        w.push(tr::invisible(n));
     }
     if lines > 1 {
-        w.push(format!("여러 줄 명령({lines}줄) — 끝까지 스크롤해 확인"));
+        w.push(tr::multiline(lines));
     }
-    (!w.is_empty()).then(|| format!("주의: {}", w.join(" · ")))
+    (!w.is_empty()).then(|| tr::warning(w.join(" · ")))
 }
 
 /// 목록의 승인 상태 문구와 경고 여부. `approved`인데 승인 시각이 없으면 GUI 승인을 거치지 않은
 /// 저장 파일 변조로 본다(F16, N5-R1-02).
 pub fn approval(t: &Timer, now: &Zoned) -> (String, bool) {
     match (t.state.approved.is_some(), t.approved_at) {
-        (true, Some(a)) => (format!("승인: {}", local(a, now)), false),
-        (true, None) => ("승인됨(승인 시각 없음 — 저장 파일 변조 의심)".into(), true),
-        (false, _) => (
-            "승인: 아직 안 됨 — GUI에서 승인하기 전에는 실행되지 않음".into(),
-            false,
-        ),
+        (true, Some(a)) => (tr::approved_at(local(a, now)), false),
+        (true, None) => (tr::tampered().into(), true),
+        (false, _) => (tr::unapproved().into(), false),
     }
 }
 
@@ -444,7 +418,7 @@ mod tests {
     #[test]
     fn edit_cannot_clear_command() {
         let e = build_spec("  ", "", "", 60).unwrap_err();
-        assert!(e.contains("F11"), "{e}");
+        assert!(e.1.contains("F11"), "{e:?}");
         assert!(build_spec("echo", "Z:/없는/폴더", "", 60).is_err());
     }
 }

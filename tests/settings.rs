@@ -7,7 +7,7 @@ use jiff::tz::TimeZone;
 use seal_timer::model::Phase;
 use seal_timer::schedule::Schedule;
 use seal_timer::settings::{
-    self, CloseAction, KindNotify, Loaded, NotifyMethod, NotifyOverride, Settings,
+    self, CloseAction, KindNotify, Loaded, NotifyMethod, NotifyOverride, Settings, UiLang,
 };
 use seal_timer::store::{CommandSpec, Store};
 use serde_json::{Value, json};
@@ -23,6 +23,57 @@ fn files(d: &std::path::Path) -> Vec<String> {
         .collect();
     v.sort();
     v
+}
+
+#[test]
+fn language_round_trips_without_losing_legacy_preferences() {
+    let d = dir();
+    let p = settings::path(d.path());
+    fs::write(&p, r#"{"auto_approval_popup":false,"notify":{"alarm":{"sound":false,"methods":["banner"]}},"future":{"x":1}}"#).unwrap();
+    let mut s = settings::load(d.path()).settings;
+    assert_eq!(s.language, UiLang::Ko);
+    for (language, code) in [
+        (UiLang::Ja, "ja"),
+        (UiLang::Zh, "zh"),
+        (UiLang::En, "en"),
+        (UiLang::Ko, "ko"),
+    ] {
+        s.language = language;
+        settings::save(d.path(), &s).unwrap();
+        let v: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        assert_eq!(v["language"], code);
+        assert_eq!(v["autoApprovalPopup"], false);
+        assert_eq!(
+            v["notify"]["alarm"],
+            json!({"sound":false,"methods":["banner"]})
+        );
+        assert_eq!(v["future"], json!({"x":1}));
+        assert_eq!(files(d.path()), ["settings.json"]);
+        assert_eq!(settings::load(d.path()).settings, s);
+    }
+}
+
+#[test]
+fn invalid_language_is_preserved_until_save_then_backed_up() {
+    let d = dir();
+    let p = settings::path(d.path());
+    let bad = br#"{"language":"jp"}"#;
+    fs::write(&p, bad).unwrap();
+    let loaded = settings::load(d.path());
+    assert!(loaded.error.is_some());
+    assert_eq!(fs::read(&p).unwrap(), bad);
+    settings::save(d.path(), &loaded.settings).unwrap();
+    let names = files(d.path());
+    assert_eq!(names.len(), 2);
+    assert!(
+        names[1]
+            .strip_prefix("settings.json.bad-")
+            .unwrap()
+            .parse::<i64>()
+            .is_ok()
+    );
+    assert_eq!(fs::read(d.path().join(&names[1])).unwrap(), bad);
+    assert_eq!(settings::load(d.path()).settings.language, UiLang::Ko);
 }
 
 #[test]

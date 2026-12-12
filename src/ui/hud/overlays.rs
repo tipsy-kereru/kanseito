@@ -3,6 +3,7 @@
 //! - UC-20 화면 테두리 글로우 (`EdgeGlowView`, 투명·클릭 통과, 0.5Hz × 3회 = 6초 숨쉬기, reduce_motion 정적 6초)
 //! - UC-23 항상 위 접기 미니 바 (`MiniBarView`, 480×48, 최단 잔여 우선순위 + 좌→우 ~300ms 슬라이드, 유휴 CPU 0)
 
+use crate::ui::hud::i18n as tr;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -16,7 +17,7 @@ use jiff::{Timestamp, Zoned};
 use seal_timer::scheduler::Notice;
 use seal_timer::store::Store;
 
-use super::fonts::{HudText, HudType};
+use super::fonts::{HudText, HudType, mixed};
 use super::logic::{
     AlertSeverity, BANNER_TTL_SECS, BannerTtlState, EDGE_GLOW_DURATION_MS, EDGE_GLOW_TICK_MS,
     MINIBAR_SLIDE_MS, MINIBAR_TICK_MS, MINIBAR_W, MiniBarSlide, MiniBarSnapshot, alert_spec,
@@ -137,7 +138,7 @@ impl Render for BannerView {
         let ttl_bar = div()
             .id("banner-ttl")
             .accessibility_id("banner-ttl")
-            .aria_label("자동 사라짐 남은 시간")
+            .aria_label(tr::auto_dismiss())
             .w_full()
             .h(px(5.))
             .flex()
@@ -154,7 +155,7 @@ impl Render for BannerView {
             .id("banner-root")
             .role(Role::Status)
             .accessibility_id("banner-root")
-            .aria_label("발화 배너")
+            .aria_label(tr::fired_banner())
             .relative()
             .size_full()
             .overflow_hidden()
@@ -238,7 +239,10 @@ impl Render for BannerView {
                                                     .truncate()
                                                     .text_color(t.ink)
                                                     .hud_type(HudType::Sub)
-                                                    .child(self.notice.title.clone()),
+                                                    .child(mixed(
+                                                        self.notice.title.clone(),
+                                                        HudType::Sub,
+                                                    )),
                                             )
                                             .when(spec.show_media, |d| d.child(media_badge(&t)))
                                             .child(
@@ -256,12 +260,12 @@ impl Render for BannerView {
                                             .truncate()
                                             .text_color(t.ink_soft)
                                             .hud_type(HudType::Caption)
-                                            .child(self.notice.body.clone()),
+                                            .child(tr::notice_body(&self.notice)),
                                     ),
                             )
                             .child(
                                 div().flex_none().occlude().child(
-                                    HudButton::new("banner-close", "닫기", "CLOSE")
+                                    HudButton::new("banner-close", tr::close(), "CLOSE")
                                         .small()
                                         .theme(t)
                                         .track_focus(&self.close_focus)
@@ -490,11 +494,9 @@ impl MiniBarView {
                     break;
                 };
                 let next_snap = cx
-                    .background_spawn(async move {
-                        let timers = store.list(Timestamp::now()).ok()?;
-                        Some(minibar_snapshot(&timers, &Zoned::now()))
-                    })
-                    .await;
+                    .background_spawn(async move { store.list(Timestamp::now()).ok() })
+                    .await
+                    .map(|timers| minibar_snapshot(&timers, &Zoned::now()));
                 let Some(next_snap) = next_snap else {
                     continue;
                 };
@@ -671,7 +673,7 @@ impl MiniBarView {
                                     .text_color(if snap.is_hot { t.danger } else { t.ink_soft })
                                     .hud_type(HudType::EnMed)
                                     .whitespace_nowrap()
-                                    .child(snap.slot_tag.clone()),
+                                    .child(mixed(snap.slot_tag.clone(), HudType::EnMed)),
                             )
                             // 제목(단일 줄 말줄임)
                             .child(
@@ -680,7 +682,7 @@ impl MiniBarView {
                                     .truncate()
                                     .text_color(if snap.is_standby { t.ink_soft } else { t.ink })
                                     .hud_type(HudType::Caption)
-                                    .child(snap.title.clone()),
+                                    .child(mixed(snap.title.clone(), HudType::Caption)),
                             )
                             // 임박 칩(<= 1m)
                             .when(snap.is_hot, |d| {
@@ -694,7 +696,7 @@ impl MiniBarView {
                                         .text_color(t.ground)
                                         .hud_type(HudType::Micro)
                                         .whitespace_nowrap()
-                                        .child("임박"),
+                                        .child(tr::hot()),
                                 )
                             })
                             // 남은 활성 타이머 +N 칩
@@ -818,7 +820,7 @@ impl Render for MiniBarView {
             .id("minibar-root")
             .role(Role::Status)
             .accessibility_id("minibar-root")
-            .aria_label("접기 미니 바")
+            .aria_label(tr::mini())
             .relative()
             .size_full()
             .overflow_hidden()
@@ -868,8 +870,8 @@ impl Render for MiniBarView {
                                 HudWinCtrlButton::new(
                                     "minibar-expand",
                                     HudIcon::Expand,
-                                    "펼치기",
-                                    "펼치기 — 메인 창 복원",
+                                    tr::expand(),
+                                    tr::expand_aria(),
                                 )
                                 .height(30.0)
                                 .theme(t)

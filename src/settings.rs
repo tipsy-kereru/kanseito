@@ -22,6 +22,16 @@ use crate::store::{Result, Timer, write_atomic};
 
 pub const FILE_NAME: &str = "settings.json";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiLang {
+    #[default]
+    Ko,
+    Ja,
+    Zh,
+    En,
+}
+
 /// 창 닫기(X) 동작.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -122,6 +132,8 @@ fn default_true() -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
+    #[serde(default)]
+    pub language: UiLang,
     pub close_action: CloseAction,
     /// 끝난 단발 타이머의 "다시 시작(재사용)" 버튼을 보일지. GUI가 읽는다. `Store::reuse`는 이 값을
     /// 보지 않는다(재사용은 승인을 해제할 뿐이라 보안 게이트가 아니다).
@@ -139,6 +151,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            language: UiLang::Ko,
             close_action: CloseAction::default(),
             reuse_finished: true,
             notify: KindDefaults::default(),
