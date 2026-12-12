@@ -1,15 +1,15 @@
 # seal-timer 프로젝트 계약
 
-필독 공통 계약: `D:\agent-workspace\AGENTS.md`. 이 문서와 충돌하면 공통 계약과 사용자 지시가 우선한다.
+필독 공통 계약: `<workspace-root>\AGENTS.md`. 이 문서와 충돌하면 공통 계약과 사용자 지시가 우선한다.
 
 ## 목표와 범위
 - 데스크톱 타이머/알람 + 발화 시 임의 명령 실행 + CLI/MCP 조작. 개인 로컬 전용(배포·원격 저장소 없음).
 - 결정·노드·DoD 원문: `docs/2026-12-10-seal-timer-discovery-and-plan.md`. 새 결정은 이 문서에 추가한다.
 
 ## 경로
-- 원본: `D:\development\seal-timer` (브랜치 `main`, remote 없음). 원본에서 직접 구현하지 않는다.
-- worktree: `D:\agent-workspace\workspaces\seal-timer\worktrees\<node>` (브랜치 `seal/<node>`).
-- 보고·증거: `D:\agent-workspace\workspaces\seal-timer\reports\<node>\`.
+- 원본: `<repo-root>` (브랜치 `main`, remote 없음). 원본에서 직접 구현하지 않는다.
+- worktree: `<worktree-path>` (브랜치 `seal/<node>`).
+- 보고·증거: `<reports-dir>\<node>\`.
 - 사용자 데이터 `%USERPROFILE%\.seal-timer\`. 테스트는 반드시 `SEAL_TIMER_HOME`을 임시 폴더로 지정한다.
 - `~/.seal-timer/theme/*.gif` 등 GIF는 저장소에 넣지 않는다(저작권).
 
@@ -33,7 +33,7 @@
 ## Chaldea workflow routing
 Chaldea version: 0.11.1
 Chaldea means Continuous Hands-off Agentic Loop for Development, Evaluation & Assurance.
-Actual portable skill root (JSON path): "C:\\Users\\tiny-kereru\\.claude\\skills".
+Portable skill root (JSON path placeholder): "<user-skills-dir>".
 Logical chal:<name> resolves to chal-<name>/SKILL.md in this root (chal:run -> chal-run). The native plugin `chal` provides /chal:<name>. Portable discovery, native registration and this block are separate evidence.
 ### Routing
 - Workflow requests (including “칼데아로 진행”, “이 작업 실행”, milestone implementation) and chal:run: read chal-run, the single workflow owner.

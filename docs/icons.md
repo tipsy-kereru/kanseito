@@ -37,7 +37,7 @@ node tools/icons/build_icons.mjs
 - 시각 검증 시트 PNG 생성(저장소 밖 경로 권장):
 
 ```powershell
-node tools/icons/build_icons.mjs --sheet D:\agent-workspace\workspaces\seal-timer\reports\N12\a-design\icon-sheet.png
+node tools/icons/build_icons.mjs --sheet "<icon-sheet.png>"
 ```
 
 ## 빌드 통합 (N12b 참조)
