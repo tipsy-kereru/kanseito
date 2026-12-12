@@ -1,25 +1,32 @@
-//! N12c 발화 오버레이 창:
-//! - UC-19 상단 HUD 배너 (`BannerView`, 560×88, 프레임리스, 8칸 1초 분절 TTL, 호버/포커스 일시정지, reduce_motion)
+//! N12c + N13 발화 오버레이 & 접기 미니 바 창:
+//! - UC-19 상단 HUD 배너 (`BannerView`, 560×104, 대칭 해저드 띠·판정 칩 조화, 8칸 1초 분절 TTL, reduce_motion)
 //! - UC-20 화면 테두리 글로우 (`EdgeGlowView`, 투명·클릭 통과, 0.5Hz × 3회 = 6초 숨쉬기, reduce_motion 정적 6초)
+//! - UC-23 항상 위 접기 미니 바 (`MiniBarView`, 480×48, 최단 잔여 우선순위 + 좌→우 ~300ms 슬라이드, 유휴 CPU 0)
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    Context, FocusHandle, Hsla, KeyDownEvent, Render, Role, Subscription, Task, Window,
+    App, Context, Div, FocusHandle, Hsla, KeyDownEvent, Render, Role, Subscription, Task, Window,
     WindowControlArea, div, linear_color_stop, linear_gradient, px,
 };
+use jiff::{Timestamp, Zoned};
 use seal_timer::scheduler::Notice;
+use seal_timer::store::Store;
 
 use super::fonts::{HudText, HudType};
 use super::logic::{
-    BANNER_TTL_SECS, BannerTtlState, EDGE_GLOW_DURATION_MS, EDGE_GLOW_TICK_MS, banner_subtitle,
-    edge_glow_opacity,
+    AlertSeverity, BANNER_TTL_SECS, BannerTtlState, EDGE_GLOW_DURATION_MS, EDGE_GLOW_TICK_MS,
+    MINIBAR_SLIDE_MS, MINIBAR_TICK_MS, MINIBAR_W, MiniBarSlide, MiniBarSnapshot, alert_spec,
+    banner_subtitle, edge_glow_opacity, minibar_snapshot,
 };
-use super::parts::HudButton;
+use super::parts::{
+    HudButton, HudIcon, HudMeter, HudWinCtrlButton, media_badge, mirrored_hazard_band, seg7,
+};
 use super::theme::{HudTheme, dim, opacity};
-use super::views::hud_gif;
+use super::views::has_state_gif;
 
 // ───── UC-19 상단 HUD 배너 ─────
 
@@ -109,27 +116,37 @@ impl BannerView {
 
 impl Render for BannerView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _ = &self.theme_dir;
         let t = HudTheme::normal();
         let paused = self.ttl.is_paused();
         let lit = self.ttl.lit_cells();
         let subtitle = banner_subtitle(self.notice.schedule_kind, paused);
+        let raw_gif = match self.notice.kind {
+            seal_timer::scheduler::NoticeKind::Fired => "fired",
+            _ => "failed",
+        };
+        let has_media = has_state_gif(&self.have_gif, raw_gif);
+        let spec = alert_spec(&self.notice, has_media);
+
+        let (frame_col, verdict_border, verdict_text, ttl_col) = match spec.severity {
+            AlertSeverity::Fired => (t.ink, t.done, t.done, t.done),
+            AlertSeverity::Failed => (t.danger, t.danger, t.danger, t.danger),
+            AlertSeverity::Lost => (t.amber, t.amber, t.danger, t.amber),
+        };
 
         let ttl_bar = div()
             .id("banner-ttl")
             .accessibility_id("banner-ttl")
             .aria_label("자동 사라짐 남은 시간")
-            .absolute()
-            .left(px(6.))
-            .right(px(6.))
-            .bottom(px(5.))
-            .h(px(6.))
+            .w_full()
+            .h(px(5.))
             .flex()
             .gap(px(3.))
             .children((0..usize::from(BANNER_TTL_SECS)).map(|i| {
                 div()
                     .flex_1()
                     .h_full()
-                    .bg(t.done)
+                    .bg(ttl_col)
                     .when(i >= lit, |d| d.opacity(opacity::OFF))
             }));
 
@@ -142,8 +159,8 @@ impl Render for BannerView {
             .size_full()
             .overflow_hidden()
             .bg(t.ground)
-            .border_1()
-            .border_color(t.ink)
+            .border_2()
+            .border_color(frame_col)
             .rounded(px(dim::RADIUS))
             .text_color(t.ink)
             .track_focus(&self.root_focus)
@@ -160,72 +177,102 @@ impl Render for BannerView {
                 div()
                     .relative()
                     .size_full()
-                    .px(px(dim::S3))
-                    .pt(px(10.))
-                    .pb(px(16.))
+                    .px(px(8.))
+                    .pt(px(5.))
+                    .pb(px(6.))
                     .flex()
-                    .items_center()
-                    .gap(px(dim::S3))
-                    .child(hud_gif(
-                        &self.theme_dir,
-                        &self.have_gif,
-                        "banner",
-                        "fired",
-                        56.0,
+                    .flex_col()
+                    .justify_between()
+                    .gap(px(5.))
+                    // 상단 14px 대칭 45° 해저드 띠 + 중앙 등급 판 + 2px 바(경보창과 조화)
+                    .child(mirrored_hazard_band(
+                        14.0,
+                        5.0,
+                        10.0,
+                        frame_col,
+                        spec.plate_ko,
+                        spec.plate_en,
+                        false,
                         &t,
                     ))
+                    // 중앙 본문: 박스 판정 칩 + 제목(+ [||| GIF]) + 부제 + 닫기(.occlude())
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_h_0()
+                            .w_full()
                             .flex()
-                            .flex_col()
-                            .justify_center()
-                            .gap(px(2.))
+                            .items_center()
+                            .gap(px(10.))
                             .child(
                                 div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_baseline()
-                                    .gap(px(dim::S2))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_color(t.ink)
-                                            .hud_type(HudType::Sub)
-                                            .child(self.notice.title.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .text_color(t.ink_soft)
-                                            .hud_type(HudType::EnMicro)
-                                            .child(subtitle),
-                                    ),
+                                    .flex_none()
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .border_2()
+                                    .border_color(verdict_border)
+                                    .rounded(px(dim::RADIUS_SLAB))
+                                    .text_color(verdict_text)
+                                    .hud_type(HudType::VerdictSm)
+                                    .whitespace_nowrap()
+                                    .child(spec.verdict),
                             )
                             .child(
                                 div()
-                                    .w_full()
-                                    .truncate()
-                                    .text_color(t.ink)
-                                    .hud_type(HudType::Ui)
-                                    .child(self.notice.body.clone()),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_color(t.ink)
+                                                    .hud_type(HudType::Sub)
+                                                    .child(self.notice.title.clone()),
+                                            )
+                                            .when(spec.show_media, |d| d.child(media_badge(&t)))
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_color(t.ink_soft)
+                                                    .hud_type(HudType::EnMicro)
+                                                    .whitespace_nowrap()
+                                                    .child(subtitle),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_color(t.ink_soft)
+                                            .hud_type(HudType::Caption)
+                                            .child(self.notice.body.clone()),
+                                    ),
+                            )
+                            .child(
+                                div().flex_none().occlude().child(
+                                    HudButton::new("banner-close", "닫기", "CLOSE")
+                                        .small()
+                                        .theme(t)
+                                        .track_focus(&self.close_focus)
+                                        .accessibility_id("banner-close")
+                                        .on_click(|_, w, _| w.remove_window()),
+                                ),
                             ),
                     )
-                    .child(
-                        div().flex_none().occlude().child(
-                            HudButton::new("banner-close", "닫기", "CLOSE")
-                                .small()
-                                .theme(t)
-                                .track_focus(&self.close_focus)
-                                .accessibility_id("banner-close")
-                                .on_click(|_, w, _| w.remove_window()),
-                        ),
-                    ),
+                    // 하단 8칸 1초 분절 TTL 막대
+                    .child(ttl_bar),
             )
-            .child(ttl_bar)
     }
 }
 
@@ -389,6 +436,448 @@ impl Render for EdgeGlowView {
                     .border_b_2()
                     .border_r_2()
                     .border_color(t.done),
+            )
+    }
+}
+
+// ───── UC-23 항상 위 접기 미니 바 (480×48, 최단 잔여 우선순위 + 좌→우 300ms 슬라이드) ─────
+
+pub type ExpandFn = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// 미니 바 우측 고정 `펼치기` 영역 폭(px). 나머지 폭이 `overflow_hidden()` 슬라이드 뷰포트다.
+const MINIBAR_PINNED_W: f32 = 92.0;
+
+pub struct MiniBarView {
+    store: Store,
+    current: MiniBarSnapshot,
+    slide: Option<MiniBarSlide>,
+    hot_lamp_off: bool,
+    expand_focus: FocusHandle,
+    on_expand: ExpandFn,
+    _poll_task: Option<Task<()>>,
+    slide_task: Option<Task<()>>,
+    blink_task: Option<Task<()>>,
+}
+
+impl MiniBarView {
+    pub fn new(store: Store, on_expand: ExpandFn, cx: &mut Context<Self>) -> Self {
+        let initial = store
+            .list(Timestamp::now())
+            .map(|t| minibar_snapshot(&t, &Zoned::now()))
+            .unwrap_or_else(|_| minibar_snapshot(&Default::default(), &Zoned::now()));
+        let expand_focus = cx.focus_handle().tab_stop(true);
+        let mut view = MiniBarView {
+            store,
+            current: initial,
+            slide: None,
+            hot_lamp_off: false,
+            expand_focus,
+            on_expand,
+            _poll_task: None,
+            slide_task: None,
+            blink_task: None,
+        };
+        view.sync_hot_blink(cx);
+        view.start_poll_loop(cx);
+        view
+    }
+
+    fn start_poll_loop(&mut self, cx: &mut Context<Self>) {
+        self._poll_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let Ok(store) = this.read_with(cx, |v, _| v.store.clone()) else {
+                    break;
+                };
+                let next_snap = cx
+                    .background_spawn(async move {
+                        let timers = store.list(Timestamp::now()).ok()?;
+                        Some(minibar_snapshot(&timers, &Zoned::now()))
+                    })
+                    .await;
+                let Some(next_snap) = next_snap else {
+                    continue;
+                };
+                if this
+                    .update(cx, |v, cx| v.apply_snapshot(next_snap, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn apply_snapshot(&mut self, next: MiniBarSnapshot, cx: &mut Context<Self>) {
+        let target_changed = self.current.id != next.id;
+        if target_changed {
+            let reduce = cx.reduce_motion();
+            let slide = MiniBarSlide::new(self.current.clone(), next.clone(), reduce);
+            if slide.is_complete() {
+                self.current = next;
+                self.slide = None;
+                self.slide_task = None;
+            } else {
+                self.slide = Some(slide);
+                self.start_slide_loop(cx);
+            }
+            self.sync_hot_blink(cx);
+            cx.notify();
+            return;
+        }
+        // 같은 타이머가 계속 표시 중이면 숫자·미터만 제자리 갱신(슬라이드 없음).
+        if self.current != next {
+            self.current = next;
+            if let Some(s) = &mut self.slide {
+                s.incoming = self.current.clone();
+            }
+            self.sync_hot_blink(cx);
+            cx.notify();
+        }
+    }
+
+    /// 유휴 CPU 0 보장: 슬라이드 전환(`~300ms`) 중에만 애니메이션 태스크를 실행하고 완료 즉시 종료·해제한다.
+    fn start_slide_loop(&mut self, cx: &mut Context<Self>) {
+        if self.slide.is_none() || cx.reduce_motion() {
+            self.slide_task = None;
+            return;
+        }
+        let started = Instant::now();
+        self.slide_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(MINIBAR_TICK_MS))
+                    .await;
+                let elapsed = started.elapsed().as_millis() as u64;
+                let done = this.update(cx, |v, cx| {
+                    let Some(slide) = &mut v.slide else {
+                        v.slide_task = None;
+                        return true;
+                    };
+                    let finished = slide.advance(elapsed);
+                    if finished || elapsed >= MINIBAR_SLIDE_MS {
+                        v.current = slide.incoming.clone();
+                        v.slide = None;
+                        v.slide_task = None;
+                        v.sync_hot_blink(cx);
+                        cx.notify();
+                        true
+                    } else {
+                        cx.notify();
+                        false
+                    }
+                });
+                match done {
+                    Ok(true) | Err(_) => break,
+                    Ok(false) => {}
+                }
+            }
+        }));
+    }
+
+    fn sync_hot_blink(&mut self, cx: &mut Context<Self>) {
+        let want = self.current.is_hot && !self.current.is_standby && !cx.reduce_motion();
+        if !want {
+            self.blink_task = None;
+            self.hot_lamp_off = false;
+            return;
+        }
+        if self.blink_task.is_some() {
+            return;
+        }
+        self.blink_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let keep = this.update(cx, |v, cx| {
+                    if !v.current.is_hot || v.current.is_standby || cx.reduce_motion() {
+                        v.hot_lamp_off = false;
+                        v.blink_task = None;
+                        return false;
+                    }
+                    v.hot_lamp_off = !v.hot_lamp_off;
+                    cx.notify();
+                    true
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn render_snapshot(
+        snap: &MiniBarSnapshot,
+        hot_lamp_off: bool,
+        t: &HudTheme,
+        viewport_w: f32,
+    ) -> Div {
+        let digit_col = if snap.is_standby {
+            t.ink_soft
+        } else if snap.is_hot {
+            t.danger
+        } else {
+            t.ink
+        };
+        let lamp = if snap.is_standby {
+            div()
+                .size(px(8.))
+                .flex_none()
+                .border_2()
+                .border_color(t.ink_soft)
+        } else if snap.is_hot {
+            div()
+                .size(px(8.))
+                .flex_none()
+                .bg(t.danger)
+                .opacity(if hot_lamp_off { opacity::BLINK } else { 1.0 })
+        } else {
+            div().size(px(8.)).flex_none().bg(t.ink)
+        };
+
+        div()
+            .w(px(viewport_w))
+            .h_full()
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(lamp)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            // 슬롯/종류 배지
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(px(4.))
+                                    .py(px(1.))
+                                    .border_1()
+                                    .border_color(if snap.is_hot { t.danger } else { t.ink_soft })
+                                    .rounded(px(dim::RADIUS))
+                                    .text_color(if snap.is_hot { t.danger } else { t.ink_soft })
+                                    .hud_type(HudType::EnMed)
+                                    .whitespace_nowrap()
+                                    .child(snap.slot_tag.clone()),
+                            )
+                            // 제목(단일 줄 말줄임)
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(if snap.is_standby { t.ink_soft } else { t.ink })
+                                    .hud_type(HudType::Caption)
+                                    .child(snap.title.clone()),
+                            )
+                            // 임박 칩(<= 1m)
+                            .when(snap.is_hot, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(4.))
+                                        .py(px(1.))
+                                        .bg(t.danger)
+                                        .rounded(px(dim::RADIUS))
+                                        .text_color(t.ground)
+                                        .hud_type(HudType::Micro)
+                                        .whitespace_nowrap()
+                                        .child("임박"),
+                                )
+                            })
+                            // 남은 활성 타이머 +N 칩
+                            .when(snap.other_active > 0, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(4.))
+                                        .py(px(1.))
+                                        .border_1()
+                                        .border_color(t.ink_soft)
+                                        .rounded(px(dim::RADIUS))
+                                        .text_color(t.ink)
+                                        .hud_type(HudType::EnMed)
+                                        .whitespace_nowrap()
+                                        .child(format!("+{}", snap.other_active)),
+                                )
+                            }),
+                    )
+                    // 16필 소형 진행 미터(7px 높이, 2px 간격)
+                    .child(
+                        HudMeter::new(snap.total_pills, snap.lit_pills)
+                            .height(7.0)
+                            .gap(2.0)
+                            .hot(snap.is_hot)
+                            .dimmed(snap.is_standby)
+                            .theme(*t),
+                    ),
+            )
+            // 22px 7세그 카운트다운(1초/1분 단위, 밀리초 없음)
+            .child(
+                div()
+                    .flex_none()
+                    .opacity(if snap.is_standby {
+                        opacity::DISABLED
+                    } else {
+                        1.0
+                    })
+                    .child(seg7(&snap.rem_text, 22.0, digit_col)),
+            )
+    }
+}
+
+impl Render for MiniBarView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let active_snap = self.slide.as_ref().map_or(&self.current, |s| &s.incoming);
+        let t = HudTheme::pick(active_snap.is_hot);
+        let frame_col = if active_snap.is_standby {
+            t.ink_soft
+        } else if active_snap.is_hot {
+            t.danger
+        } else {
+            t.ink
+        };
+        let viewport_w = (MINIBAR_W - MINIBAR_PINNED_W - 2.0).max(240.0);
+        let on_expand = self.on_expand.clone();
+        let target_aria = active_snap
+            .id
+            .as_deref()
+            .map(|id| format!("{id}:{}", active_snap.title))
+            .unwrap_or_else(|| "STANDBY".to_string());
+
+        let viewport = if let Some(slide) = &self.slide {
+            let (out_x, in_x) = slide.offsets(viewport_w);
+            div()
+                .id("minibar-viewport")
+                .role(Role::Status)
+                .accessibility_id("minibar-target")
+                .aria_label(target_aria)
+                .relative()
+                .flex_1()
+                .h_full()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(out_x))
+                        .w(px(viewport_w))
+                        .child(Self::render_snapshot(
+                            &slide.outgoing,
+                            false,
+                            &t,
+                            viewport_w,
+                        )),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(in_x))
+                        .w(px(viewport_w))
+                        .child(Self::render_snapshot(
+                            &slide.incoming,
+                            self.hot_lamp_off,
+                            &t,
+                            viewport_w,
+                        )),
+                )
+        } else {
+            div()
+                .id("minibar-viewport")
+                .role(Role::Status)
+                .accessibility_id("minibar-target")
+                .aria_label(target_aria)
+                .relative()
+                .flex_1()
+                .h_full()
+                .overflow_hidden()
+                .child(Self::render_snapshot(
+                    &self.current,
+                    self.hot_lamp_off,
+                    &t,
+                    viewport_w,
+                ))
+        };
+
+        div()
+            .id("minibar-root")
+            .role(Role::Status)
+            .accessibility_id("minibar-root")
+            .aria_label("접기 미니 바")
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(t.ground)
+            .border_1()
+            .border_color(frame_col)
+            .rounded(px(dim::RADIUS))
+            .text_color(t.ink)
+            // 상단 2px 상태 강조 바
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(2.))
+                    .bg(frame_col),
+            )
+            // 몸통 전체 드래그 이동(펼치기 버튼만 .occlude() 보호)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .pt(px(2.))
+                    .flex()
+                    .items_center()
+                    .child(viewport)
+                    // 우측 고정 구분선 + 30px 펼치기 버튼(.occlude())
+                    .child(
+                        div()
+                            .w(px(MINIBAR_PINNED_W))
+                            .flex_none()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.))
+                            .pr(px(6.))
+                            .child(div().w(px(1.)).h(px(26.)).bg(t.line))
+                            .child(
+                                HudWinCtrlButton::new(
+                                    "minibar-expand",
+                                    HudIcon::Expand,
+                                    "펼치기",
+                                    "펼치기 — 메인 창 복원",
+                                )
+                                .height(30.0)
+                                .theme(t)
+                                .track_focus(&self.expand_focus)
+                                .accessibility_id("minibar-expand")
+                                .on_click(move |_, w, cx| on_expand(w, cx)),
+                            ),
+                    ),
             )
     }
 }

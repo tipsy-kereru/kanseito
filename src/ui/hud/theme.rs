@@ -1,5 +1,5 @@
 //! HUD 토큰. 값은 디자인 기준 `design/screens/index.html` `:root`와 Spec·토큰 아트보드 그대로다
-//! (sha256 앞 16자 `D523E8C71B8772E3`). 화면 코드는 리터럴 대신 이 값만 쓴다.
+//! (r9 · N13, sha256 앞 16자 `25FC4D15B0C5AFA4`). 화면 코드는 리터럴 대신 이 값만 쓴다.
 
 use gpui::{Hsla, rgb};
 
@@ -49,11 +49,14 @@ pub struct HudTheme {
 /// 레일 5색의 위치(0–28 / 28–52 / 52–74 / 74–100%).
 pub const RAIL_STOPS: [f32; 5] = [0.0, 0.28, 0.52, 0.74, 1.0];
 
-/// 치수(px). `--hud-radius`, `--hud-bw`, `--hud-bw-thin`, `--hud-s1`–`--hud-s6`.
+/// 치수(px). `--hud-radius`, `--hud-bw`, `--hud-bw-thin`, `--hud-s1`–`--hud-s6`, N13 슬랩·판정어 치수.
 pub mod dim {
     pub const RADIUS: f32 = 2.0;
+    pub const RADIUS_SLAB: f32 = 3.0;
+    pub const RADIUS_VERDICT: f32 = 6.0;
     pub const BW: f32 = 2.0;
     pub const BW_THIN: f32 = 1.0;
+    pub const BW_VERDICT: f32 = 3.0;
     pub const S1: f32 = 4.0;
     pub const S2: f32 = 8.0;
     pub const S3: f32 = 12.0;
@@ -66,14 +69,18 @@ pub mod dim {
 pub mod opacity {
     /// 막대 꺼짐.
     pub const OFF: f32 = 0.16;
+    /// 500ms 점멸 꺼진 박자.
+    pub const BLINK: f32 = 0.2;
     /// 쉐브론 어두운 판.
     pub const DIM: f32 = 0.28;
-    /// 놓침 판.
-    pub const MISS: f32 = 0.5;
-    /// 배선.
-    pub const WIRE: f32 = 0.75;
     /// 비활성 부품.
     pub const DISABLED: f32 = 0.45;
+    /// 놓침 판.
+    pub const MISS: f32 = 0.5;
+    /// 목록·완료 보드 연속 수직 척추선.
+    pub const SPINE: f32 = 0.55;
+    /// 배선.
+    pub const WIRE: f32 = 0.75;
 }
 
 fn c(hex: u32) -> Hsla {
@@ -91,8 +98,8 @@ impl HudTheme {
             ink: c(0xe8652a),
             ink_soft: c(0xc95c38),
             danger: c(0xeb3e44),
-            done: c(0x35ffb0),
-            amber: c(0xf2b134),
+            done: c(0x58fd9b),
+            amber: c(0xf6bb2c),
             board: c(0x000000),
             ink_base: c(0xe8652a),
             meter_calm: c(0x3c6e62),
@@ -109,8 +116,8 @@ impl HudTheme {
             line_sub: ca(0xc95c38, 0.8),
             press: ca(0xe8652a, 0.08),
             scrim: ca(0x080705, 0.72),
-            done_off: ca(0x35ffb0, 0.12),
-            done_glow: ca(0x35ffb0, 0.5),
+            done_off: ca(0x58fd9b, 0.12),
+            done_glow: ca(0x58fd9b, 0.5),
         }
     }
 
@@ -142,8 +149,8 @@ mod tests {
         assert_eq!(hex(t.ink).0, 0xe8652a);
         assert_eq!(hex(t.ink_soft).0, 0xc95c38);
         assert_eq!(hex(t.danger).0, 0xeb3e44);
-        assert_eq!(hex(t.done).0, 0x35ffb0);
-        assert_eq!(hex(t.amber).0, 0xf2b134);
+        assert_eq!(hex(t.done).0, 0x58fd9b);
+        assert_eq!(hex(t.amber).0, 0xf6bb2c);
         assert_eq!(hex(t.board).0, 0x000000);
         assert_eq!(hex(t.ink_base).0, 0xe8652a);
         assert_eq!(hex(t.meter_calm).0, 0x3c6e62);
@@ -157,23 +164,35 @@ mod tests {
         assert_eq!(hex(t.line_sub), (0xc95c38, 0.8));
         assert_eq!(hex(t.press), (0xe8652a, 0.08));
         assert_eq!(hex(t.scrim), (0x080705, 0.72));
-        assert_eq!(hex(t.done_off), (0x35ffb0, 0.12));
-        assert_eq!(hex(t.done_glow), (0x35ffb0, 0.5));
+        assert_eq!(hex(t.done_off), (0x58fd9b, 0.12));
+        assert_eq!(hex(t.done_glow), (0x58fd9b, 0.5));
         assert_eq!(RAIL_STOPS, [0.0, 0.28, 0.52, 0.74, 1.0]);
         assert_eq!(
             [dim::S1, dim::S2, dim::S3, dim::S4, dim::S5, dim::S6],
             [4.0, 8.0, 12.0, 16.0, 20.0, 24.0]
         );
-        assert_eq!((dim::RADIUS, dim::BW, dim::BW_THIN), (2.0, 2.0, 1.0));
+        assert_eq!(
+            (
+                dim::RADIUS,
+                dim::RADIUS_SLAB,
+                dim::RADIUS_VERDICT,
+                dim::BW,
+                dim::BW_THIN,
+                dim::BW_VERDICT
+            ),
+            (2.0, 3.0, 6.0, 2.0, 1.0, 3.0)
+        );
         assert_eq!(
             [
                 opacity::OFF,
+                opacity::BLINK,
                 opacity::DIM,
+                opacity::DISABLED,
                 opacity::MISS,
+                opacity::SPINE,
                 opacity::WIRE,
-                opacity::DISABLED
             ],
-            [0.16, 0.28, 0.5, 0.75, 0.45]
+            [0.16, 0.2, 0.28, 0.45, 0.5, 0.55, 0.75]
         );
     }
 

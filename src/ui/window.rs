@@ -33,22 +33,26 @@ use seal_timer::store::{HistoryEntry, Store, Timer, Timers};
 
 use super::hud::debug_notify;
 use super::hud::dialogs::{
-    ApproveState, DeleteConfirmState, HudFormView, MISSED_MSG, NoticeData, PopupView,
-    SettingsDialogView, approve_now, render_approve_dialog, render_delete_dialog,
+    ApproveState, ClearDoneConfirmState, DeleteConfirmState, HudFormView, MISSED_MSG, NoticeData,
+    PopupView, SettingsDialogView, approve_now, render_approve_dialog, render_clear_done_dialog,
+    render_delete_dialog,
 };
 use super::hud::fonts::{HudText, HudType};
 use super::hud::logic::{
-    BANNER_H, BANNER_SLOT_GAP, BANNER_TOP_OFFSET, BANNER_W, BannerSlotTable, COMPACT_HEADER_WIDTH,
-    COMPACT_WIDTH, MAX_BANNER_SLOTS, resolve_notify_dispatch, should_auto_open_finished,
+    ALERT_H, ALERT_W, BANNER_H, BANNER_SLOT_GAP, BANNER_TOP_OFFSET, BANNER_W, BannerSlotTable,
+    COMPACT_HEADER_WIDTH, COMPACT_WIDTH, CloseOutcome, MAIN_H, MAIN_W, MAX_BANNER_SLOTS, MINIBAR_H,
+    MINIBAR_TOP_OFFSET, MINIBAR_W, clear_done_counts, resolve_close_action,
+    resolve_notify_dispatch, should_auto_open_finished, sort_finished_recent_first,
     window_live_gate,
 };
-use super::hud::overlays::{BannerView, EdgeGlowView};
+use super::hud::overlays::{BannerView, EdgeGlowView, MiniBarView};
 use super::hud::parts::{
-    HudButton, HudDialogFrame, HudIcon, HudIconButton, HudNotice, NoticeTone, hazard,
+    HudButton, HudDialogFrame, HudIcon, HudIconButton, HudMeter, HudNotice, HudWinCtrlButton,
+    NoticeTone, hazard, seg7,
 };
-use super::hud::theme::{HudTheme, dim};
+use super::hud::theme::{HudTheme, dim, opacity};
 use super::hud::views::{
-    ActionFn, DetailView, FinishedView, HotFn, MainAction, NavKey, RowView, hud_gif, key_nav,
+    ActionFn, DetailView, FinishedView, HotFn, MainAction, NavKey, RowView, key_nav,
     render_history, step_selection,
 };
 use super::model::{self, Done};
@@ -111,6 +115,7 @@ enum Modal {
     Form(Entity<HudFormView>),
     Approve(ApproveState),
     DeleteConfirm(DeleteConfirmState),
+    ClearDoneConfirm(ClearDoneConfirmState),
     Settings(Entity<SettingsDialogView>),
 }
 
@@ -120,6 +125,7 @@ impl Modal {
             Modal::Form(f) => f.read(cx).focus_order(cx),
             Modal::Approve(a) => a.focus_order(),
             Modal::DeleteConfirm(d) => d.focus_order(),
+            Modal::ClearDoneConfirm(c) => c.focus_order(),
             Modal::Settings(s) => s.read(cx).focus_order(),
         }
     }
@@ -130,6 +136,7 @@ impl Modal {
             Modal::Form(f) => f.read(cx).cancel_focus().clone(),
             Modal::Approve(a) => a.close_focus.clone(),
             Modal::DeleteConfirm(d) => d.cancel_focus.clone(),
+            Modal::ClearDoneConfirm(c) => c.cancel_focus.clone(),
             Modal::Settings(s) => s.read(cx).cancel_focus().clone(),
         }
     }
@@ -145,6 +152,7 @@ const MAX_NOTICES: usize = 4;
 
 type SharedTray = Rc<RefCell<Option<TrayController>>>;
 type SharedSettings = Rc<RefCell<Settings>>;
+type SharedMiniBar = Rc<RefCell<Option<AnyWindowHandle>>>;
 
 pub struct Main {
     ctx: Ctx,
@@ -154,6 +162,8 @@ pub struct Main {
     shared_settings: SharedSettings,
     close_action: Rc<Cell<CloseAction>>,
     tray: SharedTray,
+    mini_bar: SharedMiniBar,
+    main_handle: AnyWindowHandle,
     load_err: Option<String>,
     selected: Option<String>,
     view_mode: ViewMode,
@@ -162,7 +172,6 @@ pub struct Main {
     history: Vec<HistoryEntry>,
     have_gif: [bool; 6],
     compact: bool,
-    maximized: bool,
     viewport_w: f32,
     live: bool,
     header_hot: bool,
@@ -177,8 +186,7 @@ pub struct Main {
     settings_focus: FocusHandle,
     empty_add_focus: FocusHandle,
     quit_focus: FocusHandle,
-    win_min_focus: FocusHandle,
-    win_max_focus: FocusHandle,
+    win_collapse_focus: FocusHandle,
     win_close_focus: FocusHandle,
     hist_close_focus: FocusHandle,
     on_action: ActionFn,
@@ -188,12 +196,14 @@ pub struct Main {
 }
 
 impl Main {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         ctx: Ctx,
         hidden: bool,
         shared_settings: SharedSettings,
         close_action: Rc<Cell<CloseAction>>,
         tray: SharedTray,
+        mini_bar: SharedMiniBar,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -255,6 +265,8 @@ impl Main {
             shared_settings,
             close_action,
             tray,
+            mini_bar,
+            main_handle: Window::window_handle(window),
             load_err: None,
             selected: None,
             view_mode: ViewMode::Hud,
@@ -263,8 +275,7 @@ impl Main {
             history: Vec::new(),
             have_gif: s.have_gif,
             compact,
-            maximized: window.is_maximized(),
-            viewport_w: if viewport_w > 0.0 { viewport_w } else { 1100.0 },
+            viewport_w: if viewport_w > 0.0 { viewport_w } else { MAIN_W },
             live,
             header_hot: false,
             rows: BTreeMap::new(),
@@ -278,8 +289,7 @@ impl Main {
             settings_focus: cx.focus_handle().tab_stop(true),
             empty_add_focus: cx.focus_handle().tab_stop(true),
             quit_focus: cx.focus_handle().tab_stop(true),
-            win_min_focus: cx.focus_handle().tab_stop(true),
-            win_max_focus: cx.focus_handle().tab_stop(true),
+            win_collapse_focus: cx.focus_handle().tab_stop(true),
             win_close_focus: cx.focus_handle().tab_stop(true),
             hist_close_focus: cx.focus_handle().tab_stop(true),
             on_action,
@@ -315,17 +325,14 @@ impl Main {
         let compact = w < COMPACT_WIDTH;
         let old_narrow_hdr = self.viewport_w < COMPACT_HEADER_WIDTH;
         let new_narrow_hdr = w < COMPACT_HEADER_WIDTH;
-        let is_max = window.is_maximized();
         let width_changed = (self.viewport_w - w).abs() > 2.0;
         let mode_changed = self.compact != compact;
         let hdr_changed = old_narrow_hdr != new_narrow_hdr;
-        let max_changed = self.maximized != is_max;
-        if !width_changed && !mode_changed && !hdr_changed && !max_changed {
+        if !width_changed && !mode_changed && !hdr_changed {
             return;
         }
         self.viewport_w = w;
         self.compact = compact;
-        self.maximized = is_max;
         if !compact {
             let det_w = (w - 436.0).max(624.0);
             self.detail.update(cx, |d, cx| d.set_width(det_w, cx));
@@ -336,7 +343,7 @@ impl Main {
         if compact || mode_changed {
             self.sync_children(false, cx);
         }
-        if mode_changed || hdr_changed || max_changed {
+        if mode_changed || hdr_changed {
             debug_notify::inc_main();
             cx.notify();
         }
@@ -596,9 +603,11 @@ impl Main {
             .as_ref()
             .and_then(|id| self.timers.get(id).map(|t| (id.clone(), t.clone())));
         let det_w = (vw - 436.0).max(624.0);
+        let cur_settings = self.settings.clone();
         self.detail.update(cx, |d, cx| {
             d.set_width(det_w, cx);
             d.set_reuse_finished(reuse_finished, cx);
+            d.set_notify_context(cur_settings, have_gif, cx);
             d.sync_timer(sel_pair, cx);
         });
 
@@ -613,11 +622,14 @@ impl Main {
                     Done::No => {}
                 }
             }
+            sort_finished_recent_first(&mut completed);
+            sort_finished_recent_first(&mut missed);
             let sel = self.selected.clone().unwrap_or_default();
             self.finished.update(cx, |f, cx| {
                 f.sync(
                     completed,
                     missed,
+                    have_gif,
                     sel,
                     compact,
                     reuse_finished,
@@ -739,6 +751,8 @@ impl Main {
             MainAction::PauseOrResume(id) => self.pause_or_resume(&id, window, cx),
             MainAction::Delete(id) => self.open_delete_confirm(id, false, window, cx),
             MainAction::Reuse(id) => self.reuse_timer(&id, cx),
+            MainAction::DismissMissed(id) => self.dismiss_missed(id, window, cx),
+            MainAction::RequestClearDone => self.open_clear_done_confirm(window, cx),
             MainAction::CloseSubView => {
                 if self.view_mode != ViewMode::Hud {
                     if self.view_mode == ViewMode::Finished {
@@ -981,17 +995,94 @@ impl Main {
         }
     }
 
+    fn dismiss_missed(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        // 명령 타이머 놓침 항목은 실수 삭제 방지를 위해 삭제 확인 대화상자를 거친다.
+        if self.timers.get(&id).is_some_and(|t| t.command.is_some()) {
+            self.open_delete_confirm(id, false, window, cx);
+            return;
+        }
+        if let Err(e) = self.ctx.store.remove(&id, Timestamp::now()) {
+            self.push_notice(
+                NoticeData::error("확인 처리 실패", "DISMISS FAILED", e.to_string()),
+                cx,
+            );
+        }
+        self.reload(cx);
+    }
+
+    fn open_clear_done_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Zoned::now();
+        let completed: Vec<(String, Timer)> = self
+            .timers
+            .iter()
+            .filter(|(_, t)| model::done(t, &now) == Done::Completed)
+            .map(|(id, t)| (id.clone(), t.clone()))
+            .collect();
+        if completed.is_empty() {
+            return;
+        }
+        let counts = clear_done_counts(&completed);
+        let ids: Vec<String> = completed.into_iter().map(|(id, _)| id).collect();
+        let state = ClearDoneConfirmState::new(ids, counts, window, cx);
+        self.modals.push(Modal::ClearDoneConfirm(state));
+        debug_notify::inc_main();
+        cx.notify();
+    }
+
+    fn execute_clear_done(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        let now = Zoned::now();
+        let mut removed = 0usize;
+        for id in ids {
+            // 직전 재확인: 오직 완료(Done::Completed) 단발 타이머만 삭제(활성·대기·놓침 보호).
+            if self
+                .timers
+                .get(id)
+                .is_some_and(|t| model::done(t, &now) == Done::Completed)
+                && self.ctx.store.remove(id, Timestamp::now()).is_ok()
+            {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.push_notice(
+                NoticeData {
+                    title_ko: "완료 목록 비움".into(),
+                    title_en: "DONE CLEARED".into(),
+                    body: format!("완료된 단발 타이머 {removed}건을 정리했습니다.").into(),
+                    tone: NoticeTone::Success,
+                },
+                cx,
+            );
+        }
+        self.reload(cx);
+    }
+
     fn handle_close_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.settings.close_action {
-            CloseAction::Tray => {
+        match resolve_close_action(self.settings.close_action) {
+            CloseOutcome::HideToTray { .. } => {
                 set_visible(window, false, cx);
                 self.set_live(false, cx);
             }
-            CloseAction::Quit => {
+            CloseOutcome::QuitApp { .. } => {
+                close_minibar(&self.mini_bar, cx);
                 debug_notify::mark("quit", false);
                 cx.quit();
             }
         }
+    }
+
+    /// N13 요구 4: `접기` 버튼 — 고정 `1100×720` 메인 창을 숨기고 상단 중앙 항상 위 미니 바(`480×48`)를 연다.
+    fn collapse_to_minibar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        set_visible(window, false, cx);
+        self.set_live(false, cx);
+        let main_entity = cx.weak_entity();
+        open_minibar(
+            self.ctx.store.clone(),
+            self.mini_bar.clone(),
+            self.main_handle,
+            main_entity,
+            cx,
+        );
     }
 
     fn open_form(
@@ -1180,6 +1271,18 @@ impl Main {
                 )
                 .into_any_element()
             }
+            Modal::ClearDoneConfirm(state) => {
+                let ids = state.ids.clone();
+                render_clear_done_dialog(
+                    state,
+                    cx.listener(|m, _, w, cx| m.close_top_modal(w, cx)),
+                    cx.listener(move |m, _, w, cx| {
+                        m.close_top_modal(w, cx);
+                        m.execute_clear_done(&ids, cx);
+                    }),
+                )
+                .into_any_element()
+            }
             Modal::Settings(dlg) => {
                 let (cancel_fh, save_fh) = {
                     let s = dlg.read(cx);
@@ -1268,7 +1371,7 @@ impl Main {
 
     // ───── 그리기 (N10b HUD) ─────
 
-    fn render_header(&self, t: &HudTheme, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn render_header(&self, t: &HudTheme, _window: &Window, cx: &mut Context<Self>) -> Div {
         let total = self.timers.len();
         let pending = self.pending_count();
         let narrow_hdr = self.viewport_w < COMPACT_HEADER_WIDTH;
@@ -1278,6 +1381,8 @@ impl Main {
             } else {
                 format!("{total}개")
             }
+        } else if total == 0 {
+            "타이머 0개 · 대기 중".to_string()
         } else if pending > 0 {
             format!("타이머 {total}개 · 승인 대기 {pending}개")
         } else {
@@ -1318,10 +1423,11 @@ impl Main {
                 .track_focus(&self.quit_focus)
                 .tab_stop(true)
                 .accessibility_id("quit")
-                .on_click(|_, _, cx| {
+                .on_click(cx.listener(|m, _, _, cx| {
+                    close_minibar(&m.mini_bar, cx);
                     debug_notify::mark("quit", false);
                     cx.quit();
-                })
+                }))
                 .into_any_element()
         } else {
             HudButton::new("hdr-quit", "종료", "QUIT")
@@ -1330,66 +1436,48 @@ impl Main {
                 .track_focus(&self.quit_focus)
                 .tab_stop(true)
                 .accessibility_id("quit")
-                .on_click(|_, _, cx| {
+                .on_click(cx.listener(|m, _, _, cx| {
+                    close_minibar(&m.mini_bar, cx);
                     debug_notify::mark("quit", false);
                     cx.quit();
-                })
+                }))
                 .into_any_element()
         };
 
-        let is_max = window.is_maximized();
         let close_aria = match self.settings.close_action {
             CloseAction::Tray => "닫기(트레이로 보내기)",
             CloseAction::Quit => "닫기(앱 종료)",
         };
 
-        // macOS는 OS 신호등 버튼을 쓰고 HUD 창 컨트롤은 Windows·기타 OS에서만 표시(#10).
-        let win_controls: Option<Div> = (!cfg!(target_os = "macos")).then(|| {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(dim::S1))
-                .child(div().w(px(1.)).h(px(32.)).mx(px(dim::S1)).bg(t.line))
-                .child(
-                    HudIconButton::new("win-min", HudIcon::Min, "최소화")
-                        .small()
-                        .window_control()
-                        .theme(*t)
-                        .track_focus(&self.win_min_focus)
-                        .tab_stop(true)
-                        .accessibility_id("win-min")
-                        .on_click(|_, w, _| w.minimize_window()),
+        // N13 요구 4: 양 OS 공통, 헤더 창 제어는 오직 2개(`접기` · `닫기`). 최소화·최대화 완전 제거.
+        let win_controls = div()
+            .occlude()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .child(div().w(px(1.)).h(px(32.)).mx(px(dim::S1)).bg(t.line))
+            .child(
+                HudWinCtrlButton::new(
+                    "win-collapse",
+                    HudIcon::Collapse,
+                    "접기",
+                    "접기 — 상단 미니 바",
                 )
-                .child(
-                    HudIconButton::new(
-                        "win-max",
-                        if is_max {
-                            HudIcon::Restore
-                        } else {
-                            HudIcon::Max
-                        },
-                        if is_max { "복원" } else { "최대화" },
-                    )
-                    .small()
-                    .window_control()
+                .theme(*t)
+                .track_focus(&self.win_collapse_focus)
+                .tab_stop(true)
+                .accessibility_id("win-collapse")
+                .on_click(cx.listener(|m, _, w, cx| m.collapse_to_minibar(w, cx))),
+            )
+            .child(
+                HudWinCtrlButton::new("win-close", HudIcon::Close, "닫기", close_aria)
                     .theme(*t)
-                    .track_focus(&self.win_max_focus)
+                    .track_focus(&self.win_close_focus)
                     .tab_stop(true)
-                    .accessibility_id("win-max")
-                    .on_click(|_, w, _| w.zoom_window()),
-                )
-                .child(
-                    HudIconButton::new("win-close", HudIcon::Close, close_aria)
-                        .small()
-                        .window_control()
-                        .theme(*t)
-                        .track_focus(&self.win_close_focus)
-                        .tab_stop(true)
-                        .accessibility_id("win-close")
-                        .on_click(cx.listener(|m, _, w, cx| m.handle_close_request(w, cx))),
-                )
-        });
+                    .accessibility_id("win-close")
+                    .on_click(cx.listener(|m, _, w, cx| m.handle_close_request(w, cx))),
+            );
 
         div()
             .w_full()
@@ -1402,7 +1490,7 @@ impl Main {
             .pr(px(pr_px))
             .border_b_2()
             .border_color(border)
-            // #10: 브랜드 + 개수 + 빈 공간 전체를 WindowControlArea::Drag로 지정(최소 폭 480px에서도 ≥110px 확보).
+            // #10: 브랜드 + 개수 + 빈 공간 전체를 WindowControlArea::Drag로 지정.
             .child(
                 div()
                     .id("header-drag")
@@ -1436,18 +1524,20 @@ impl Main {
                     }),
             )
             .child(
-                HudButton::new("hdr-add", "추가…", "ADD")
-                    .small()
-                    .go()
-                    .theme(*t)
-                    .track_focus(&self.add_focus)
-                    .tab_stop(true)
-                    .accessibility_id("add")
-                    .on_click(cx.listener(|m, _, w, cx| m.open_form(None, w, cx))),
+                div().flex_none().occlude().child(
+                    HudButton::new("hdr-add", "추가…", "ADD")
+                        .small()
+                        .go()
+                        .theme(*t)
+                        .track_focus(&self.add_focus)
+                        .tab_stop(true)
+                        .accessibility_id("add")
+                        .on_click(cx.listener(|m, _, w, cx| m.open_form(None, w, cx))),
+                ),
             )
-            .child(settings_btn)
-            .child(quit_btn)
-            .children(win_controls)
+            .child(div().flex_none().occlude().child(settings_btn))
+            .child(div().flex_none().occlude().child(quit_btn))
+            .child(win_controls)
     }
 
     fn render_error_band(&self, err: &str, t: &HudTheme) -> Div {
@@ -1517,6 +1607,7 @@ impl Main {
     }
 
     fn render_empty(&self, t: &HudTheme, cx: &mut Context<Self>) -> Div {
+        // N13 요구 1(uc02-empty): 빈 "GIF idle" 상자 제거 → 조용한 STANDBY · 0 SLOTS 텔레메트리 블록.
         div()
             .flex_1()
             .min_h_0()
@@ -1528,11 +1619,11 @@ impl Main {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(520.))
+                    .max_w(px(540.))
                     .flex()
                     .flex_col()
                     .items_start()
-                    .gap(px(18.))
+                    .gap(px(16.))
                     .child(
                         div()
                             .w_full()
@@ -1540,36 +1631,63 @@ impl Main {
                             .border_color(t.ink)
                             .rounded(px(dim::RADIUS))
                             .py(px(dim::S3))
-                            .pl(px(dim::S4))
-                            .pr(px(dim::S4))
+                            .px(px(dim::S4))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(dim::S4))
                             .child(
                                 div()
-                                    .text_color(t.ink)
-                                    .hud_type(HudType::Hero)
-                                    .child("타이머 없음"),
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_color(t.ink)
+                                            .hud_type(HudType::Hero)
+                                            .child("타이머 없음"),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt(px(dim::S1))
+                                            .text_color(t.ink_soft)
+                                            .hud_type(HudType::EnLg)
+                                            .child("STANDBY · 0 SLOTS"),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .mt(px(dim::S1))
-                                    .text_color(t.ink_soft)
-                                    .hud_type(HudType::EnLg)
-                                    .child("NO TIMERS YET"),
+                                    .flex_none()
+                                    .flex()
+                                    .flex_col()
+                                    .items_end()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .opacity(opacity::DIM)
+                                            .child(seg7("00:00", 28.0, t.ink_soft)),
+                                    )
+                                    .child(HudMeter::new(12, 0).height(12.0).theme(*t)),
                             ),
                     )
                     .child(
                         div()
                             .w_full()
+                            .border_1()
+                            .border_color(t.ink_soft)
+                            .rounded(px(dim::RADIUS))
+                            .px(px(dim::S3))
+                            .py(px(dim::S3))
                             .flex()
-                            .items_center()
-                            .gap(px(dim::S5))
-                            .child(hud_gif(
-                                &self.ctx.theme,
-                                &self.have_gif,
-                                "empty",
-                                "idle",
-                                120.0,
-                                t,
-                            ))
+                            .items_start()
+                            .gap(px(dim::S3))
+                            .child(
+                                div()
+                                    .mt(px(4.))
+                                    .size(px(10.))
+                                    .flex_none()
+                                    .border_2()
+                                    .border_color(t.ink_soft),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -1578,14 +1696,14 @@ impl Main {
                                     .hud_type(HudType::Note)
                                     .child(
                                         "위 \"추가…\"로 카운트다운·반복·알람을 만들거나, 에이전트·터미널에서 CLI로 만드세요. \
-                                         명령이 달린 타이머는 이 창에서 승인해야 실행됩니다.",
+                                         명령이 달린 타이머는 이 창에서 승인해야 실행됩니다. 알림 전용 타이머는 설정된 채널(OS 알림·앱 팝업·배너·테두리 빛)로 바로 발화합니다.",
                                     ),
                             ),
                     )
                     .child(
                         div()
                             .w_full()
-                            .border_2()
+                            .border_1()
                             .border_color(t.ink_soft)
                             .rounded(px(dim::RADIUS))
                             .px(px(dim::S3))
@@ -1785,6 +1903,164 @@ fn primary_work_bounds(cx: &App) -> Bounds<gpui::Pixels> {
 type BannerSlots = Rc<RefCell<BannerSlotTable<AnyWindowHandle>>>;
 type EdgeGlowSlot = Rc<RefCell<Option<AnyWindowHandle>>>;
 
+/// N13 요구 4: 고정 `1100×720` 비리사이즈 메인 창(Windows: `WS_THICKFRAME | WS_MAXIMIZEBOX` 제거).
+#[cfg(windows)]
+fn strip_resize_and_maximize(window: &Window) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetWindowLongW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SetWindowLongW, SetWindowPos, WS_MAXIMIZEBOX, WS_THICKFRAME,
+    };
+    let Some(hwnd) = hwnd_of(window) else {
+        return;
+    };
+    // SAFETY: 이 프로세스가 소유한 유효한 HWND.
+    unsafe {
+        let cur = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let next = cur & !(WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0);
+        if next != cur {
+            SetWindowLongW(hwnd, GWL_STYLE, next as i32);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn configure_main_window(window: &Window) {
+    strip_resize_and_maximize(window);
+}
+
+#[cfg(target_os = "macos")]
+fn configure_main_window(window: &Window) {
+    use objc2_app_kit::{NSView, NSWindowStyleMask};
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::AppKit(h) = handle.as_raw()
+    {
+        // SAFETY: AppKitWindowHandle::ns_view는 메인 스레드에서 GPUI가 소유한 유효한 NSView다.
+        let view = unsafe { h.ns_view.cast::<NSView>().as_ref() };
+        if let Some(ns_window) = view.window() {
+            // Resizable 비트 제거 시 macOS 리사이즈 및 줌 버튼 확대가 함께 차단된다.
+            let mask = ns_window.styleMask();
+            ns_window.setStyleMask(mask & !NSWindowStyleMask::Resizable);
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn configure_main_window(_window: &Window) {}
+
+#[cfg(windows)]
+fn configure_minibar_window(window: &Window) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongW, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SetWindowLongW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    };
+    strip_resize_and_maximize(window);
+    let Some(hwnd) = hwnd_of(window) else {
+        return;
+    };
+    // SAFETY: 이 프로세스가 소유한 유효한 HWND.
+    unsafe {
+        let cur = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let next = (cur & !WS_EX_APPWINDOW.0) | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0;
+        SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn configure_minibar_window(window: &Window) {
+    use objc2_app_kit::{NSFloatingWindowLevel, NSWindowCollectionBehavior};
+    with_ns_window(window, |ns_window| {
+        ns_window.setLevel(NSFloatingWindowLevel);
+        let behavior = ns_window.collectionBehavior();
+        ns_window.setCollectionBehavior(behavior | NSWindowCollectionBehavior::CanJoinAllSpaces);
+    });
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn configure_minibar_window(_window: &Window) {}
+
+fn close_minibar(slot: &SharedMiniBar, cx: &mut App) {
+    if let Some(handle) = slot.borrow_mut().take() {
+        let _ = handle.update(cx, |_, w, _| w.remove_window());
+    }
+}
+
+/// UC-23 항상 위 접기 미니 바(`480×48`)를 기본 모니터 상단 중앙에 연다.
+fn open_minibar(
+    store: Store,
+    slot: SharedMiniBar,
+    main_handle: AnyWindowHandle,
+    main_entity: gpui::WeakEntity<Main>,
+    cx: &mut App,
+) {
+    // 기존 미니 바가 열려 있으면 교체해 중복 창을 막는다.
+    close_minibar(&slot, cx);
+
+    let vis = primary_work_bounds(cx);
+    let x = vis.origin.x + ((vis.size.width - px(MINIBAR_W)) / 2.0).max(px(0.));
+    let y = vis.origin.y + px(MINIBAR_TOP_OFFSET);
+    let bounds = Bounds::new(point(x, y), size(px(MINIBAR_W), px(MINIBAR_H)));
+    let slot_fill = slot.clone();
+    let slot_expand = slot.clone();
+
+    #[cfg(windows)]
+    let titlebar = Some(TitlebarOptions {
+        title: Some("seal-timer minibar".into()),
+        appears_transparent: true,
+        traffic_light_position: None,
+    });
+    #[cfg(not(windows))]
+    let titlebar = None;
+
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_decorations: Some(WindowDecorations::Client),
+            kind: WindowKind::PopUp,
+            focus: false,
+            show: true,
+            is_resizable: false,
+            is_minimizable: false,
+            is_movable: true,
+            titlebar,
+            ..Default::default()
+        },
+        move |window, cx| {
+            configure_minibar_window(window);
+            *slot_fill.borrow_mut() = Some(Window::window_handle(window));
+            let on_expand: super::hud::overlays::ExpandFn = Rc::new(move |mb_win, cx| {
+                *slot_expand.borrow_mut() = None;
+                mb_win.remove_window();
+                let main_ent = main_entity.clone();
+                let _ = main_handle.update(cx, |_, w, cx| {
+                    show_and_activate(w, cx);
+                    let _ = main_ent.update(cx, |m, cx| m.set_live(true, cx));
+                });
+            });
+            let v = cx.new(|cx| MiniBarView::new(store, on_expand, cx));
+            cx.new(|cx| Root::new(v, window, cx))
+        },
+    )
+    .detach();
+}
+
 #[cfg(windows)]
 fn configure_banner_window(window: &Window) {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -1814,7 +2090,8 @@ fn configure_banner_window(window: &Window) {
 }
 
 /// macOS: GPUI가 `WindowKind::PopUp`을 `NSPanel`(`hidesOnDeactivate`·`canHide` 기본 YES)로 만들므로
-/// 다른 앱 사용 중이거나 `cx.hide()`(NSApp.hide)로 숨긴 동안에도 배너·글로우가 보이게 두 값을 끈다(`N12C-R1-3`).
+/// 다른 앱 사용 중이거나 `cx.hide()`(NSApp.hide)로 숨긴 동안에도 미니 바·배너·글로우가 보이게 두 값을 끄고
+/// `orderFrontRegardless()`로 비활성 상태에서도 명시적으로 화면에 올린다(`N12C-R1-3`, `N13B-R1-1`).
 #[cfg(target_os = "macos")]
 fn with_ns_window(window: &Window, f: impl FnOnce(&objc2_app_kit::NSWindow)) {
     use objc2_app_kit::NSView;
@@ -1827,6 +2104,7 @@ fn with_ns_window(window: &Window, f: impl FnOnce(&objc2_app_kit::NSWindow)) {
             ns_window.setHidesOnDeactivate(false);
             ns_window.setCanHide(false);
             f(&ns_window);
+            ns_window.orderFrontRegardless();
         }
     }
 }
@@ -1997,15 +2275,18 @@ fn open_popup(ctx: &Ctx, notice: Notice, cx: &mut App) {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(380.), px(420.)),
+                size(px(ALERT_W), px(ALERT_H)),
                 cx,
             ))),
             window_decorations: Some(WindowDecorations::Client),
             is_resizable: false,
+            is_minimizable: false,
             titlebar,
             ..Default::default()
         },
         move |window, cx| {
+            #[cfg(windows)]
+            strip_resize_and_maximize(window);
             let v = cx.new(|cx| PopupView::new(theme_dir, have_gif, notice, window, cx));
             cx.new(|cx| Root::new(v, window, cx))
         },
@@ -2100,8 +2381,10 @@ fn set_visible(window: &Window, visible: bool, _cx: &mut App) {
 /// `initial_placement`(중앙 1100×720)를 적용하므로 `activate_window()`를 먼저 호출해 `CW_USEDEFAULT` 순간 점프를 막고,
 /// 이어서 `set_visible(true)`로 최소화(`SW_RESTORE`)·숨김(`SW_SHOW`) 해제를 보장한다.
 fn show_and_activate(window: &mut Window, cx: &mut App) {
+    configure_main_window(window);
     window.activate_window();
     set_visible(window, true, cx);
+    configure_main_window(window);
 }
 
 fn timers_file_sig(store: &Store) -> Option<(std::time::SystemTime, u64)> {
@@ -2152,9 +2435,12 @@ pub fn run(
             }
         };
         let tray: SharedTray = Rc::new(RefCell::new(tray_ctrl));
+        let mini_bar: SharedMiniBar = Rc::new(RefCell::new(None));
         let tray_for_quit = tray.clone();
-        cx.on_app_quit(move |_| {
-            // 종료 시 트레이 아이콘을 깨끗이 해제해 유령 아이콘을 남기지 않는다.
+        let mini_for_quit = mini_bar.clone();
+        cx.on_app_quit(move |cx| {
+            // 종료 시 미니 바·트레이 아이콘을 깨끗이 해제해 유령 아이콘/오버레이를 남기지 않는다.
+            close_minibar(&mini_for_quit, cx);
             *tray_for_quit.borrow_mut() = None;
             async {}
         })
@@ -2167,6 +2453,10 @@ pub fn run(
         let main_settings = shared_settings.clone();
         let main_close = close_action.clone();
         let main_tray = tray.clone();
+        let main_mini = mini_bar.clone();
+        let close_mini = mini_bar.clone();
+        let tray_mini = mini_bar.clone();
+        let wake_mini = mini_bar.clone();
         let main_slot: Rc<RefCell<Option<Entity<Main>>>> = Default::default();
         let main_for_show = main_slot.clone();
         let main_for_tray = main_slot.clone();
@@ -2177,10 +2467,12 @@ pub fn run(
                 focus: !hidden,
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(1100.), px(720.)),
+                    size(px(MAIN_W), px(MAIN_H)),
                     cx,
                 ))),
-                window_min_size: Some(size(px(480.), px(560.))),
+                window_min_size: None,
+                is_resizable: false,
+                is_minimizable: false,
                 window_decorations: Some(WindowDecorations::Client),
                 titlebar: Some(TitlebarOptions {
                     title: Some("seal-timer".into()),
@@ -2190,6 +2482,7 @@ pub fn run(
                 ..Default::default()
             },
             move |window, cx| {
+                configure_main_window(window);
                 let view = cx.new(|cx| {
                     Main::new(
                         main_ctx,
@@ -2197,6 +2490,7 @@ pub fn run(
                         main_settings,
                         main_close.clone(),
                         main_tray,
+                        main_mini,
                         window,
                         cx,
                     )
@@ -2204,17 +2498,20 @@ pub fn run(
                 *main_slot.borrow_mut() = Some(view.clone());
                 let view_for_close = view.clone();
                 let close_cfg = main_close;
-                // 요구 2: 닫기(× / Alt+F4 / OS 닫기)는 설정의 close_action을 따른다.
-                window.on_window_should_close(cx, move |window, cx| match close_cfg.get() {
-                    CloseAction::Tray => {
-                        set_visible(window, false, cx);
-                        view_for_close.update(cx, |m, cx| m.set_live(false, cx));
-                        false
-                    }
-                    CloseAction::Quit => {
-                        debug_notify::mark("quit", false);
-                        cx.quit();
-                        true
+                // 요구 2 + N13 요구 4: 닫기(닫기 버튼 / Alt+F4 / OS 닫기)는 단일 CloseAction 경로로 통합.
+                window.on_window_should_close(cx, move |window, cx| {
+                    match resolve_close_action(close_cfg.get()) {
+                        CloseOutcome::HideToTray { .. } => {
+                            set_visible(window, false, cx);
+                            view_for_close.update(cx, |m, cx| m.set_live(false, cx));
+                            false
+                        }
+                        CloseOutcome::QuitApp { .. } => {
+                            close_minibar(&close_mini, cx);
+                            debug_notify::mark("quit", false);
+                            cx.quit();
+                            true
+                        }
                     }
                 });
                 cx.new(|cx| Root::new(view, window, cx))
@@ -2317,8 +2614,10 @@ pub fn run(
                 cx.spawn(async move |cx| {
                     while let Some(cmd) = rx.next().await {
                         let main_opt = main_for_tray.borrow().clone();
+                        let mb_tray = tray_mini.clone();
                         cx.update(|cx| match cmd {
                             TrayCmd::Open => {
+                                close_minibar(&mb_tray, cx);
                                 handle_tray
                                     .update(cx, |_, window, cx| {
                                         show_and_activate(window, cx);
@@ -2329,6 +2628,7 @@ pub fn run(
                                     .ok();
                             }
                             TrayCmd::Settings => {
+                                close_minibar(&mb_tray, cx);
                                 handle_tray
                                     .update(cx, |_, window, cx| {
                                         show_and_activate(window, cx);
@@ -2342,6 +2642,7 @@ pub fn run(
                                     .ok();
                             }
                             TrayCmd::Quit => {
+                                close_minibar(&mb_tray, cx);
                                 debug_notify::mark("quit", false);
                                 cx.quit();
                             }
@@ -2352,7 +2653,9 @@ pub fn run(
             }
             while show_rx.next().await.is_some() {
                 let main_opt = main_for_show.borrow().clone();
+                let mb_wake = wake_mini.clone();
                 cx.update(|cx| {
+                    close_minibar(&mb_wake, cx);
                     handle
                         .update(cx, |_, window, cx| {
                             show_and_activate(window, cx);

@@ -665,14 +665,17 @@ impl RenderOnce for HudField {
 
 // ───── 진행 막대 ─────
 
-/// 진행 막대: 4px 막대, 간격 3px, 색 4구간(40/20/20/20), 꺼진 막대 .16, hot이면 전부 빨강.
-/// `head_off`는 선택 타이머 맨 앞 막대의 500ms 깜빡임 꺼진 박자.
+/// 진행 막대: 4px 막대, 기본 간격 3px(미니 바 2px), 색 4구간(40/20/20/20), 꺼진 막대 .16, hot이면 전부 빨강.
+/// `done_all`이면 전부 민트, `dimmed`면 켜진 칸도 `.45`(PAUSED). `head_off`는 선택 타이머 맨 앞 막대의 500ms 깜빡임 꺼진 박자.
 #[derive(IntoElement)]
 pub struct HudMeter {
     n: usize,
     lit: usize,
     height: f32,
+    gap: f32,
     hot: bool,
+    done_all: bool,
+    dimmed: bool,
     head_off: bool,
     theme: HudTheme,
 }
@@ -683,7 +686,10 @@ impl HudMeter {
             n,
             lit,
             height: 76.0,
+            gap: 3.0,
             hot: false,
+            done_all: false,
+            dimmed: false,
             head_off: false,
             theme: HudTheme::normal(),
         }
@@ -692,8 +698,20 @@ impl HudMeter {
         self.height = h;
         self
     }
+    pub fn gap(mut self, g: f32) -> Self {
+        self.gap = g;
+        self
+    }
     pub fn hot(mut self, v: bool) -> Self {
         self.hot = v;
+        self
+    }
+    pub fn done_all(mut self, v: bool) -> Self {
+        self.done_all = v;
+        self
+    }
+    pub fn dimmed(mut self, v: bool) -> Self {
+        self.dimmed = v;
         self
     }
     pub fn head_off(mut self, v: bool) -> Self {
@@ -723,14 +741,23 @@ impl RenderOnce for HudMeter {
         div()
             .flex()
             .flex_none()
-            .gap(px(3.))
+            .gap(px(self.gap))
             .h(px(self.height))
             .children((0..n).map(|i| {
-                let on = i < lit && !(self.head_off && i + 1 == lit);
-                let color = if self.hot {
+                let on = self.done_all || (i < lit && !(self.head_off && i + 1 == lit));
+                let color = if self.done_all {
+                    t.done
+                } else if self.hot {
                     t.danger
                 } else {
                     band_color(&t, meter_band(i, n))
+                };
+                let op = if !on {
+                    opacity::OFF
+                } else if self.dimmed {
+                    opacity::DISABLED
+                } else {
+                    1.0
                 };
                 div()
                     .w(px(4.))
@@ -738,7 +765,7 @@ impl RenderOnce for HudMeter {
                     .flex_none()
                     .rounded(px(dim::RADIUS))
                     .bg(color)
-                    .opacity(if on { 1.0 } else { opacity::OFF })
+                    .opacity(op)
             }))
     }
 }
@@ -793,15 +820,14 @@ pub fn rem_seg(mmss: &str, ms: u32, h: f32, color: Hsla) -> Div {
 
 // ───── N12 선 아이콘·아이콘 버튼·선택 칸·스위치·프리셋 칩 ─────
 
-/// 시안 `window.ICON`(20×20 격자, 획 2px).
+/// 시안 `window.ICON`(20×20 격자, 획 2px). N13: 최소화·최대화 제거, 접기·펼치기 추가.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HudIcon {
     Clock,
     Tune,
     Power,
-    Min,
-    Max,
-    Restore,
+    Collapse,
+    Expand,
     Close,
     Up,
     Down,
@@ -860,27 +886,21 @@ fn paint_icon(window: &mut Window, origin: Point<Pixels>, size: f32, icon: HudIc
                 }
             }
         }
-        HudIcon::Min => {
-            b.move_to(pt(5.0, 10.0));
-            b.line_to(pt(15.0, 10.0));
+        HudIcon::Collapse => {
+            // M4 5h12 M6 14l4-4 4 4
+            b.move_to(pt(4.0, 5.0));
+            b.line_to(pt(16.0, 5.0));
+            b.move_to(pt(6.0, 14.0));
+            b.line_to(pt(10.0, 10.0));
+            b.line_to(pt(14.0, 14.0));
         }
-        HudIcon::Max => {
-            b.move_to(pt(5.0, 5.0));
-            b.line_to(pt(15.0, 5.0));
-            b.line_to(pt(15.0, 15.0));
-            b.line_to(pt(5.0, 15.0));
-            b.close();
-        }
-        HudIcon::Restore => {
-            // 뒤쪽 겹침 L + 앞쪽 사각형
-            b.move_to(pt(8.0, 5.0));
-            b.line_to(pt(15.0, 5.0));
-            b.line_to(pt(15.0, 12.0));
-            b.move_to(pt(5.0, 8.0));
-            b.line_to(pt(12.0, 8.0));
-            b.line_to(pt(12.0, 15.0));
-            b.line_to(pt(5.0, 15.0));
-            b.close();
+        HudIcon::Expand => {
+            // M4 5h12 M6 10l4 4 4-4
+            b.move_to(pt(4.0, 5.0));
+            b.line_to(pt(16.0, 5.0));
+            b.move_to(pt(6.0, 10.0));
+            b.line_to(pt(10.0, 14.0));
+            b.line_to(pt(14.0, 10.0));
         }
         HudIcon::Close => {
             b.move_to(pt(5.0, 5.0));
@@ -914,13 +934,12 @@ pub fn hud_icon(icon: HudIcon, size: f32, color: Hsla) -> Canvas<()> {
     .flex_none()
 }
 
-/// 아이콘 버튼(`.ibtn` 40×40, `.ibtn.sm` 36×36, 창 컨트롤 `.wc`).
+/// 아이콘 버튼(`.ibtn` 40×40, `.ibtn.sm` 36×36).
 #[derive(IntoElement)]
 pub struct HudIconButton {
     ia: Interact,
     icon: HudIcon,
     small: bool,
-    window_control: bool,
     active_bg: bool,
     theme: HudTheme,
 }
@@ -937,7 +956,6 @@ impl HudIconButton {
             ia,
             icon,
             small: false,
-            window_control: false,
             active_bg: false,
             theme: HudTheme::normal(),
         }
@@ -945,11 +963,6 @@ impl HudIconButton {
 
     pub fn small(mut self) -> Self {
         self.small = true;
-        self
-    }
-
-    pub fn window_control(mut self) -> Self {
-        self.window_control = true;
         self
     }
 
@@ -966,18 +979,7 @@ impl RenderOnce for HudIconButton {
         let t = self.theme;
         let ink = t.ink_base;
         let side = if self.small { 36.0 } else { 40.0 };
-        let icon_color = if self.window_control && self.ia.force != Force::Hover {
-            t.ink_soft
-        } else {
-            ink
-        };
-        let border = if self.window_control {
-            Hsla { a: 0.0, ..ink }
-        } else if self.active_bg {
-            ink
-        } else {
-            t.ink_soft
-        };
+        let border = if self.active_bg { ink } else { t.ink_soft };
         let base = div()
             .flex()
             .flex_none()
@@ -985,10 +987,70 @@ impl RenderOnce for HudIconButton {
             .justify_center()
             .size(px(side))
             .when(self.active_bg, |d| d.bg(t.press))
-            .child(hud_icon(self.icon, 20.0, icon_color));
+            .child(hud_icon(self.icon, 20.0, ink));
         let mut ia = self.ia;
         ia.role = Some(Role::Button);
         ia.apply(base, border, ink, t, 3.0, window)
+    }
+}
+
+/// N13 라벨 창 제어 버튼(`.wc-btn`: `[아이콘] 접기`, `[아이콘] 닫기`, 미니 바 `[아이콘] 펼치기`).
+/// `WindowControlArea::Drag` 위에서도 안전하게 클릭되도록 항상 `.occlude()`를 적용한다.
+#[derive(IntoElement)]
+pub struct HudWinCtrlButton {
+    ia: Interact,
+    icon: HudIcon,
+    label: SharedString,
+    height: f32,
+    theme: HudTheme,
+}
+
+impl HudWinCtrlButton {
+    pub fn new(
+        id: impl Into<ElementId>,
+        icon: HudIcon,
+        label: impl Into<SharedString>,
+        aria_label: impl Into<SharedString>,
+    ) -> Self {
+        let mut ia = Interact::new(id.into());
+        ia.aria_label = Some(aria_label.into());
+        HudWinCtrlButton {
+            ia,
+            icon,
+            label: label.into(),
+            height: 36.0,
+            theme: HudTheme::normal(),
+        }
+    }
+
+    pub fn height(mut self, h: f32) -> Self {
+        self.height = h;
+        self
+    }
+
+    interact_setters!();
+}
+
+impl RenderOnce for HudWinCtrlButton {
+    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let t = self.theme;
+        let ink = t.ink_base;
+        let base = div()
+            .occlude()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .gap(px(5.))
+            .h(px(self.height))
+            .px(px(10.))
+            .text_color(ink)
+            .whitespace_nowrap()
+            .child(hud_icon(self.icon, 15.0, ink))
+            .child(div().hud_type(HudType::Ui).child(self.label));
+        let mut ia = self.ia;
+        ia.role = Some(Role::Button);
+        ia.apply(base, t.ink_soft, ink, t, 3.0, window)
     }
 }
 
@@ -1220,6 +1282,207 @@ pub fn hazard(band: f32, period: f32, color: Hsla) -> Canvas<()> {
     )
 }
 
+/// 45° 대칭 사선(`/` 방향, `hazard`의 좌우 반전). 경보창·배너의 오른쪽 해저드 띠로 사용한다.
+pub fn hazard_mirrored(band: f32, period: f32, color: Hsla) -> Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let polys =
+                geom::hazard_mirrored(b.size.width.as_f32(), b.size.height.as_f32(), band, period);
+            paint_polys(window, b.origin, &polys, color);
+        },
+    )
+}
+
+/// N13 대칭 45° 해저드 띠 + 중앙 등급 판(경보창 `18px`, 상단 배너 `14px`).
+/// 해저드 띠는 항상 정적이며, `plate_dim`이 참일 때만 중앙 판 글자 불투명도를 `.2`로 낮춘다(FAILED 500ms 1Hz).
+#[allow(clippy::too_many_arguments)]
+pub fn mirrored_hazard_band(
+    h: f32,
+    band: f32,
+    period: f32,
+    color: Hsla,
+    plate_ko: &str,
+    plate_en: &str,
+    plate_dim: bool,
+    t: &HudTheme,
+) -> Div {
+    let plate_op = if plate_dim { opacity::BLINK } else { 1.0 };
+    div()
+        .w_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(3.))
+        .child(
+            div()
+                .w_full()
+                .h(px(h))
+                .flex()
+                .items_center()
+                .child(hazard_mirrored(band, period, color).flex_1().h_full())
+                .child(
+                    div()
+                        .flex_none()
+                        .h_full()
+                        .bg(t.ground)
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .opacity(plate_op)
+                        .child(
+                            div()
+                                .text_color(color)
+                                .hud_type(HudType::Caption)
+                                .whitespace_nowrap()
+                                .child(plate_ko.to_string()),
+                        )
+                        .child(
+                            div()
+                                .text_color(color)
+                                .hud_type(HudType::EnBold)
+                                .whitespace_nowrap()
+                                .child(plate_en.to_string()),
+                        ),
+                )
+                .child(hazard(band, period, color).flex_1().h_full()),
+        )
+        .child(div().w_full().h(px(2.)).bg(color))
+}
+
+fn paint_poly_stroke(
+    window: &mut Window,
+    origin: Point<Pixels>,
+    poly: &Poly,
+    stroke_w: f32,
+    color: Hsla,
+) {
+    if poly.len() < 3 {
+        return;
+    }
+    let mut b = PathBuilder::stroke(px(stroke_w));
+    b.move_to(origin + point(px(poly[0].0), px(poly[0].1)));
+    for q in &poly[1..] {
+        b.line_to(origin + point(px(q.0), px(q.1)));
+    }
+    b.close();
+    if let Ok(path) = b.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// N13 경보창 모따기 이중 테두리(`outer` 2px `14px` 모따기 + `inner` 1px `3px` 안쪽 `9px` 모따기).
+pub fn chamfer_double_frame(
+    outer_cut: f32,
+    inner_cut: f32,
+    inner_inset: f32,
+    color: Hsla,
+) -> Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let (w, h) = (b.size.width.as_f32(), b.size.height.as_f32());
+            let outer = geom::chamfer_rect_inset(w, h, outer_cut, 1.0);
+            let inner = geom::chamfer_rect_inset(w, h, inner_cut, inner_inset);
+            paint_poly_stroke(window, b.origin, &outer, 2.0, color);
+            paint_poly_stroke(window, b.origin, &inner, 1.0, color);
+        },
+    )
+}
+
+/// N13 놓침 트리아지 카드 단일 모따기 테두리(`12px` 좌상단 45° 모따기, `2px` 선).
+pub fn chamfer_single_frame(cut: f32, bw: f32, color: Hsla) -> Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let (w, h) = (b.size.width.as_f32(), b.size.height.as_f32());
+            let poly = geom::chamfer_rect_inset(w, h, cut, bw / 2.0);
+            paint_poly_stroke(window, b.origin, &poly, bw, color);
+        },
+    )
+}
+
+/// N13 첨부 미디어 소형 배지(`[||| GIF]`, 18px). 사용자 커스텀 GIF가 실제로 존재할 때만 렌더링한다.
+pub fn media_badge(t: &HudTheme) -> Div {
+    div()
+        .flex_none()
+        .h(px(18.))
+        .px(px(5.))
+        .border_1()
+        .border_color(t.ink_soft)
+        .rounded(px(dim::RADIUS))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(1.5))
+                .child(div().w(px(2.)).h(px(8.)).bg(t.ink_soft))
+                .child(div().w(px(2.)).h(px(8.)).bg(t.ink_soft))
+                .child(div().w(px(2.)).h(px(8.)).bg(t.ink_soft)),
+        )
+        .child(
+            div()
+                .text_color(t.ink_soft)
+                .hud_type(HudType::EnMed)
+                .child("GIF"),
+        )
+}
+
+/// N13 완료 보드 `DONE` 행 부착형 3단 민트 쉐브론 램프(`///`).
+/// `stage`: 0 꺼짐, 1 첫 칸, 2 두 칸, 3 세 칸 모두 점등.
+pub fn done_chevron_lamp(stage: u8, t: &HudTheme) -> Div {
+    let (poly, w) = geom::retry_stripe(3.5, 11.0);
+    let done = t.done;
+    let off = t.done_off;
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .children((0..3u8).map(move |i| {
+            let p = poly.clone();
+            let color = if i < stage { done } else { off };
+            canvas(
+                |_, _, _| (),
+                move |b, _, window, _| {
+                    paint_polys(window, b.origin, std::slice::from_ref(&p), color)
+                },
+            )
+            .w(px(w))
+            .h(px(11.))
+            .flex_none()
+        }))
+}
+
+/// N13 목록 행 인라인 재시도 여유 칸(소형 3칸 평행사변형, 12px 높이).
+pub fn retry_stripes_inline(lit: usize, total: usize, t: &HudTheme) -> Div {
+    let (poly, w) = geom::retry_stripe(4.0, 12.0);
+    let done = t.done;
+    let done_off = t.done_off;
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .children((0..total).map(move |i| {
+            let p = poly.clone();
+            let color = if i < lit { done } else { done_off };
+            canvas(
+                |_, _, _| (),
+                move |b, _, window, _| {
+                    paint_polys(window, b.origin, std::slice::from_ref(&p), color)
+                },
+            )
+            .w(px(w))
+            .h(px(12.))
+            .flex_none()
+        }))
+}
+
 /// 쉐브론 색(완료 민트 / 실패 빨강 / 놓침 앰버).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChevronKind {
@@ -1329,38 +1592,6 @@ pub fn hot_band(t: &HudTheme) -> Div {
         .size_full()
         .bg(t.ground)
         .child(hazard(12.0, 24.0, t.danger).size_full())
-}
-
-/// 재시도 여유 칸(UC-08, Spec·GPUI): 기울인 민트 평행사변형 `total`칸 중 `lit`칸 점등 + `RETRIES LEFT {lit}`.
-pub fn retry_stripes(lit: usize, total: usize, t: &HudTheme) -> Div {
-    let (poly, w) = geom::retry_stripe(6.0, 16.0);
-    let done = t.done;
-    let done_off = t.done_off;
-    div()
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .mt(px(6.))
-        .children((0..total).map(move |i| {
-            let p = poly.clone();
-            let color = if i < lit { done } else { done_off };
-            canvas(
-                |_, _, _| (),
-                move |b, _, window, _| {
-                    paint_polys(window, b.origin, std::slice::from_ref(&p), color)
-                },
-            )
-            .w(px(w))
-            .h(px(16.))
-            .flex_none()
-        }))
-        .child(
-            div()
-                .ml(px(8.))
-                .text_color(t.ink_soft)
-                .hud_type(HudType::EnMicro)
-                .child(format!("RETRIES LEFT {lit}")),
-        )
 }
 
 // ───── HUD 대화상자 틀 (`HudDialogFrame`, N10c) ─────

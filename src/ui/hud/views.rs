@@ -15,23 +15,26 @@ use gpui_component::scroll::ScrollableElement;
 use jiff::Zoned;
 use seal_timer::gif::THEME_NAMES;
 use seal_timer::model::{MAX_RETRIES, PauseReason, Phase};
+use seal_timer::settings::Settings;
 use seal_timer::store::{CommandSpec, HistoryEntry, Timer};
 
 use super::super::model::{self, Done};
 use super::debug_notify;
 use super::fonts::{HudText, HudType};
-use super::geom::ChevronSize;
 use super::logic::{
-    BLANK_5M_MS, CHEVRON_STEP_MS, ChipTone, HOT_FLASH_MS, MS_TICK_MS, TimerDisplay, chevron_stage,
-    chevron_ticks, crossed_five_min, finished_when, fmt_rem_ms, history_chip, history_meta,
-    kind_en, meter_count, meter_lit, period_pair, period_secs, retries_left, scale_ticks,
+    BLANK_5M_MS, CHEVRON_STEP_MS, ChipTone, HOT_FLASH_MS, MS_TICK_MS, RowVisualState, TimerDisplay,
+    chevron_stage, chevron_ticks, crossed_five_min, finished_board_plan, finished_hhmm,
+    finished_outcome_pill, finished_when, fmt_rem_ms, history_chip, history_meta, kind_en,
+    meter_count, meter_lit, missed_elapsed_ko, notify_only_detail_summary, period_pair,
+    period_secs, retries_left, row_meta_summary, row_slab_labels, row_visual_state, scale_ticks,
     sched_code, seg_h, timer_display, visible_with_hidden_ranges,
 };
 use super::parts::{
-    ChevronKind, HudButton, HudChip, HudMeter, HudTab, Mark, chamfer_panel, chevron, hazard,
-    hot_band, rail, rem_seg, retry_stripes, seg7, tab_head,
+    HudButton, HudChip, HudMeter, HudTab, Mark, chamfer_panel, chamfer_single_frame,
+    done_chevron_lamp, hazard, hot_band, media_badge, rail, rem_seg, retry_stripes_inline, seg7,
+    tab_head,
 };
-use super::theme::{HudTheme, dim};
+use super::theme::{HudTheme, dim, opacity};
 
 /// 하위 Entity(행·상세·완료 보드)가 `Main`으로 전달하는 사용자 동작.
 #[derive(Clone, Debug)]
@@ -43,6 +46,8 @@ pub enum MainAction {
     PauseOrResume(String),
     Delete(String),
     Reuse(String),
+    DismissMissed(String),
+    RequestClearDone,
     CloseSubView,
 }
 
@@ -58,61 +63,191 @@ pub fn cwd_text(c: &CommandSpec, home: &Path) -> String {
         .unwrap_or_else(|| format!("(데이터 폴더) {}", home.display()))
 }
 
-/// HUD 테두리 안의 GIF(또는 상태 이름 플레이스홀더). 기존 GIF 로딩 경로를 재사용한다.
-pub fn hud_gif(
+/// 해당 상태의 사용자 커스텀 GIF 파일이 실제로 존재하는지 확인한다.
+pub fn has_state_gif(have_gif: &[bool; 6], name: &str) -> bool {
+    THEME_NAMES
+        .iter()
+        .position(|n| *n == name)
+        .is_some_and(|i| have_gif[i])
+}
+
+/// N13: 사용자 커스텀 GIF가 실제로 존재할 때만 썸네일 프레임을 반환한다.
+/// 미설정 상태에서는 절대 빈 `"GIF FIRED"` 와이어프레임 상자를 그리지 않는다.
+pub fn attached_gif_thumb(
     theme_dir: &Path,
     have_gif: &[bool; 6],
     key: &str,
     name: &'static str,
-    side: f32,
+    w: f32,
+    h: f32,
     t: &HudTheme,
-) -> AnyElement {
-    let have = THEME_NAMES
-        .iter()
-        .position(|n| *n == name)
-        .is_some_and(|i| have_gif[i]);
-    let frame = div()
-        .w(px(side))
-        .h(px(side))
-        .flex_none()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .border_2()
-        .border_color(t.ink_soft)
-        .rounded(px(dim::RADIUS))
-        .overflow_hidden();
-    if have {
-        let inner = (side - dim::BW * 2.0).max(8.0);
-        frame
+) -> Option<AnyElement> {
+    if !has_state_gif(have_gif, name) {
+        return None;
+    }
+    let iw = (w - dim::BW_THIN * 2.0).max(8.0);
+    let ih = (h - dim::BW_THIN * 2.0).max(8.0);
+    Some(
+        div()
+            .w(px(w))
+            .h(px(h))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(t.ground)
+            .border_1()
+            .border_color(t.ink_soft)
+            .rounded(px(dim::RADIUS))
+            .overflow_hidden()
             .child(
                 img(theme_dir.join(format!("{name}.gif")))
-                    .w(px(inner))
-                    .h(px(inner))
+                    .w(px(iw))
+                    .h(px(ih))
                     .object_fit(ObjectFit::Contain)
                     .id(SharedString::from(format!("gif-{key}-{name}"))),
             )
-            .into_any_element()
-    } else {
-        frame
+            .into_any_element(),
+    )
+}
+
+/// N13 계기판 덱 행 상태 슬랩(`실행 ACTIVE`, `임박 HOT`, `재시도 RETRY`, `실패 FAILED`, `정지 PAUSED`,
+/// `승인대기 AWAITING`, `변조의심 SUSPECT`, `완료 DONE`, `놓침 MISSED`).
+fn render_state_slab(state: RowVisualState, t: &HudTheme) -> Div {
+    let (ko, en) = row_slab_labels(state);
+    let mut slab = div()
+        .flex_none()
+        .min_w(px(86.))
+        .h(px(36.))
+        .rounded(px(dim::RADIUS_SLAB))
+        .overflow_hidden()
+        .flex()
+        .items_stretch();
+
+    let (border_col, bg_col, text_ko, text_en, right_strip): (
+        Hsla,
+        Option<Hsla>,
+        Hsla,
+        Hsla,
+        Option<AnyElement>,
+    ) = match state {
+        RowVisualState::Active | RowVisualState::Running => (t.ink, None, t.ink, t.ink_soft, None),
+        RowVisualState::Hot => (t.danger, Some(t.danger), t.ground, t.ground, None),
+        RowVisualState::Retrying(_) => (
+            t.ink,
+            None,
+            t.ink,
+            t.ink_soft,
+            Some(
+                div()
+                    .w(px(8.))
+                    .h_full()
+                    .flex_none()
+                    .bg(t.done)
+                    .into_any_element(),
+            ),
+        ),
+        RowVisualState::Failed => (
+            t.danger,
+            None,
+            t.danger,
+            t.danger,
+            Some(
+                hazard(4.0, 8.0, t.danger)
+                    .w(px(12.))
+                    .h_full()
+                    .flex_none()
+                    .into_any_element(),
+            ),
+        ),
+        RowVisualState::Paused => (t.ink_soft, None, t.ink_soft, t.ink_soft, None),
+        RowVisualState::Awaiting => (t.amber, None, t.amber, t.amber, None),
+        RowVisualState::Suspect => (
+            t.amber,
+            None,
+            t.amber,
+            t.amber,
+            Some(
+                div()
+                    .w(px(4.))
+                    .h_full()
+                    .flex_none()
+                    .bg(t.danger)
+                    .into_any_element(),
+            ),
+        ),
+        RowVisualState::Done => (t.done, Some(t.done), t.ground, t.ground, None),
+        RowVisualState::Missed => (
+            t.amber,
+            None,
+            t.amber,
+            t.amber,
+            Some(
+                hazard(4.0, 8.0, t.danger)
+                    .w(px(10.))
+                    .h_full()
+                    .flex_none()
+                    .into_any_element(),
+            ),
+        ),
+    };
+
+    slab = slab.border_2().border_color(border_col);
+    if let Some(bg) = bg_col {
+        slab = slab.bg(bg);
+    }
+    slab.child(
+        div()
+            .flex_1()
+            .px(px(6.))
+            .py(px(2.))
+            .flex()
+            .flex_col()
+            .justify_center()
             .child(
                 div()
-                    .text_color(t.ink_soft)
-                    .hud_type(HudType::EnMicro)
-                    .child("GIF"),
+                    .text_color(text_ko)
+                    .hud_type(HudType::Slab)
+                    .whitespace_nowrap()
+                    .child(ko),
             )
             .child(
                 div()
-                    .text_color(t.ink_soft)
-                    .hud_type(HudType::EnMicro)
-                    .child(name.to_ascii_uppercase()),
-            )
-            .into_any_element()
+                    .text_color(text_en)
+                    .hud_type(HudType::EnMed)
+                    .whitespace_nowrap()
+                    .child(en),
+            ),
+    )
+    .children(right_strip)
+}
+
+/// N13 수직 척추선 위 12×12 상태 램프.
+fn render_row_lamp(state: RowVisualState, hot_blink_off: bool, t: &HudTheme) -> Div {
+    let base = div().size(px(12.)).flex_none().bg(t.ground);
+    match state {
+        RowVisualState::Active | RowVisualState::Running => base.bg(t.ink),
+        RowVisualState::Hot => {
+            base.bg(t.danger)
+                .opacity(if hot_blink_off { opacity::BLINK } else { 1.0 })
+        }
+        RowVisualState::Retrying(_) => base
+            .border_2()
+            .border_color(t.ink)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().size(px(4.)).bg(t.done)),
+        RowVisualState::Failed => base.border_2().border_color(t.danger),
+        RowVisualState::Paused => base.border_2().border_color(t.ink_soft),
+        RowVisualState::Awaiting => base.bg(t.amber),
+        RowVisualState::Suspect | RowVisualState::Missed => base.border_2().border_color(t.amber),
+        RowVisualState::Done => base.bg(t.done),
     }
 }
 
 /// 타이머 상태 칩(Spec `STATES`와 1:1).
+#[allow(dead_code)]
 pub fn status_chip(timer: &Timer, done: Done, t: &HudTheme) -> HudChip {
     let (label, mark): (String, Mark) = match done {
         Done::Completed => ("완료".into(), Mark::Fill(t.done)),
@@ -661,12 +796,12 @@ impl RowView {
     }
 
     fn wants_compact_blink(&self, cx: &App) -> bool {
-        self.live
-            && self.compact
+        let hot_lamp = self.display.hot && self.display.done == Done::No;
+        let compact_head = self.compact
             && self.selected
             && self.display.done == Done::No
-            && matches!(self.timer.state.phase, Phase::Active | Phase::Running)
-            && !cx.reduce_motion()
+            && matches!(self.timer.state.phase, Phase::Active | Phase::Running);
+        self.live && !cx.reduce_motion() && (hot_lamp || compact_head)
     }
 
     /// #8: 축소 창(480–1059)에서 접힌 상세가 열려 있는 선택 행 하나만 33ms 밀리초 틱을 돌린다.
@@ -780,40 +915,92 @@ impl RowView {
 
 impl Render for RowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let hot = self.display.hot;
-        let t = HudTheme::pick(hot);
         let now = Zoned::now();
+        let state = row_visual_state(&self.timer, &self.display, &now);
+        let hot = state == RowVisualState::Hot;
+        let t = HudTheme::pick(hot);
         let focused = self.focus.is_focused(window);
         let id = self.id.clone();
         let on_sel = self.on_action.clone();
         let show_compact_ms = self.wants_compact_ms(cx);
+        let has_media = has_state_gif(&self.have_gif, model::gif_name(&self.timer));
+        let _ = &self.theme_dir;
 
-        // 남은 시간(오른쪽): 5:00 경계 100ms 비움 중엔 자리만 유지.
-        let rem_box: Option<AnyElement> = self.display.rem.as_deref().map(|v| {
-            div()
-                .ml_auto()
-                .pl(px(dim::S2))
-                .flex()
-                .flex_col()
-                .items_end()
-                .gap(px(2.))
-                .min_h(px(22.))
-                .when(!self.blank_5m, |d| {
-                    d.child(seg7(v, 20.0, t.ink))
-                        .when(!self.display.unit.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .text_color(t.ink_soft)
-                                    .hud_type(HudType::Micro)
-                                    .child(self.display.unit),
-                            )
-                        })
-                })
-                .into_any_element()
-        });
+        // 상태별 강조 색(슬롯 번호 · 7세그 숫자)
+        let accent_col = match state {
+            RowVisualState::Hot | RowVisualState::Failed => t.danger,
+            RowVisualState::Awaiting | RowVisualState::Suspect | RowVisualState::Missed => t.amber,
+            RowVisualState::Paused => t.ink_soft,
+            RowVisualState::Done => t.done,
+            RowVisualState::Active | RowVisualState::Running | RowVisualState::Retrying(_) => t.ink,
+        };
 
-        let retry_el = retries_left(self.timer.state.phase)
-            .map(|left| retry_stripes(left, MAX_RETRIES as usize, &t));
+        // 12필 소형 진행 미터(완료 전칸 민트, 임박 빨강, 정지 반투명, 재시도 소형 민트 칸 병행)
+        const DECK_PILLS: usize = 12;
+        let period = period_secs(&self.timer, &now);
+        let lit_pills = match state {
+            RowVisualState::Done => DECK_PILLS,
+            RowVisualState::Running => DECK_PILLS,
+            RowVisualState::Active | RowVisualState::Hot => self
+                .display
+                .secs_to_fire
+                .map_or(0, |s| meter_lit(DECK_PILLS, s, period)),
+            RowVisualState::Paused => {
+                // 정지 상태: 마지막 진행 위치(알 수 없으면 6칸) 반투명 표시
+                if let Some(s) = self.display.secs_to_fire {
+                    meter_lit(DECK_PILLS, s, period)
+                } else {
+                    DECK_PILLS / 2
+                }
+            }
+            RowVisualState::Retrying(_)
+            | RowVisualState::Failed
+            | RowVisualState::Awaiting
+            | RowVisualState::Suspect
+            | RowVisualState::Missed => 0,
+        };
+
+        let deck_meter = HudMeter::new(DECK_PILLS, lit_pills)
+            .height(14.0)
+            .hot(hot)
+            .done_all(state == RowVisualState::Done)
+            .dimmed(state == RowVisualState::Paused)
+            .theme(t);
+
+        let retry_inline = retries_left(self.timer.state.phase)
+            .map(|left| retry_stripes_inline(left, MAX_RETRIES as usize, &t));
+
+        // 7세그 카운트다운 / 완료·놓침 시각 표기(5:00 경계 100ms 비움 존중)
+        let (seg_val, unit_str): (String, &'static str) = match state {
+            RowVisualState::Done => (finished_hhmm(&self.timer, &now), "완료"),
+            RowVisualState::Missed => (finished_hhmm(&self.timer, &now), "놓침"),
+            _ => (
+                self.display
+                    .rem
+                    .clone()
+                    .unwrap_or_else(|| "--:--".to_string()),
+                self.display.unit,
+            ),
+        };
+        let rem_readout = div()
+            .ml_auto()
+            .flex_none()
+            .flex()
+            .items_end()
+            .gap(px(4.))
+            .min_h(px(20.))
+            .when(!self.blank_5m, |d| {
+                d.child(seg7(&seg_val, 18.0, accent_col))
+                    .when(!unit_str.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_color(t.ink_soft)
+                                .hud_type(HudType::Micro)
+                                .whitespace_nowrap()
+                                .child(unit_str),
+                        )
+                    })
+            });
 
         // 축소 창(폭 < 1060): 선택 행 안으로 상세를 접어 넣는다(UC-13). 끝난 단발은 UC-17 재사용·경고 포함.
         let folded: Option<AnyElement> = if self.compact && self.selected {
@@ -828,7 +1015,6 @@ impl Render for RowView {
                 &self.on_action,
             );
             if self.display.done == Done::No {
-                let period = period_secs(&self.timer, &now);
                 let inner_w = (self.compact_width - 84.0).max(160.0);
                 let n = meter_count(inner_w).max(12);
                 let lit = match self.display.secs_to_fire {
@@ -931,16 +1117,17 @@ impl Render for RowView {
             None
         };
 
-        // 행 테두리·선택·포커스(Spec·부품 상태: 기본/hover 1px ink_soft/active .08/focus 2px done/sel 2px ink·hot danger).
+        // 행 테두리·선택·포커스(기본/hover 1px ink_soft/active .08/focus 2px done/sel 2px ink·hot danger).
         let outline_color = if focused {
             Some(t.done)
         } else if self.selected {
-            Some(t.ink)
+            Some(if hot { t.danger } else { t.ink })
         } else {
             None
         };
         let press = t.press;
         let hover_line = t.ink_soft;
+        let meta = row_meta_summary(&self.timer, state, has_media, &now);
 
         div()
             .id(SharedString::from(format!("row-el-{}", self.id)))
@@ -956,13 +1143,26 @@ impl Render for RowView {
             .flex()
             .flex_col()
             .gap(px(dim::S2))
-            .p(px(dim::S3))
+            .py(px(10.))
+            .pl(px(dim::S2))
+            .pr(px(10.))
             .border_b_1()
             .border_color(if self.selected { t.ground } else { t.line })
             .cursor_pointer()
             .hover(move |s| s.border_color(hover_line))
             .active(move |s| s.bg(press))
             .on_click(move |_, w, cx| on_sel(MainAction::Select(id.clone()), w, cx))
+            // 연속 수직 척추선(left 13px, 2px, ink .55)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(13.))
+                    .top_0()
+                    .bottom_0()
+                    .w(px(2.))
+                    .bg(t.ink_base)
+                    .opacity(opacity::SPINE),
+            )
             .when_some(outline_color, |d, c| {
                 d.child(
                     div()
@@ -973,75 +1173,115 @@ impl Render for RowView {
                         .rounded(px(dim::RADIUS)),
                 )
             })
+            // 1단 + 2단: 좌측 레일(램프 + SLOT T#) + 우측 계기판(제목/슬랩 + 메타/미터/7세그)
             .child(
                 div()
+                    .relative()
                     .w_full()
+                    .min_w_0()
                     .flex()
                     .items_start()
-                    .gap(px(dim::S3))
-                    .child(hud_gif(
-                        &self.theme_dir,
-                        &self.have_gif,
-                        &self.id,
-                        model::gif_name(&self.timer),
-                        56.0,
+                    .gap(px(dim::S2))
+                    // 램프(척추선 중앙 x=14에 정렬: pl=8이므로 좌측 0..12px → 중심 14px)
+                    .child(div().flex_none().pt(px(6.)).child(render_row_lamp(
+                        state,
+                        hot && self.head_off,
                         &t,
-                    ))
+                    )))
+                    // 슬롯 ID 스택 (SLOT / T1..T99 줄바꿈 금지)
+                    .child(
+                        div()
+                            .w(px(46.))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_color(t.ink_soft)
+                                    .hud_type(HudType::EnMicro)
+                                    .whitespace_nowrap()
+                                    .child("SLOT"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(accent_col)
+                                    .hud_type(HudType::Slot)
+                                    .whitespace_nowrap()
+                                    .child(self.id.to_ascii_uppercase()),
+                            ),
+                    )
+                    // 본문 계기판 2단
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
+                            .gap(px(4.))
+                            // Tier 1: 제목 (+ 첨부 시만 [||| GIF]) + 우측 상태 슬랩
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(dim::S2))
+                                    .items_start()
+                                    .justify_between()
+                                    .gap(px(6.))
                                     .child(
                                         div()
-                                            .text_color(t.ink)
-                                            .hud_type(HudType::Sub)
-                                            .child(self.timer.title.clone()),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .pt(px(2.))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_color(t.ink)
+                                                    .hud_type(HudType::Sub)
+                                                    .child(self.timer.title.clone()),
+                                            )
+                                            .when(has_media, |d| d.child(media_badge(&t))),
                                     )
-                                    .child(status_chip(&self.timer, self.display.done, &t))
-                                    .when(hot, |d| {
-                                        d.child(
-                                            div()
-                                                .flex()
-                                                .flex_none()
-                                                .items_center()
-                                                .h(px(24.))
-                                                .px(px(6.))
-                                                .border_2()
-                                                .border_color(t.danger)
-                                                .rounded(px(dim::RADIUS))
-                                                .text_color(t.danger)
-                                                .hud_type(HudType::Caption)
-                                                .child("임박"),
-                                        )
-                                    })
-                                    .children(rem_box),
+                                    .child(render_state_slab(state, &t)),
                             )
-                            // 부제 2줄 고정(36px = 18px × 2, R5-1 / spec-gpui).
+                            // Tier 2a: 메타 라인
                             .child(
                                 div()
-                                    .mt(px(dim::S1))
-                                    .h(px(36.))
-                                    .overflow_hidden()
+                                    .w_full()
+                                    .truncate()
                                     .text_color(t.ink_soft)
-                                    .hud_type(HudType::Note)
-                                    .child(self.display.sub_line.clone()),
+                                    .hud_type(HudType::Micro)
+                                    .child(meta),
                             )
-                            .children(retry_el),
+                            // Tier 2b: 12필 미터 (+ 재시도 여유 칸) + 7세그 카운트다운
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(deck_meter)
+                                    .children(retry_inline)
+                                    .child(rem_readout),
+                            ),
                     ),
             )
-            .children(
-                self.timer.command.as_ref().map(|c| {
-                    row_command_block(&self.id, &self.timer, c, &self.store_dir, &now, &t)
-                }),
-            )
+            // Tier 3: 결정 14 명령 전문 블록(명령 타이머 전용, 척추선 오른쪽 들여쓰기)
+            .children(self.timer.command.as_ref().map(|c| {
+                div().relative().pl(px(16.)).child(row_command_block(
+                    &self.id,
+                    &self.timer,
+                    c,
+                    &self.store_dir,
+                    &now,
+                    &t,
+                ))
+            }))
             .children(folded)
     }
 }
@@ -1051,6 +1291,8 @@ impl Render for RowView {
 pub struct DetailView {
     timer: Option<(String, Timer)>,
     store_dir: PathBuf,
+    settings: Settings,
+    have_gif: [bool; 6],
     live: bool,
     reuse_finished: bool,
     detail_width: f32,
@@ -1094,6 +1336,8 @@ impl DetailView {
         DetailView {
             timer: None,
             store_dir,
+            settings: Settings::default(),
+            have_gif: [false; 6],
             live,
             reuse_finished,
             detail_width: 664.0,
@@ -1118,6 +1362,20 @@ impl DetailView {
     pub fn set_reuse_finished(&mut self, reuse_finished: bool, cx: &mut Context<Self>) {
         if self.reuse_finished != reuse_finished {
             self.reuse_finished = reuse_finished;
+            debug_notify::inc_detail();
+            cx.notify();
+        }
+    }
+
+    pub fn set_notify_context(
+        &mut self,
+        settings: Settings,
+        have_gif: [bool; 6],
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings != settings || self.have_gif != have_gif {
+            self.settings = settings;
+            self.have_gif = have_gif;
             debug_notify::inc_detail();
             cx.notify();
         }
@@ -1631,7 +1889,12 @@ impl Render for DetailView {
                         .min_w_0()
                         .text_color(t.ink_soft)
                         .hud_type(HudType::Ui)
-                        .child("알림 전용(명령 없음) — 발화 시 OS 토스트와 GIF 팝업으로 알립니다."),
+                        .child(notify_only_detail_summary(
+                            timer.schedule.kind(),
+                            &timer.notify,
+                            &self.settings,
+                            has_state_gif(&self.have_gif, "fired"),
+                        )),
                 ),
         };
 
@@ -2156,11 +2419,12 @@ impl Render for DetailView {
     }
 }
 
-// ───── 완료 보드 Entity (UC-12, UC-12b) ─────
+// ───── 완료 보드 Entity (N13 요구 2: UC-12 / UC-12b) ─────
 
 pub struct FinishedView {
     completed: Vec<(String, Timer)>,
     missed: Vec<(String, Timer)>,
+    have_gif: [bool; 6],
     selected: String,
     compact: bool,
     reuse_finished: bool,
@@ -2168,6 +2432,7 @@ pub struct FinishedView {
     chev_tick: u64,
     chev_task: Option<Task<()>>,
     back_focus: FocusHandle,
+    clear_done_focus: FocusHandle,
     btn_focus: [FocusHandle; 6],
     on_action: ActionFn,
 }
@@ -2182,6 +2447,7 @@ impl FinishedView {
         FinishedView {
             completed: Vec::new(),
             missed: Vec::new(),
+            have_gif: [false; 6],
             selected: String::new(),
             compact: false,
             reuse_finished,
@@ -2189,6 +2455,7 @@ impl FinishedView {
             chev_tick: 0,
             chev_task: None,
             back_focus: cx.focus_handle().tab_stop(true),
+            clear_done_focus: cx.focus_handle().tab_stop(true),
             btn_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             on_action,
         }
@@ -2199,15 +2466,16 @@ impl FinishedView {
     }
 
     pub fn total_rows(&self) -> usize {
-        self.completed.len() + self.missed.len()
+        self.completed.len()
     }
 
-    /// 완료 보드 진입 시 호출: 쉐브론을 1회만 아래→위로 점등한다(Motion 보드).
+    /// 완료 보드 진입 시 호출: `DONE` 부착형 3단 쉐브론 램프를 1회만 아래→위로 점등한다(Motion 보드).
     #[allow(clippy::too_many_arguments)]
     pub fn sync(
         &mut self,
         completed: Vec<(String, Timer)>,
         missed: Vec<(String, Timer)>,
+        have_gif: [bool; 6],
         selected: String,
         compact: bool,
         reuse_finished: bool,
@@ -2216,11 +2484,13 @@ impl FinishedView {
     ) {
         let changed = self.completed != completed
             || self.missed != missed
+            || self.have_gif != have_gif
             || self.selected != selected
             || self.compact != compact
             || self.reuse_finished != reuse_finished;
         self.completed = completed;
         self.missed = missed;
+        self.have_gif = have_gif;
         self.selected = selected;
         self.compact = compact;
         self.reuse_finished = reuse_finished;
@@ -2292,307 +2562,468 @@ impl FinishedView {
         if let Some((id, t)) = self.missed.iter().find(|(i, _)| i == &self.selected) {
             return Some((id, t, Done::Missed));
         }
-        self.completed
+        self.missed
             .first()
-            .map(|(id, t)| (id.as_str(), t, Done::Completed))
+            .map(|(id, t)| (id.as_str(), t, Done::Missed))
             .or_else(|| {
-                self.missed
+                self.completed
                     .first()
-                    .map(|(id, t)| (id.as_str(), t, Done::Missed))
+                    .map(|(id, t)| (id.as_str(), t, Done::Completed))
             })
     }
+}
+
+/// 이중 테두리 요약 칩(`놓침 N MISSED` / `놓침 0 ALL CLEAR` / `완료 M DONE`).
+fn double_summary_chip(
+    ko: String,
+    en: &'static str,
+    border_col: Hsla,
+    text_col: Hsla,
+    t: &HudTheme,
+) -> Div {
+    div()
+        .flex_none()
+        .border_2()
+        .border_color(border_col)
+        .rounded(px(dim::RADIUS))
+        .p(px(2.))
+        .child(
+            div()
+                .border_1()
+                .border_color(border_col)
+                .px(px(8.))
+                .py(px(3.))
+                .flex()
+                .items_baseline()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .text_color(text_col)
+                        .hud_type(HudType::Caption)
+                        .whitespace_nowrap()
+                        .child(ko),
+                )
+                .child(
+                    div()
+                        .text_color(t.ink_soft)
+                        .hud_type(HudType::EnMed)
+                        .whitespace_nowrap()
+                        .child(en),
+                ),
+        )
 }
 
 impl Render for FinishedView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let t = HudTheme::normal();
+        let now = Zoned::now();
         let tick = self.chev_tick;
         let done_n = self.completed.len();
         let miss_n = self.missed.len();
         let sel_info = self
             .selected_timer()
             .map(|(id, tm, d)| (id.to_string(), tm.clone(), d));
+        let sel_has_cmd = sel_info
+            .as_ref()
+            .is_some_and(|(_, tm, _)| tm.command.is_some());
+        let plan = finished_board_plan(miss_n, done_n, self.reuse_finished, sel_has_cmd);
 
+        // 하단 동작 버튼: `다시 시작 REUSE`(단일 민트 바 규칙 준수) · `이력` · `편집` · `삭제`
         let foot_btns: Vec<AnyElement> = sel_info
             .as_ref()
-            .map(|(id, tm, d)| {
-                action_buttons(
-                    id,
-                    tm,
-                    *d,
-                    self.reuse_finished,
-                    self.compact,
-                    t,
-                    &self.btn_focus,
-                    &self.on_action,
-                )
+            .map(|(id, _tm, _d)| {
+                let mut out = Vec::new();
+                let mk = |btn: HudButton, fh: &FocusHandle, aid: String, act: MainAction| {
+                    let cb = self.on_action.clone();
+                    let b = if self.compact { btn.small() } else { btn };
+                    b.theme(t)
+                        .track_focus(fh)
+                        .tab_stop(true)
+                        .accessibility_id(aid)
+                        .on_click(move |_: &ClickEvent, w, cx| {
+                            cx.stop_propagation();
+                            cb(act.clone(), w, cx);
+                        })
+                        .into_any_element()
+                };
+                if plan.show_footer_reuse {
+                    let mut btn = HudButton::new(format!("fin-reuse-{id}"), "다시 시작", "REUSE");
+                    if plan.footer_reuse_primary {
+                        btn = btn.go();
+                    }
+                    out.push(mk(
+                        btn,
+                        &self.btn_focus[5],
+                        format!("reuse-{id}"),
+                        MainAction::Reuse(id.clone()),
+                    ));
+                }
+                out.push(mk(
+                    HudButton::new(format!("fin-history-{id}"), "이력", "HISTORY"),
+                    &self.btn_focus[2],
+                    format!("history-{id}"),
+                    MainAction::ToggleHistory(id.clone()),
+                ));
+                out.push(mk(
+                    HudButton::new(format!("fin-edit-{id}"), "편집", "EDIT"),
+                    &self.btn_focus[1],
+                    format!("edit-{id}"),
+                    MainAction::Edit(id.clone()),
+                ));
+                out.push(mk(
+                    HudButton::new(format!("fin-rm-{id}"), "삭제", "DELETE").danger(),
+                    &self.btn_focus[4],
+                    format!("rm-{id}"),
+                    MainAction::Delete(id.clone()),
+                ));
+                out
             })
             .unwrap_or_default();
-        let show_reuse_warn = self.reuse_finished
-            && sel_info
-                .as_ref()
-                .is_some_and(|(_, tm, _)| tm.command.is_some());
 
-        if self.compact {
-            let back_cb = self.on_action.clone();
-            let render_compact_item =
-                |id: &str, timer: &Timer, kind: ChevronKind, order_idx: usize, sel: bool| {
-                    let stage = chevron_stage(order_idx, tick, kind.cap());
-                    let id2 = id.to_string();
-                    let cb = self.on_action.clone();
-                    div()
-                        .id(SharedString::from(format!("fin-c-{id}")))
-                        .role(Role::Button)
-                        .aria_label(timer.title.clone())
-                        .flex()
-                        .items_center()
-                        .gap(px(dim::S3))
-                        .py(px(dim::S1))
-                        .px(px(dim::S2))
-                        .cursor_pointer()
-                        .on_click(move |_, w, cx| cb(MainAction::Select(id2.clone()), w, cx))
-                        .child(chevron(ChevronSize::Popup, true, kind, stage, &t))
-                        .child(
-                            div()
-                                .flex()
-                                .items_baseline()
-                                .gap(px(dim::S2))
-                                .px(px(6.))
-                                .py(px(2.))
-                                .when(sel, |d| d.border_2().border_color(t.ink))
-                                .opacity(if stage > 0 { 1.0 } else { 0.0 })
-                                .child(
-                                    div()
-                                        .text_color(t.ink)
-                                        .hud_type(HudType::Tick)
-                                        .child(id.to_ascii_uppercase()),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(t.ink_soft)
-                                        .hud_type(HudType::Caption)
-                                        .child(finished_when(&timer.schedule)),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(t.ink)
-                                        .hud_type(HudType::Ui)
-                                        .child(timer.title.clone()),
-                                ),
-                        )
+        // 놓침 트리아지 카드(missed > 0일 때 최상단 배치, 12px 모따기 #f6bb2c 카드)
+        let missed_cards: Vec<AnyElement> = self
+            .missed
+            .iter()
+            .map(|(id, tm)| {
+                let is_sel = id == &self.selected;
+                let id_sel = id.clone();
+                let id_rerun = id.clone();
+                let id_dismiss = id.clone();
+                let cb_sel = self.on_action.clone();
+                let cb_rerun = self.on_action.clone();
+                let cb_dismiss = self.on_action.clone();
+                let sched_hhmm = finished_hhmm(tm, &now);
+                let elapsed = missed_elapsed_ko(tm, &now);
+                let reason = if tm.command.is_some() {
+                    "승인 중 회차 지남 APPROVAL LATE"
+                } else {
+                    "앱 꺼짐 APP CLOSED"
                 };
 
-            let done_rows: Vec<_> = self
-                .completed
-                .iter()
-                .enumerate()
-                .map(|(i, (id, tm))| {
-                    let order = done_n.saturating_sub(1 + i);
-                    render_compact_item(id, tm, ChevronKind::Done, order, id == &self.selected)
-                })
-                .collect();
-            let miss_rows: Vec<_> = self
-                .missed
-                .iter()
-                .enumerate()
-                .map(|(i, (id, tm))| {
-                    let order = done_n + miss_n.saturating_sub(1 + i);
-                    render_compact_item(id, tm, ChevronKind::Miss, order, id == &self.selected)
-                })
-                .collect();
-
-            return div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .gap(px(dim::S3))
-                .p(px(dim::S4))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(dim::S3))
-                        .child(
-                            HudButton::new("fin-back", "뒤로", "BACK")
-                                .small()
-                                .theme(t)
-                                .track_focus(&self.back_focus)
-                                .tab_stop(true)
-                                .accessibility_id("finished-back")
-                                .on_click(move |_, w, cx| back_cb(MainAction::CloseSubView, w, cx)),
-                        )
-                        .child(
-                            div()
-                                .text_color(t.ink)
-                                .hud_type(HudType::Section)
-                                .child("끝난 타이머"),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("finished-board-compact")
-                        .flex_1()
-                        .min_h_0()
-                        .bg(t.board)
-                        .p(px(dim::S3))
-                        .flex()
-                        .flex_col()
-                        .gap(px(dim::S2))
-                        .child(
-                            div()
-                                .flex()
-                                .items_baseline()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .text_color(t.ink)
-                                        .hud_type(HudType::Label)
-                                        .child("완료"),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(t.ink_soft)
-                                        .hud_type(HudType::EnMicro)
-                                        .child("DONE"),
-                                ),
-                        )
-                        .children(done_rows)
-                        .when(miss_n > 0, |d| {
-                            d.child(
-                                div()
-                                    .mt(px(dim::S3))
-                                    .flex()
-                                    .items_baseline()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .text_color(t.ink)
-                                            .hud_type(HudType::Label)
-                                            .child("놓침"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(t.ink_soft)
-                                            .hud_type(HudType::EnMicro)
-                                            .child("MISSED · NOT RUN"),
-                                    ),
-                            )
-                            .children(miss_rows)
-                        })
-                        .overflow_y_scrollbar(),
-                )
-                .when(show_reuse_warn, |d| d.child(reuse_command_warning(&t)))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .justify_end()
-                        .gap(px(dim::S2))
-                        .children(foot_btns),
-                )
-                .into_any_element();
-        }
-
-        // 와이드 완료 보드(UC-12, 2열: 완료 / 놓침)
-        let render_wide_item =
-            |id: &str, timer: &Timer, kind: ChevronKind, order_idx: usize, sel: bool| {
-                let stage = chevron_stage(order_idx, tick, kind.cap());
-                let id2 = id.to_string();
-                let cb = self.on_action.clone();
                 div()
-                    .id(SharedString::from(format!("fin-w-{id}")))
-                    .role(Role::Button)
-                    .aria_label(timer.title.clone())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(dim::S2))
-                    .py(px(dim::S3))
+                    .id(SharedString::from(format!("missed-card-{id}")))
+                    .role(Role::Group)
+                    .accessibility_id(SharedString::from(format!("missed-card-{id}")))
+                    .aria_label(format!("놓침 {}", tm.title))
+                    .relative()
+                    .w_full()
+                    .bg(t.ground)
                     .cursor_pointer()
-                    .on_click(move |_, w, cx| cb(MainAction::Select(id2.clone()), w, cx))
-                    .child(chevron(ChevronSize::Board, true, kind, stage, &t))
+                    .on_click(move |_, w, cx| cb_sel(MainAction::Select(id_sel.clone()), w, cx))
+                    .child(
+                        chamfer_single_frame(12.0, if is_sel { 3.0 } else { 2.0 }, t.amber)
+                            .absolute()
+                            .inset_0()
+                            .size_full(),
+                    )
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .relative()
+                            .w_full()
+                            .pl(px(14.))
+                            .pr(px(12.))
+                            .py(px(10.))
                             .flex()
-                            .flex_col()
-                            .items_start()
-                            .gap(px(6.))
-                            .px(px(6.))
-                            .py(px(4.))
-                            .when(sel, |d| d.border_2().border_color(t.ink))
-                            .opacity(if stage > 0 { 1.0 } else { 0.0 })
+                            .items_stretch()
+                            .gap(px(10.))
+                            .child(hazard(6.0, 12.0, t.amber).w(px(12.)).flex_none())
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
-                                    .items_baseline()
+                                    .flex_col()
                                     .gap(px(6.))
-                                    .pb(px(2.))
-                                    .border_b_2()
-                                    .border_color(t.ink)
+                                    // 1행: 슬롯 ID + 제목 + MISSED 스탬프 + 다시 실행/확인 버튼
                                     .child(
                                         div()
-                                            .text_color(t.ink)
-                                            .hud_type(HudType::Tick)
-                                            .child(id.to_ascii_uppercase()),
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_baseline()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .whitespace_nowrap()
+                                                            .text_color(t.amber)
+                                                            .hud_type(HudType::Slot)
+                                                            .child(id.to_ascii_uppercase()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_color(t.ink)
+                                                            .hud_type(HudType::Sub)
+                                                            .child(tm.title.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.))
+                                                    // 빨강 박스 MISSED 스탬프
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .px(px(8.))
+                                                            .py(px(2.))
+                                                            .border_2()
+                                                            .border_color(t.danger)
+                                                            .rounded(px(dim::RADIUS))
+                                                            .text_color(t.danger)
+                                                            .hud_type(HudType::Stamp)
+                                                            .child("MISSED"),
+                                                    )
+                                                    // 1클릭 다시 실행 RERUN(주 민트 바, reuse_finished == false면 숨김)
+                                                    .when(plan.show_missed_rerun, |d| {
+                                                        d.child(
+                                                            HudButton::new(
+                                                                format!("missed-rerun-{id}"),
+                                                                "다시 실행",
+                                                                "RERUN",
+                                                            )
+                                                            .small()
+                                                            .go()
+                                                            .theme(t)
+                                                            .accessibility_id(format!(
+                                                                "missed-rerun-{id}"
+                                                            ))
+                                                            .on_click(move |_, w, cx| {
+                                                                cx.stop_propagation();
+                                                                cb_rerun(
+                                                                    MainAction::Reuse(
+                                                                        id_rerun.clone(),
+                                                                    ),
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        )
+                                                    })
+                                                    // 확인 DISMISS
+                                                    .child(
+                                                        HudButton::new(
+                                                            format!("missed-dismiss-{id}"),
+                                                            "확인",
+                                                            "DISMISS",
+                                                        )
+                                                        .small()
+                                                        .theme(t)
+                                                        .accessibility_id(format!(
+                                                            "missed-dismiss-{id}"
+                                                        ))
+                                                        .on_click(move |_, w, cx| {
+                                                            cx.stop_propagation();
+                                                            cb_dismiss(
+                                                                MainAction::DismissMissed(
+                                                                    id_dismiss.clone(),
+                                                                ),
+                                                                w,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    ),
+                                            ),
                                     )
+                                    // 2행: 전체 폭 트리아지 텔레메트리(예약 시각·원인·상대 경과 시간, 말줄임 절단 없음)
                                     .child(
                                         div()
-                                            .text_color(t.ink_soft)
-                                            .hud_type(HudType::Caption)
-                                            .child(finished_when(&timer.schedule)),
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_x(px(10.))
+                                            .gap_y(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_color(t.ink_soft)
+                                                    .hud_type(HudType::Micro)
+                                                    .child(format!("예약 {sched_hhmm} · {reason}")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .whitespace_nowrap()
+                                                    .text_color(t.amber)
+                                                    .hud_type(HudType::Micro)
+                                                    .child(elapsed),
+                                            ),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .text_color(t.ink)
-                                    .hud_type(HudType::Ui)
-                                    .overflow_hidden()
-                                    .child(timer.title.clone()),
                             ),
                     )
-                    .child(chevron(ChevronSize::Board, false, kind, stage, &t))
-            };
+                    .into_any_element()
+            })
+            .collect();
 
-        let done_rows: Vec<_> = self
+        // 완료 DONE 로그 행(부착형 3단 민트 쉐브론 램프 + 척추선, 떠 있는 날개 바 전면 제거)
+        let done_rows: Vec<AnyElement> = self
             .completed
             .iter()
             .enumerate()
             .map(|(i, (id, tm))| {
                 let order = done_n.saturating_sub(1 + i);
-                render_wide_item(id, tm, ChevronKind::Done, order, id == &self.selected)
-            })
-            .collect();
-        let miss_rows: Vec<_> = self
-            .missed
-            .iter()
-            .enumerate()
-            .map(|(i, (id, tm))| {
-                let order = done_n + miss_n.saturating_sub(1 + i);
-                render_wide_item(id, tm, ChevronKind::Miss, order, id == &self.selected)
+                let stage = chevron_stage(order, tick, 3);
+                let sel = id == &self.selected;
+                let id2 = id.clone();
+                let cb = self.on_action.clone();
+                let has_media = has_state_gif(&self.have_gif, model::gif_name(tm));
+                let hhmm = finished_hhmm(tm, &now);
+                let (out_ko, out_en) = finished_outcome_pill(tm);
+                let pill_col = if out_en == "NOTIFY" || out_en == "EXIT 0" {
+                    t.done
+                } else {
+                    t.danger
+                };
+
+                div()
+                    .id(SharedString::from(format!("fin-w-{id}")))
+                    .role(Role::Button)
+                    .accessibility_id(SharedString::from(format!("fin-w-{id}")))
+                    .aria_label(tm.title.clone())
+                    .relative()
+                    .w_full()
+                    .min_w_0()
+                    .h(px(44.))
+                    .pl(px(14.))
+                    .pr(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .cursor_pointer()
+                    .border_2()
+                    .border_color(if sel { t.ink } else { Hsla { a: 0.0, ..t.ink } })
+                    .rounded(px(dim::RADIUS))
+                    .hover(move |s| s.border_color(t.ink_soft))
+                    .on_click(move |_, w, cx| cb(MainAction::Select(id2.clone()), w, cx))
+                    // 연속 수직 척추선(행 높이 범위 안에만 깔끔하게 정렬)
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(5.))
+                            .top_0()
+                            .bottom_0()
+                            .w(px(2.))
+                            .bg(t.ink)
+                            .opacity(opacity::SPINE),
+                    )
+                    .child(done_chevron_lamp(stage, &t))
+                    .child(
+                        div()
+                            .w(px(42.))
+                            .flex_none()
+                            .text_color(t.ink)
+                            .hud_type(HudType::Sub)
+                            .whitespace_nowrap()
+                            .child(id.to_ascii_uppercase()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(t.ink)
+                                    .hud_type(HudType::Ui)
+                                    .child(tm.title.clone()),
+                            )
+                            .when(has_media, |d| d.child(media_badge(&t))),
+                    )
+                    .when(!self.compact, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_color(t.ink_soft)
+                                .hud_type(HudType::Micro)
+                                .whitespace_nowrap()
+                                .child(finished_when(&tm.schedule)),
+                        )
+                    })
+                    .child(seg7(&hhmm, 16.0, t.done))
+                    .child(
+                        div()
+                            .flex_none()
+                            .h(px(24.))
+                            .px(px(7.))
+                            .border_1()
+                            .border_color(pill_col)
+                            .rounded(px(dim::RADIUS))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .when(!self.compact, |d| {
+                                d.child(
+                                    div()
+                                        .text_color(pill_col)
+                                        .hud_type(HudType::Micro)
+                                        .whitespace_nowrap()
+                                        .child(out_ko),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_color(pill_col)
+                                    .hud_type(HudType::EnMed)
+                                    .whitespace_nowrap()
+                                    .child(out_en),
+                            ),
+                    )
+                    .into_any_element()
             })
             .collect();
 
         let sel_label = sel_info
             .as_ref()
-            .map(|(id, tm, _)| {
+            .map(|(id, tm, d)| {
+                let hhmm = finished_hhmm(tm, &now);
+                let tail = if *d == Done::Missed {
+                    "놓침"
+                } else {
+                    "완료"
+                };
                 format!(
-                    "선택: {} {}. Esc로 HUD 보기.",
+                    "{} {} · {} {}",
                     id.to_ascii_uppercase(),
-                    tm.title
+                    tm.title,
+                    hhmm,
+                    tail
                 )
             })
             .unwrap_or_else(|| "끝난 단발 타이머·1회 알람 보드.".into());
+
+        let back_cb = self.on_action.clone();
+        let clear_cb = self.on_action.clone();
 
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(t.ground)
-            // 상단 헤더
+            .border_2()
+            .border_color(t.ink_soft)
+            .rounded(px(dim::RADIUS))
+            // 상단 헤더 + 이중 테두리 요약 칩
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2604,19 +3035,38 @@ impl Render for FinishedView {
                     .child(
                         div()
                             .flex()
-                            .items_baseline()
+                            .items_center()
                             .gap(px(dim::S2))
+                            .when(self.compact, |d| {
+                                d.child(
+                                    HudButton::new("fin-back", "뒤로", "BACK")
+                                        .small()
+                                        .theme(t)
+                                        .track_focus(&self.back_focus)
+                                        .tab_stop(true)
+                                        .accessibility_id("finished-back")
+                                        .on_click(move |_, w, cx| {
+                                            back_cb(MainAction::CloseSubView, w, cx)
+                                        }),
+                                )
+                            })
                             .child(
                                 div()
-                                    .text_color(t.ink)
-                                    .hud_type(HudType::Title)
-                                    .child("끝난 타이머"),
-                            )
-                            .child(
-                                div()
-                                    .text_color(t.ink_soft)
-                                    .hud_type(HudType::En)
-                                    .child("FINISHED · ONE-SHOT"),
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(dim::S2))
+                                    .child(
+                                        div()
+                                            .text_color(t.ink)
+                                            .hud_type(HudType::Title)
+                                            .child("끝난 타이머"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(t.ink_soft)
+                                            .hud_type(HudType::En)
+                                            .child("FINISHED · ONE-SHOT"),
+                                    ),
                             ),
                     )
                     .child(
@@ -2624,59 +3074,113 @@ impl Render for FinishedView {
                             .flex()
                             .items_center()
                             .gap(px(dim::S2))
-                            .h(px(24.))
-                            .px(px(dim::S2))
-                            .border_2()
-                            .border_color(t.ink_soft)
-                            .rounded(px(dim::RADIUS))
-                            .child(div().size(px(8.)).bg(t.done))
-                            .child(
-                                div()
-                                    .text_color(t.ink)
-                                    .hud_type(HudType::Caption)
-                                    .child(format!("완료 {done_n}")),
-                            )
-                            .child(
-                                div()
-                                    .ml(px(4.))
-                                    .size(px(8.))
-                                    .border_2()
-                                    .border_color(t.amber),
-                            )
-                            .child(
-                                div()
-                                    .text_color(t.ink)
-                                    .hud_type(HudType::Caption)
-                                    .child(format!("놓침 {miss_n}")),
-                            ),
+                            .child(if plan.show_missed_triage {
+                                double_summary_chip(
+                                    format!("놓침 {miss_n}"),
+                                    "MISSED",
+                                    t.amber,
+                                    t.amber,
+                                    &t,
+                                )
+                            } else {
+                                double_summary_chip(
+                                    "놓침 0".into(),
+                                    "ALL CLEAR",
+                                    t.done,
+                                    t.done,
+                                    &t,
+                                )
+                            })
+                            .child(double_summary_chip(
+                                format!("완료 {done_n}"),
+                                "DONE",
+                                t.done,
+                                t.done,
+                                &t,
+                            )),
                     ),
             )
-            // 검정 보드(2열 + 민트 구분선)
+            // 본문: missed > 0이면 상단 MISSED 트리아지 카드 스택, missed == 0이면 1줄 ALL CLEAR 접힘 + 전체 높이 DONE 로그
             .child(
                 div()
-                    .id("finished-board-wide")
+                    .id("finished-board-body")
                     .flex_1()
                     .min_h_0()
                     .bg(t.board)
                     .child(
                         div()
                             .w_full()
-                            .min_h_full()
+                            .min_w_0()
+                            .p(px(dim::S4))
+                            .pr(px(20.))
                             .flex()
-                            .items_stretch()
+                            .flex_col()
+                            .gap(px(dim::S3))
+                            .when(plan.show_missed_triage, |d| {
+                                d.child(
+                                    div()
+                                        .id("missed-triage-stack")
+                                        .w_full()
+                                        .max_h(px(176.))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(dim::S2))
+                                                .children(missed_cards),
+                                        )
+                                        .overflow_y_scrollbar(),
+                                )
+                            })
+                            .when(plan.show_all_clear_banner, |d| {
+                                d.child(
+                                    div()
+                                        .id("missed-all-clear")
+                                        .role(Role::Status)
+                                        .accessibility_id("missed-all-clear")
+                                        .aria_label("놓침 0 ALL CLEAR")
+                                        .w_full()
+                                        .h(px(28.))
+                                        .px(px(10.))
+                                        .border_1()
+                                        .border_color(t.done)
+                                        .rounded(px(dim::RADIUS))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.))
+                                        .child(
+                                            div()
+                                                .text_color(t.done)
+                                                .hud_type(HudType::Caption)
+                                                .whitespace_nowrap()
+                                                .child("놓침 0 · ALL CLEAR"),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(t.ink_soft)
+                                                .hud_type(HudType::Micro)
+                                                .child(
+                                                    "놓친 타이머가 없습니다 — 전체 높이를 완료 기록에 사용합니다",
+                                                ),
+                                        ),
+                                )
+                            })
+                            // DONE 섹션 머리 + 완료 비우기 CLEAR DONE
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .p(px(dim::S4))
+                                    .w_full()
                                     .flex()
-                                    .flex_col()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(dim::S2))
                                     .child(
                                         div()
                                             .flex()
                                             .items_baseline()
                                             .gap(px(6.))
-                                            .mb(px(dim::S2))
                                             .child(
                                                 div()
                                                     .text_color(t.ink)
@@ -2687,77 +3191,74 @@ impl Render for FinishedView {
                                                 div()
                                                     .text_color(t.ink_soft)
                                                     .hud_type(HudType::EnMicro)
-                                                    .child("DONE"),
+                                                    .child("DONE · 최근 순"),
                                             ),
                                     )
-                                    .when(done_rows.is_empty(), |d| {
+                                    .when(plan.show_clear_done, |d| {
                                         d.child(
-                                            div()
-                                                .text_color(t.ink_soft)
-                                                .hud_type(HudType::Note)
-                                                .child("없음"),
-                                        )
-                                    })
-                                    .children(done_rows),
-                            )
-                            .child(div().w(px(3.)).flex_none().bg(t.done))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .p(px(dim::S4))
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_baseline()
-                                            .gap(px(6.))
-                                            .mb(px(dim::S2))
-                                            .child(
-                                                div()
-                                                    .text_color(t.ink)
-                                                    .hud_type(HudType::Label)
-                                                    .child("놓침"),
+                                            HudButton::new(
+                                                "fin-clear-done",
+                                                "완료 비우기",
+                                                "CLEAR DONE",
                                             )
-                                            .child(
-                                                div()
-                                                    .text_color(t.ink_soft)
-                                                    .hud_type(HudType::EnMicro)
-                                                    .child("MISSED · NOT RUN"),
-                                            ),
-                                    )
-                                    .when(miss_rows.is_empty(), |d| {
-                                        d.child(
-                                            div()
-                                                .text_color(t.ink_soft)
-                                                .hud_type(HudType::Note)
-                                                .child("없음"),
+                                            .small()
+                                            .theme(t)
+                                            .track_focus(&self.clear_done_focus)
+                                            .tab_stop(true)
+                                            .accessibility_id("clear-done")
+                                            .on_click(move |_, w, cx| {
+                                                clear_cb(MainAction::RequestClearDone, w, cx);
+                                            }),
                                         )
-                                    })
-                                    .children(miss_rows),
-                            ),
+                                    }),
+                            )
+                            .when(done_rows.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .py(px(dim::S3))
+                                        .text_color(t.ink_soft)
+                                        .hud_type(HudType::Note)
+                                        .child("완료된 단발 타이머가 없습니다."),
+                                )
+                            })
+                            .when(!done_rows.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .children(done_rows),
+                                )
+                            }),
                     )
                     .overflow_y_scrollbar(),
             )
-            // 하단 안내 + 명령 재사용 보안 경고(UC-17) + 동작 버튼
+            // 하단 UC-17 명령 재승인 경고(명령 타이머 선택 시) + 선택 요약 + 동작 버튼
             .child(
                 div()
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(t.line)
                     .flex()
                     .flex_col()
-                    .gap(px(dim::S3))
-                    .p(px(dim::S4))
-                    .when(show_reuse_warn, |d| d.child(reuse_command_warning(&t)))
+                    .gap(px(dim::S2))
+                    .px(px(dim::S4))
+                    .py(px(dim::S3))
+                    .when(plan.show_uc17_warning, |d| {
+                        d.child(reuse_command_warning(&t))
+                    })
                     .child(
                         div()
                             .flex()
-                            .items_end()
+                            .items_center()
                             .justify_between()
-                            .gap(px(dim::S4))
+                            .gap(px(dim::S3))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    .truncate()
                                     .text_color(t.ink_soft)
                                     .hud_type(HudType::Note)
                                     .child(sel_label),
@@ -2768,7 +3269,7 @@ impl Render for FinishedView {
                                     .flex_wrap()
                                     .flex_none()
                                     .justify_end()
-                                    .gap(px(dim::S3))
+                                    .gap(px(dim::S2))
                                     .children(foot_btns),
                             ),
                     ),

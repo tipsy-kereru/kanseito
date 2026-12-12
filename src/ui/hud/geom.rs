@@ -141,6 +141,35 @@ pub fn hazard(w: f32, h: f32, band: f32, period: f32) -> Vec<Poly> {
     out
 }
 
+/// 45° 대칭 사선(좌우 반전 `/` 방향). 경보창·배너의 오른쪽 해저드 띠로 사용한다.
+pub fn hazard_mirrored(w: f32, h: f32, band: f32, period: f32) -> Vec<Poly> {
+    hazard(w, h, band, period)
+        .into_iter()
+        .map(|p| {
+            let mut m: Poly = p.into_iter().map(|(x, y)| (w - x, y)).collect();
+            m.reverse();
+            m
+        })
+        .collect()
+}
+
+/// 좌상단 45° 단일 모따기 사각형(경보창 이중 테두리·놓침 트리아지 카드용).
+pub fn chamfer_rect(w: f32, h: f32, cut: f32) -> Poly {
+    let (w, h) = (w.max(0.0), h.max(0.0));
+    let c = cut.clamp(0.0, w.min(h));
+    vec![(c, 0.0), (w, 0.0), (w, h), (0.0, h), (0.0, c)]
+}
+
+/// `chamfer_rect`를 안쪽으로 `inset`만큼 들여쓴 다각형.
+pub fn chamfer_rect_inset(w: f32, h: f32, cut: f32, inset: f32) -> Poly {
+    let iw = (w - inset * 2.0).max(0.0);
+    let ih = (h - inset * 2.0).max(0.0);
+    chamfer_rect(iw, ih, cut)
+        .into_iter()
+        .map(|(x, y)| (x + inset, y + inset))
+        .collect()
+}
+
 // ───── 쉐브론 ─────
 
 /// 쉐브론 크기. 팝업 46×28(노치 8×4, 왼쪽 1), 완료 보드 92×56(노치 14×6, 왼쪽 2).
@@ -370,5 +399,24 @@ mod tests {
         assert!((area(&p) - 96.0).abs() < 1e-2);
         // 위쪽 꼭짓점이 아래쪽보다 오른쪽(skewX(-34deg)).
         assert!(p[0].0 > p[3].0);
+    }
+
+    #[test]
+    fn mirrored_hazard_and_chamfer_rect_bounds() {
+        let (w, h) = (100.0, 18.0);
+        let left = hazard(w, h, 6.0, 12.0);
+        let right = hazard_mirrored(w, h, 6.0, 12.0);
+        assert_eq!(left.len(), right.len());
+        assert!(within(&right, w, h));
+        let la: f32 = left.iter().map(|p| area(p)).sum();
+        let ra: f32 = right.iter().map(|p| area(p)).sum();
+        assert!((la - ra).abs() < 1e-2);
+
+        let outer = chamfer_rect_inset(356.0, 396.0, 14.0, 1.0);
+        let inner = chamfer_rect_inset(356.0, 396.0, 9.0, 5.5);
+        assert_eq!(outer.len(), 5);
+        assert_eq!(inner.len(), 5);
+        assert!(within(&[outer.clone(), inner.clone()], 356.0, 396.0));
+        assert!(area(&outer) > area(&inner));
     }
 }
