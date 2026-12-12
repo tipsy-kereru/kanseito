@@ -2,16 +2,14 @@
 
 use std::ops::Range;
 
-use jiff::Zoned;
-use seal_timer::model::{Hash, MAX_RETRIES, Outcome, Phase};
+use jiff::{Timestamp, Zoned};
+use seal_timer::model::{Hash, MAX_RETRIES, Outcome, PauseReason, Phase};
 use seal_timer::schedule::{Schedule, ScheduleKind, next_due};
 use seal_timer::scheduler::{self, Notice, NoticeKind};
-use seal_timer::settings::{KindNotify, NotifyMethod, Settings};
-use seal_timer::store::{CommandSpec, HistoryEntry, Kind as HistoryKind, Timer};
+use seal_timer::settings::{CloseAction, KindNotify, NotifyMethod, NotifyOverride, Settings};
+use seal_timer::store::{CommandSpec, HistoryEntry, Kind as HistoryKind, Timer, Timers};
 
 use super::super::model::{self, Done};
-use super::fonts::HudType;
-use super::parts::ChevronKind;
 use super::theme::opacity;
 
 /// 남은 시간 표기 단위(UC-14) 및 실행 중 경과(UC-08).
@@ -605,39 +603,6 @@ pub fn map_form_error(err: &str) -> FormErrorField {
     }
 }
 
-/// UC-10/11/11b: 발화·실패·결과 유실 팝업의 GIF·영문 부제·쉐브론 색·본문 글자 스타일 선택.
-/// `scheduler.rs`는 결과 유실(`LOST_BODY`)도 `NoticeKind::Failed`로 보내므로 `notice.body == LOST_BODY`로 분기한다(R2-1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PopupMeta {
-    pub gif: &'static str,
-    pub subtitle: &'static str,
-    pub chevron: ChevronKind,
-    pub body_type: HudType,
-}
-
-pub fn popup_meta(notice: &Notice) -> PopupMeta {
-    match notice.kind {
-        NoticeKind::Failed if notice.body == scheduler::LOST_BODY => PopupMeta {
-            gif: "failed",
-            subtitle: "PAUSED · LOST",
-            chevron: ChevronKind::Fail,
-            body_type: HudType::Ui,
-        },
-        NoticeKind::Failed => PopupMeta {
-            gif: "failed",
-            subtitle: "PAUSED · FAILED",
-            chevron: ChevronKind::Fail,
-            body_type: HudType::Ui,
-        },
-        NoticeKind::Fired | NoticeKind::Missed => PopupMeta {
-            gif: "fired",
-            subtitle: "FIRED",
-            chevron: ChevronKind::Done,
-            body_type: HudType::Body,
-        },
-    }
-}
-
 // ───── N12c 발화 알림 라우팅·상단 배너·테두리 글로우·개별 오버라이드 순수 규칙 ─────
 
 /// 발화·실패·놓침 알림 하나에 대해 실제로 실행할 알림 채널 조합.
@@ -685,13 +650,24 @@ pub fn resolve_notify_dispatch(notice: &Notice, settings: &Settings) -> NotifyDi
     }
 }
 
-/// UC-19 상단 HUD 배너 치수·수명 상수.
+/// UC-19 상단 HUD 배너 치수·수명 상수(N13: 560×104, 오프셋 16px).
 pub const BANNER_W: f32 = 560.0;
-pub const BANNER_H: f32 = 88.0;
-pub const BANNER_TOP_OFFSET: f32 = 20.0;
+pub const BANNER_H: f32 = 104.0;
+pub const BANNER_TOP_OFFSET: f32 = 16.0;
 pub const BANNER_SLOT_GAP: f32 = 10.0;
 pub const MAX_BANNER_SLOTS: usize = 4;
 pub const BANNER_TTL_SECS: u8 = 8;
+
+/// N13 고정 메인 창 · 경보 팝업 · 상단 접기 미니 바 치수 상수.
+pub const MAIN_W: f32 = 1100.0;
+pub const MAIN_H: f32 = 720.0;
+pub const ALERT_W: f32 = 356.0;
+pub const ALERT_H: f32 = 396.0;
+pub const MINIBAR_W: f32 = 480.0;
+pub const MINIBAR_H: f32 = 48.0;
+pub const MINIBAR_TOP_OFFSET: f32 = 12.0;
+pub const MINIBAR_SLIDE_MS: u64 = 300;
+pub const MINIBAR_TICK_MS: u64 = 16;
 
 /// UC-19 배너 스택 슬롯 표. 각 슬롯은 `(열린 순서 시퀀스, 창 핸들)`을 담는다.
 /// 빈 슬롯(또는 이미 닫힌 창의 슬롯)을 먼저 쓰고, 만석이면 시퀀스가 가장 작은(가장 오래된)
@@ -857,6 +833,508 @@ pub fn kind_default_summary(kind: ScheduleKind, kn: &KindNotify) -> String {
         methods.join(" + ")
     };
     format!("{kind_ko} 기본값: {sound_ko} · {methods_ko}")
+}
+
+// ───── N13 계기판 덱 9상태 · 동적 알림 문구 · 완료/놓침 보드 · 경보 팝업 · 미니 바 ─────
+
+/// N13 요구 1: 왼쪽 목록 덱 행의 시각 상태(9상태 + 실행 중 구분).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowVisualState {
+    Active,
+    Running,
+    Hot,
+    Retrying(u32),
+    Failed,
+    Paused,
+    Awaiting,
+    Suspect,
+    Done,
+    Missed,
+}
+
+/// 목록 행의 시각 상태를 판정한다(F16 변조 의심 포함).
+pub fn row_visual_state(timer: &Timer, disp: &TimerDisplay, now: &Zoned) -> RowVisualState {
+    match disp.done {
+        Done::Completed => return RowVisualState::Done,
+        Done::Missed => return RowVisualState::Missed,
+        Done::No => {}
+    }
+    if timer.command.is_some() && model::approval(timer, now).1 {
+        return RowVisualState::Suspect;
+    }
+    if disp.hot {
+        return RowVisualState::Hot;
+    }
+    match timer.state.phase {
+        Phase::Pending => RowVisualState::Awaiting,
+        Phase::Paused(PauseReason::Failed) => RowVisualState::Failed,
+        Phase::Paused(PauseReason::User) => RowVisualState::Paused,
+        Phase::Retrying(n) => RowVisualState::Retrying(n),
+        Phase::Running => RowVisualState::Running,
+        Phase::Active => RowVisualState::Active,
+    }
+}
+
+/// N13 상태 슬랩 문구 `(한글, 영문 코드)`.
+pub fn row_slab_labels(state: RowVisualState) -> (&'static str, String) {
+    match state {
+        RowVisualState::Active => ("실행", "ACTIVE".into()),
+        RowVisualState::Running => ("구동", "RUNNING".into()),
+        RowVisualState::Hot => ("임박", "HOT".into()),
+        RowVisualState::Retrying(n) => ("재시도", format!("RETRY {n}/{MAX_RETRIES}")),
+        RowVisualState::Failed => ("실패", format!("FAILED {MAX_RETRIES}/{MAX_RETRIES}")),
+        RowVisualState::Paused => ("정지", "PAUSED".into()),
+        RowVisualState::Awaiting => ("승인대기", "AWAITING".into()),
+        RowVisualState::Suspect => ("변조의심", "SUSPECT".into()),
+        RowVisualState::Done => ("완료", "DONE".into()),
+        RowVisualState::Missed => ("놓침", "MISSED".into()),
+    }
+}
+
+/// N13 목록 행 2단 메타 라인(일정 + 명령/알림 요약, 불필요한 중복 제거).
+pub fn row_meta_summary(
+    timer: &Timer,
+    state: RowVisualState,
+    has_media: bool,
+    now: &Zoned,
+) -> String {
+    let sched = model::describe(&timer.schedule);
+    let kind_part = if timer.command.is_some() {
+        match state {
+            RowVisualState::Awaiting => "승인 전에는 실행되지 않음".to_string(),
+            RowVisualState::Failed => "재시도 소진 · 일시정지".to_string(),
+            RowVisualState::Retrying(n) => {
+                let left = MAX_RETRIES.saturating_sub(n);
+                format!("재시도 대기 · 여유 {left}/{MAX_RETRIES}")
+            }
+            RowVisualState::Suspect => "승인 시각 없음 · 변조 의심".to_string(),
+            RowVisualState::Running => "승인된 명령 · 실행 중".to_string(),
+            _ => "승인된 명령".to_string(),
+        }
+    } else {
+        match state {
+            RowVisualState::Hot => "1분 미만 · 알림 전용".to_string(),
+            RowVisualState::Paused => "일시정지 중".to_string(),
+            RowVisualState::Done => {
+                if has_media {
+                    "완료 · 알림 + GIF 첨부".to_string()
+                } else {
+                    "완료 · 알림 전용".to_string()
+                }
+            }
+            RowVisualState::Missed => format!("놓침 · {}", missed_elapsed_ko(timer, now)),
+            _ => {
+                if has_media {
+                    "알림 전용 · GIF 첨부".to_string()
+                } else {
+                    "알림 전용 · 실행 중".to_string()
+                }
+            }
+        }
+    };
+    format!("{sched} · {kind_part}")
+}
+
+/// N13 요구 1: 상세 패널 알림 전용 문구를 `Settings::notify_for_kind`와 실제 GIF 첨부 여부로 동적 생성한다.
+/// 미설정 상태에서 정적 `"GIF 팝업으로 알립니다"`를 절대 출력하지 않는다.
+pub fn notify_only_detail_summary(
+    schedule_kind: ScheduleKind,
+    notify_override: &NotifyOverride,
+    settings: &Settings,
+    has_custom_gif: bool,
+) -> String {
+    let eff = settings.notify_for_kind(schedule_kind, notify_override);
+    if eff.methods.is_empty() && !eff.sound {
+        return "알림 전용(명령 없음) · 알림 꺼짐 (무음)".into();
+    }
+    let methods: Vec<&'static str> = [
+        (NotifyMethod::OsToast, "OS 알림"),
+        (NotifyMethod::AppPopup, "앱 팝업"),
+        (NotifyMethod::Banner, "상단 배너"),
+        (NotifyMethod::EdgeGlow, "테두리 빛"),
+    ]
+    .into_iter()
+    .filter(|(m, _)| eff.methods.contains(m))
+    .map(|(_, l)| l)
+    .collect();
+    let methods_ko = if methods.is_empty() {
+        "알림 방식 없음".to_string()
+    } else {
+        methods.join(" · ")
+    };
+    let sound_ko = if eff.sound { "소리 켬" } else { "무음" };
+    let mut out = format!("알림 전용(명령 없음) · 발화 시 {methods_ko} ({sound_ko})으로 알립니다.");
+    if has_custom_gif && eff.methods.contains(&NotifyMethod::AppPopup) {
+        out.push_str(" · 테마 GIF 첨부됨");
+    }
+    out
+}
+
+/// N13 요구 2: 완료/놓침 보드의 가시성·단일 민트 바·보안 경고 규칙(순수 함수).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FinishedBoardPlan {
+    pub show_missed_triage: bool,
+    pub show_all_clear_banner: bool,
+    pub show_missed_rerun: bool,
+    pub show_footer_reuse: bool,
+    pub footer_reuse_primary: bool,
+    pub show_uc17_warning: bool,
+    pub show_clear_done: bool,
+}
+
+pub fn finished_board_plan(
+    missed_count: usize,
+    done_count: usize,
+    reuse_finished: bool,
+    selected_has_command: bool,
+) -> FinishedBoardPlan {
+    let has_missed = missed_count > 0;
+    FinishedBoardPlan {
+        show_missed_triage: has_missed,
+        show_all_clear_banner: !has_missed,
+        show_missed_rerun: has_missed && reuse_finished,
+        show_footer_reuse: reuse_finished,
+        footer_reuse_primary: reuse_finished && !has_missed,
+        show_uc17_warning: reuse_finished && selected_has_command,
+        show_clear_done: done_count > 0,
+    }
+}
+
+/// N13 요구 2 (`N5-R1-03`): `완료 비우기` 확인 대화상자에 표시할 완료 단발 타이머 건수(명령 vs 알림 전용 구분).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClearDoneCounts {
+    pub total: usize,
+    pub command_count: usize,
+    pub notify_count: usize,
+}
+
+pub fn clear_done_counts(completed: &[(String, Timer)]) -> ClearDoneCounts {
+    let command_count = completed
+        .iter()
+        .filter(|(_, t)| t.command.is_some())
+        .count();
+    let total = completed.len();
+    ClearDoneCounts {
+        total,
+        command_count,
+        notify_count: total.saturating_sub(command_count),
+    }
+}
+
+/// 완료/놓침 행의 7세그 시각 표기(`HH:MM`).
+pub fn finished_hhmm(t: &Timer, now: &Zoned) -> String {
+    let tz = now.time_zone();
+    if let Some(ts) = t.last_due {
+        return ts.to_zoned(tz.clone()).strftime("%H:%M").to_string();
+    }
+    match &t.schedule {
+        Schedule::Alarm { time, .. } => time.strftime("%H:%M").to_string(),
+        Schedule::Countdown { secs } => {
+            let at = t.created_at + jiff::SignedDuration::from_secs(*secs as i64);
+            at.to_zoned(tz.clone()).strftime("%H:%M").to_string()
+        }
+        Schedule::Interval { .. } => "--:--".into(),
+    }
+}
+
+/// 완료/놓침 행의 결과 칩 `(한글, 영문)`.
+pub fn finished_outcome_pill(t: &Timer) -> (&'static str, &'static str) {
+    match t.state.last {
+        Some(Outcome::Notified) => ("알림", "NOTIFY"),
+        Some(Outcome::Success) => ("종료", "EXIT 0"),
+        Some(Outcome::Failed) => ("실패", "FAILED"),
+        Some(Outcome::TimedOut) => ("초과", "TIMEOUT"),
+        Some(Outcome::Lost) => ("유실", "LOST"),
+        _ if t.command.is_some() => ("명령", "CMD"),
+        _ => ("알림", "NOTIFY"),
+    }
+}
+
+/// 놓침 트리아지 카드의 경과 시간 문구(`예: 5시간 12분 전에 놓침`).
+pub fn missed_elapsed_ko(t: &Timer, now: &Zoned) -> String {
+    let due_ts = t.last_due.unwrap_or_else(|| match &t.schedule {
+        Schedule::Countdown { secs } => {
+            t.created_at + jiff::SignedDuration::from_secs(*secs as i64)
+        }
+        _ => t.created_at,
+    });
+    let elapsed = now.timestamp().duration_since(due_ts).as_secs().max(0) as u64;
+    if elapsed < 60 {
+        "방금 놓침".into()
+    } else {
+        let mins = elapsed / 60;
+        let hours = mins / 60;
+        let rem_m = mins % 60;
+        if hours > 0 && rem_m > 0 {
+            format!("{hours}시간 {rem_m}분 전에 놓침")
+        } else if hours > 0 {
+            format!("{hours}시간 전에 놓침")
+        } else {
+            format!("{rem_m}분 전에 놓침")
+        }
+    }
+}
+
+/// N13 요구 3: 경보 팝업·상단 배너 3등급 분류(`FIRED` / `FAILED` / `LOST`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlertSeverity {
+    Fired,
+    Failed,
+    Lost,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlertSpec {
+    pub severity: AlertSeverity,
+    pub plate_ko: &'static str,
+    pub plate_en: &'static str,
+    pub sub_ko_en: &'static str,
+    pub verdict: &'static str,
+    pub gif_name: &'static str,
+    pub blinks_plate: bool,
+    pub show_media: bool,
+}
+
+/// `Notice`와 사용자 커스텀 미디어 존재 여부로 N13 경보 팝업·배너 메타를 계산한다.
+/// 커스텀 미디어가 없으면 `show_media = false`(빈 `"GIF FIRED"` 상자 금지).
+pub fn alert_spec(notice: &Notice, has_media: bool) -> AlertSpec {
+    match notice.kind {
+        NoticeKind::Failed if notice.body == scheduler::LOST_BODY => AlertSpec {
+            severity: AlertSeverity::Lost,
+            plate_ko: "주의",
+            plate_en: "CAUTION",
+            sub_ko_en: "앱이 꺼져 있던 동안 WHILE APP CLOSED",
+            verdict: "MISSED EVENT",
+            gif_name: "failed",
+            blinks_plate: false,
+            show_media: false,
+        },
+        NoticeKind::Missed => AlertSpec {
+            severity: AlertSeverity::Lost,
+            plate_ko: "주의",
+            plate_en: "CAUTION",
+            sub_ko_en: "승인·재개 전 회차 지남 MISSED SCHEDULE",
+            verdict: "MISSED EVENT",
+            gif_name: "failed",
+            blinks_plate: false,
+            show_media: false,
+        },
+        NoticeKind::Failed => AlertSpec {
+            severity: AlertSeverity::Failed,
+            plate_ko: "경고",
+            plate_en: "WARNING",
+            sub_ko_en: "재시도 모두 소진 RETRY EXHAUSTED",
+            verdict: "EXEC FAILED",
+            gif_name: "failed",
+            blinks_plate: true,
+            show_media: has_media,
+        },
+        NoticeKind::Fired => AlertSpec {
+            severity: AlertSeverity::Fired,
+            plate_ko: "경보",
+            plate_en: "ALERT",
+            sub_ko_en: "예약 시각 도달 SCHEDULE REACHED",
+            verdict: "TIME UP",
+            gif_name: "fired",
+            blinks_plate: false,
+            show_media: has_media,
+        },
+    }
+}
+
+/// N13 요구 4: 항상 위 접기 미니 바 우선순위 선택 결과.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MiniBarTarget {
+    pub id: String,
+    pub title: String,
+    pub due: Timestamp,
+    pub rem_secs: u64,
+    pub period_secs: u64,
+    pub schedule: Schedule,
+    pub other_active: usize,
+    pub is_hot: bool,
+}
+
+/// 미니 바 슬라이드 뷰포트가 그리는 단일 스냅샷(활성/임박/대기 중).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MiniBarSnapshot {
+    pub id: Option<String>,
+    pub slot_tag: String,
+    pub title: String,
+    pub rem_text: String,
+    pub other_active: usize,
+    pub is_hot: bool,
+    pub is_standby: bool,
+    pub lit_pills: usize,
+    pub total_pills: usize,
+}
+
+pub const MINIBAR_PILLS: usize = 16;
+
+/// 미니 바 슬롯·종류 태그(`T1 · 20M`, `T2 · 1회`, `T3 · 07:30`).
+pub fn minibar_slot_tag(id: &str, s: &Schedule) -> String {
+    let up = id.to_ascii_uppercase();
+    let tail = match s {
+        Schedule::Countdown { .. } => "1회".to_string(),
+        Schedule::Interval { secs } => {
+            if *secs >= 86_400 && secs.is_multiple_of(86_400) {
+                format!("{}D", secs / 86_400)
+            } else if *secs >= 3_600 && secs.is_multiple_of(3_600) {
+                format!("{}H", secs / 3_600)
+            } else if *secs >= 60 && secs.is_multiple_of(60) {
+                format!("{}M", secs / 60)
+            } else {
+                format!("{secs}S")
+            }
+        }
+        Schedule::Alarm { time, .. } => time.strftime("%H:%M").to_string(),
+    };
+    format!("{up} · {tail}")
+}
+
+/// N13 요구 4 순수 우선순위 선택기:
+/// 활성·실행·재시도 중 가장 빨리 끝나는 항목(최소 `next_fire_at`/`retry_at`, 동률 시 `id` 오름차순)을 고른다.
+/// 후보가 없으면 `None`(STANDBY).
+pub fn select_minibar_target(timers: &Timers, now: &Zoned) -> Option<MiniBarTarget> {
+    let ts = now.timestamp();
+    let mut candidates: Vec<(Timestamp, &String, &Timer)> = Vec::new();
+    for (id, t) in timers {
+        if model::done(t, now) != Done::No {
+            continue;
+        }
+        let due = match t.state.phase {
+            Phase::Active | Phase::Running => next_due(t, now),
+            Phase::Retrying(_) => t.retry_at,
+            Phase::Pending | Phase::Paused(_) => None,
+        };
+        if let Some(due_ts) = due {
+            candidates.push((due_ts, id, t));
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    let other_active = candidates.len().saturating_sub(1);
+    let (due, id, t) = candidates[0];
+    let rem_secs = due.duration_since(ts).as_secs().max(0) as u64;
+    let period = period_secs(t, now);
+    let hot = is_hot(t.state.phase, Some(rem_secs));
+    Some(MiniBarTarget {
+        id: id.clone(),
+        title: t.title.clone(),
+        due,
+        rem_secs,
+        period_secs: period,
+        schedule: t.schedule.clone(),
+        other_active,
+        is_hot: hot,
+    })
+}
+
+/// 현재 타이머 맵으로부터 미니 바 스냅샷을 만든다(활성 항목이 없으면 `STANDBY`).
+pub fn minibar_snapshot(timers: &Timers, now: &Zoned) -> MiniBarSnapshot {
+    match select_minibar_target(timers, now) {
+        Some(target) => {
+            let (rem_text, _) = fmt_rem(target.rem_secs);
+            let lit = meter_lit(MINIBAR_PILLS, target.rem_secs, target.period_secs);
+            MiniBarSnapshot {
+                id: Some(target.id.clone()),
+                slot_tag: minibar_slot_tag(&target.id, &target.schedule),
+                title: target.title,
+                rem_text,
+                other_active: target.other_active,
+                is_hot: target.is_hot,
+                is_standby: false,
+                lit_pills: lit,
+                total_pills: MINIBAR_PILLS,
+            }
+        }
+        None => MiniBarSnapshot {
+            id: None,
+            slot_tag: "STANDBY".into(),
+            title: "대기 중 · 활성 타이머 없음".into(),
+            rem_text: "--:--".into(),
+            other_active: 0,
+            is_hot: false,
+            is_standby: true,
+            lit_pills: 0,
+            total_pills: MINIBAR_PILLS,
+        },
+    }
+}
+
+/// N13 요구 4: 미니 바 좌→우 슬라이드 전환 상태 머신(순수 함수).
+/// outgoing: `0 → +viewport_w`, incoming: `-viewport_w → 0` (~300ms).
+/// `reduced_motion == true`이면 생성 즉시 완료(`progress == 1.0`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MiniBarSlide {
+    pub outgoing: MiniBarSnapshot,
+    pub incoming: MiniBarSnapshot,
+    pub duration_ms: u64,
+    pub elapsed_ms: u64,
+    pub reduced_motion: bool,
+}
+
+impl MiniBarSlide {
+    pub fn new(outgoing: MiniBarSnapshot, incoming: MiniBarSnapshot, reduced_motion: bool) -> Self {
+        let duration_ms = MINIBAR_SLIDE_MS;
+        MiniBarSlide {
+            outgoing,
+            incoming,
+            duration_ms,
+            elapsed_ms: if reduced_motion { duration_ms } else { 0 },
+            reduced_motion,
+        }
+    }
+
+    pub fn progress(&self) -> f32 {
+        if self.reduced_motion || self.duration_ms == 0 {
+            return 1.0;
+        }
+        (self.elapsed_ms as f32 / self.duration_ms as f32).clamp(0.0, 1.0)
+    }
+
+    /// `(outgoing_x, incoming_x)` 오프셋(px).
+    /// `t=0`: `(0, -W)`, 중간: `outgoing > 0 && incoming < 0`, 완료: `(+W, 0)`.
+    pub fn offsets(&self, viewport_w: f32) -> (f32, f32) {
+        let p = self.progress();
+        // crisp cubic ease-out (no overshoot)
+        let e = 1.0 - (1.0 - p).powi(3);
+        let outgoing_x = e * viewport_w;
+        let incoming_x = -(1.0 - e) * viewport_w;
+        (outgoing_x, incoming_x)
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.reduced_motion || self.elapsed_ms >= self.duration_ms
+    }
+
+    /// 경과 ms를 반영하고 완료 여부를 반환한다.
+    pub fn advance(&mut self, elapsed_ms: u64) -> bool {
+        self.elapsed_ms = elapsed_ms.min(self.duration_ms);
+        self.is_complete()
+    }
+}
+
+/// N13 요구 4: `닫기`(`win-close`, `Alt+F4`, OS 닫기)의 단일 정책 결과.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseOutcome {
+    HideToTray { open_minibar: bool, quit_app: bool },
+    QuitApp { close_minibar: bool, quit_app: bool },
+}
+
+pub fn resolve_close_action(action: CloseAction) -> CloseOutcome {
+    match action {
+        CloseAction::Tray => CloseOutcome::HideToTray {
+            open_minibar: false,
+            quit_app: false,
+        },
+        CloseAction::Quit => CloseOutcome::QuitApp {
+            close_minibar: true,
+            quit_app: true,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -1402,60 +1880,6 @@ mod tests {
     }
 
     #[test]
-    fn popup_meta_branches_on_fired_failed_and_lost_body() {
-        let fired = Notice {
-            title: "아침알림".into(),
-            body: scheduler::FIRED_BODY.into(),
-            kind: NoticeKind::Fired,
-            schedule_kind: Some(ScheduleKind::Alarm),
-            notify_override: Default::default(),
-        };
-        assert_eq!(
-            popup_meta(&fired),
-            PopupMeta {
-                gif: "fired",
-                subtitle: "FIRED",
-                chevron: ChevronKind::Done,
-                body_type: HudType::Body,
-            }
-        );
-
-        let failed = Notice {
-            title: "백업".into(),
-            body: scheduler::FAILED_BODY.into(),
-            kind: NoticeKind::Failed,
-            schedule_kind: Some(ScheduleKind::Interval),
-            notify_override: Default::default(),
-        };
-        assert_eq!(
-            popup_meta(&failed),
-            PopupMeta {
-                gif: "failed",
-                subtitle: "PAUSED · FAILED",
-                chevron: ChevronKind::Fail,
-                body_type: HudType::Ui,
-            }
-        );
-
-        let lost = Notice {
-            title: "상태확인".into(),
-            body: scheduler::LOST_BODY.into(),
-            kind: NoticeKind::Failed,
-            schedule_kind: Some(ScheduleKind::Interval),
-            notify_override: Default::default(),
-        };
-        assert_eq!(
-            popup_meta(&lost),
-            PopupMeta {
-                gif: "failed",
-                subtitle: "PAUSED · LOST",
-                chevron: ChevronKind::Fail,
-                body_type: HudType::Ui,
-            }
-        );
-    }
-
-    #[test]
     fn notify_dispatch_combines_methods_and_preserves_failed_missed_invariants() {
         use seal_timer::settings::NotifyOverride;
 
@@ -1643,6 +2067,375 @@ mod tests {
         assert_eq!(
             kind_default_summary(ScheduleKind::Alarm, &silent),
             "알람 기본값: 소리 끔 · 알림 방식 없음"
+        );
+    }
+
+    #[test]
+    fn notify_only_detail_summary_is_dynamic_and_never_static_gif_popup() {
+        let mut cfg = Settings::default();
+        let none_ov = NotifyOverride::default();
+
+        // 기본값(OS 알림 + 앱 팝업, 소리 켬), GIF 미첨부 → "GIF 팝업" 문구 절대 없음.
+        let s0 = notify_only_detail_summary(ScheduleKind::Countdown, &none_ov, &cfg, false);
+        assert!(s0.contains("OS 알림 · 앱 팝업 (소리 켬)"), "{s0}");
+        assert!(!s0.contains("GIF"), "{s0}");
+
+        // GIF 첨부 + 앱 팝업 켜짐 → "테마 GIF 첨부됨" 부기.
+        let s1 = notify_only_detail_summary(ScheduleKind::Countdown, &none_ov, &cfg, true);
+        assert!(s1.contains("테마 GIF 첨부됨"), "{s1}");
+
+        // 배너 + 테두리 빛만(앱 팝업 꺼짐), GIF 파일이 있어도 GIF 첨부 문구 안 붙임.
+        cfg.notify.interval.sound = false;
+        cfg.notify.interval.methods = [NotifyMethod::Banner, NotifyMethod::EdgeGlow].into();
+        let s2 = notify_only_detail_summary(ScheduleKind::Interval, &none_ov, &cfg, true);
+        assert!(s2.contains("상단 배너 · 테두리 빛 (무음)"), "{s2}");
+        assert!(!s2.contains("GIF"), "{s2}");
+
+        // 완전 무음 + 방식 0개.
+        let silent_ov = NotifyOverride {
+            sound: Some(false),
+            methods: Some(Default::default()),
+        };
+        let s3 = notify_only_detail_summary(ScheduleKind::Alarm, &silent_ov, &cfg, true);
+        assert_eq!(s3, "알림 전용(명령 없음) · 알림 꺼짐 (무음)");
+    }
+
+    #[test]
+    fn finished_board_plan_enforces_collapse_single_mint_bar_reuse_gating_and_uc17() {
+        // missed == 0, reuse_finished == true, notify-only 선택 → ALL CLEAR 접힘 + 하단 REUSE에 단일 민트 바.
+        let p0 = finished_board_plan(0, 4, true, false);
+        assert!(!p0.show_missed_triage);
+        assert!(p0.show_all_clear_banner);
+        assert!(!p0.show_missed_rerun);
+        assert!(p0.show_footer_reuse);
+        assert!(p0.footer_reuse_primary);
+        assert!(!p0.show_uc17_warning);
+        assert!(p0.show_clear_done);
+
+        // missed > 0, reuse_finished == true, command 선택 → MISSED 트리아지 + RERUN 주 민트 바, 하단 REUSE 중립 + UC-17 경고.
+        let p1 = finished_board_plan(2, 3, true, true);
+        assert!(p1.show_missed_triage);
+        assert!(!p1.show_all_clear_banner);
+        assert!(p1.show_missed_rerun);
+        assert!(p1.show_footer_reuse);
+        assert!(!p1.footer_reuse_primary);
+        assert!(p1.show_uc17_warning);
+
+        // reuse_finished == false → 하단 REUSE와 MISSED RERUN 둘 다 숨김 + UC-17 숨김.
+        let p2 = finished_board_plan(1, 2, false, true);
+        assert!(p2.show_missed_triage);
+        assert!(!p2.show_missed_rerun);
+        assert!(!p2.show_footer_reuse);
+        assert!(!p2.footer_reuse_primary);
+        assert!(!p2.show_uc17_warning);
+
+        // done_count == 0 → CLEAR DONE 숨김.
+        let p3 = finished_board_plan(1, 0, true, false);
+        assert!(!p3.show_clear_done);
+    }
+
+    #[test]
+    fn clear_done_counts_splits_command_and_notify_timers() {
+        use seal_timer::model::TimerState;
+        let now = Timestamp::now();
+        let mk = |cmd: bool| Timer {
+            title: "t".into(),
+            schedule: Schedule::Countdown { secs: 60 },
+            state: TimerState::new(None),
+            command: cmd.then(|| CommandSpec {
+                command: "echo ok".into(),
+                cwd: None,
+                timeout_secs: 10,
+            }),
+            created_at: now,
+            last_due: Some(now),
+            retry_at: None,
+            approved_at: None,
+            notify: Default::default(),
+        };
+        let list = vec![
+            ("t1".into(), mk(true)),
+            ("t2".into(), mk(false)),
+            ("t3".into(), mk(true)),
+        ];
+        assert_eq!(
+            clear_done_counts(&list),
+            ClearDoneCounts {
+                total: 3,
+                command_count: 2,
+                notify_count: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn alert_spec_maps_three_severities_and_gates_media_flag() {
+        let fired = Notice {
+            title: "회의".into(),
+            body: scheduler::FIRED_BODY.into(),
+            kind: NoticeKind::Fired,
+            schedule_kind: Some(ScheduleKind::Countdown),
+            notify_override: Default::default(),
+        };
+        let s_no_media = alert_spec(&fired, false);
+        assert_eq!(s_no_media.severity, AlertSeverity::Fired);
+        assert_eq!(s_no_media.verdict, "TIME UP");
+        assert!(!s_no_media.show_media);
+        assert!(!s_no_media.blinks_plate);
+
+        let s_with_media = alert_spec(&fired, true);
+        assert!(s_with_media.show_media);
+
+        let failed = Notice {
+            title: "백업".into(),
+            body: scheduler::FAILED_BODY.into(),
+            kind: NoticeKind::Failed,
+            schedule_kind: Some(ScheduleKind::Interval),
+            notify_override: Default::default(),
+        };
+        let sf = alert_spec(&failed, false);
+        assert_eq!(sf.severity, AlertSeverity::Failed);
+        assert_eq!(sf.plate_en, "WARNING");
+        assert_eq!(sf.verdict, "EXEC FAILED");
+        assert!(sf.blinks_plate);
+        assert!(!sf.show_media);
+
+        let lost = Notice {
+            title: "약 복용".into(),
+            body: scheduler::LOST_BODY.into(),
+            kind: NoticeKind::Failed,
+            schedule_kind: Some(ScheduleKind::Alarm),
+            notify_override: Default::default(),
+        };
+        let sl = alert_spec(&lost, true);
+        assert_eq!(sl.severity, AlertSeverity::Lost);
+        assert_eq!(sl.plate_en, "CAUTION");
+        assert_eq!(sl.verdict, "MISSED EVENT");
+        assert!(!sl.blinks_plate);
+        assert!(!sl.show_media);
+    }
+
+    #[test]
+    fn row_visual_state_covers_all_9_states() {
+        use jiff::SignedDuration;
+        use seal_timer::model::TimerState;
+
+        let now = Zoned::now();
+        let mk = |sched: Schedule, cmd: bool, phase: Phase| -> Timer {
+            let spec = cmd.then(|| CommandSpec {
+                command: "echo ok".into(),
+                cwd: None,
+                timeout_secs: 30,
+            });
+            let mut st = TimerState::new(spec.as_ref().map(CommandSpec::hash));
+            st.phase = phase;
+            if cmd && phase != Phase::Pending {
+                st.approved = st.command.clone();
+            }
+            Timer {
+                title: "테스트".into(),
+                schedule: sched,
+                state: st,
+                command: spec,
+                created_at: now.timestamp() - SignedDuration::from_secs(10),
+                last_due: None,
+                retry_at: None,
+                approved_at: if cmd && phase != Phase::Pending {
+                    Some(now.timestamp())
+                } else {
+                    None
+                },
+                notify: Default::default(),
+            }
+        };
+
+        let active = mk(Schedule::Interval { secs: 600 }, false, Phase::Active);
+        assert_eq!(
+            row_visual_state(&active, &timer_display("t1", &active, &now), &now),
+            RowVisualState::Active
+        );
+
+        let hot = mk(Schedule::Countdown { secs: 50 }, false, Phase::Active);
+        assert_eq!(
+            row_visual_state(&hot, &timer_display("t2", &hot, &now), &now),
+            RowVisualState::Hot
+        );
+
+        let mut retry = mk(Schedule::Interval { secs: 300 }, true, Phase::Retrying(2));
+        retry.retry_at = Some(now.timestamp() + SignedDuration::from_secs(30));
+        assert_eq!(
+            row_visual_state(&retry, &timer_display("t3", &retry, &now), &now),
+            RowVisualState::Retrying(2)
+        );
+
+        let failed = mk(
+            Schedule::Interval { secs: 300 },
+            true,
+            Phase::Paused(PauseReason::Failed),
+        );
+        assert_eq!(
+            row_visual_state(&failed, &timer_display("t4", &failed, &now), &now),
+            RowVisualState::Failed
+        );
+
+        let paused = mk(
+            Schedule::Countdown { secs: 300 },
+            false,
+            Phase::Paused(PauseReason::User),
+        );
+        assert_eq!(
+            row_visual_state(&paused, &timer_display("t5", &paused, &now), &now),
+            RowVisualState::Paused
+        );
+
+        let awaiting = mk(Schedule::Interval { secs: 300 }, true, Phase::Pending);
+        assert_eq!(
+            row_visual_state(&awaiting, &timer_display("t6", &awaiting, &now), &now),
+            RowVisualState::Awaiting
+        );
+
+        let mut suspect = mk(Schedule::Interval { secs: 600 }, true, Phase::Active);
+        suspect.approved_at = None;
+        assert_eq!(
+            row_visual_state(&suspect, &timer_display("t7", &suspect, &now), &now),
+            RowVisualState::Suspect
+        );
+
+        let mut done_t = mk(Schedule::Countdown { secs: 5 }, false, Phase::Active);
+        done_t.last_due = Some(now.timestamp());
+        done_t.state.last = Some(Outcome::Notified);
+        assert_eq!(
+            row_visual_state(&done_t, &timer_display("t8", &done_t, &now), &now),
+            RowVisualState::Done
+        );
+
+        let mut missed_t = mk(Schedule::Countdown { secs: 5 }, false, Phase::Active);
+        missed_t.last_due = Some(now.timestamp());
+        missed_t.state.last = None;
+        assert_eq!(
+            row_visual_state(&missed_t, &timer_display("t9", &missed_t, &now), &now),
+            RowVisualState::Missed
+        );
+    }
+
+    #[test]
+    fn minibar_selector_picks_soonest_with_deterministic_tiebreak_and_standby() {
+        use jiff::SignedDuration;
+        use seal_timer::model::TimerState;
+
+        let now = Zoned::now();
+        let empty = Timers::new();
+        assert_eq!(select_minibar_target(&empty, &now), None);
+        let sb = minibar_snapshot(&empty, &now);
+        assert!(sb.is_standby);
+        assert_eq!(sb.slot_tag, "STANDBY");
+        assert_eq!(sb.rem_text, "--:--");
+
+        let mk = |title: &str, secs: u64, phase: Phase| Timer {
+            title: title.into(),
+            schedule: Schedule::Countdown { secs },
+            state: TimerState {
+                phase,
+                ..TimerState::new(None)
+            },
+            command: None,
+            created_at: now.timestamp(),
+            last_due: None,
+            retry_at: None,
+            approved_at: None,
+            notify: Default::default(),
+        };
+
+        let mut map = Timers::new();
+        // Pending / Paused는 후보에서 제외.
+        map.insert("t0".into(), mk("대기", 10, Phase::Pending));
+        map.insert("t1".into(), mk("정지", 5, Phase::Paused(PauseReason::User)));
+        assert_eq!(select_minibar_target(&map, &now), None);
+
+        // 120s vs 45s (hot) → 45s 선택, +1.
+        map.insert("t2".into(), mk("여유", 120, Phase::Active));
+        map.insert("t3".into(), mk("긴급", 45, Phase::Active));
+        let pick = select_minibar_target(&map, &now).unwrap();
+        assert_eq!(pick.id, "t3");
+        assert_eq!(pick.other_active, 1);
+        assert!(pick.is_hot);
+
+        // 동일 시각 동률: t1a vs t3 (둘 다 45s) → ID 오름차순 t1a 결정적 선택.
+        map.insert("t1a".into(), mk("동률선행", 45, Phase::Active));
+        let tie = select_minibar_target(&map, &now).unwrap();
+        assert_eq!(tie.id, "t1a");
+        assert_eq!(tie.other_active, 2);
+
+        // Retrying 후보가 더 빠르면(20s) 선택하되 hot은 false(UC-15).
+        let mut rt = mk("재시도", 300, Phase::Retrying(1));
+        rt.retry_at = Some(now.timestamp() + SignedDuration::from_secs(20));
+        map.insert("t9".into(), rt);
+        let rpick = select_minibar_target(&map, &now).unwrap();
+        assert_eq!(rpick.id, "t9");
+        assert_eq!(rpick.other_active, 3);
+        assert!(!rpick.is_hot);
+    }
+
+    #[test]
+    fn minibar_slide_progresses_left_to_right_and_respects_reduced_motion() {
+        let out_snap = MiniBarSnapshot {
+            id: Some("t2".into()),
+            slot_tag: "T2 · 1회".into(),
+            title: "회의".into(),
+            rem_text: "00:00".into(),
+            other_active: 1,
+            is_hot: true,
+            is_standby: false,
+            lit_pills: 16,
+            total_pills: MINIBAR_PILLS,
+        };
+        let in_snap = MiniBarSnapshot {
+            id: Some("t1".into()),
+            slot_tag: "T1 · 20M".into(),
+            title: "정기점검".into(),
+            rem_text: "04:12".into(),
+            other_active: 0,
+            is_hot: false,
+            is_standby: false,
+            lit_pills: 12,
+            total_pills: MINIBAR_PILLS,
+        };
+
+        let w = 390.0;
+        let mut s = MiniBarSlide::new(out_snap.clone(), in_snap.clone(), false);
+        assert!(!s.is_complete());
+        assert_eq!(s.offsets(w), (0.0, -w));
+
+        assert!(!s.advance(150));
+        let (ox, ix) = s.offsets(w);
+        assert!(ox > 0.0 && ox < w, "mid-slide outgoing > 0: {ox}");
+        assert!(ix < 0.0 && ix > -w, "mid-slide incoming < 0: {ix}");
+
+        assert!(s.advance(MINIBAR_SLIDE_MS));
+        assert!(s.is_complete());
+        assert_eq!(s.offsets(w), (w, 0.0));
+
+        // reduced_motion: 즉시 완료(0ms).
+        let sr = MiniBarSlide::new(out_snap, in_snap, true);
+        assert!(sr.is_complete());
+        assert_eq!(sr.offsets(w), (w, 0.0));
+    }
+
+    #[test]
+    fn resolve_close_action_distinguishes_tray_and_quit() {
+        assert_eq!(
+            resolve_close_action(CloseAction::Tray),
+            CloseOutcome::HideToTray {
+                open_minibar: false,
+                quit_app: false
+            }
+        );
+        assert_eq!(
+            resolve_close_action(CloseAction::Quit),
+            CloseOutcome::QuitApp {
+                close_minibar: true,
+                quit_app: true
+            }
         );
     }
 }

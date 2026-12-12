@@ -22,18 +22,18 @@ use seal_timer::store::{CommandSpec, Store, Timer};
 
 use super::super::model::{self, Done, Kind};
 use super::fonts::{HudText, HudType};
-use super::geom::ChevronSize;
 use super::logic::{
-    ApproveSnapshot, CHEVRON_STEP_MS, FormErrorField, chevron_stage, chevron_ticks,
-    kind_default_summary, map_form_error, popup_meta,
+    AlertSeverity, ApproveSnapshot, ClearDoneCounts, FormErrorField, alert_spec,
+    kind_default_summary, map_form_error,
 };
 use super::parts::{
-    ChevronKind, HudButton, HudDay, HudDialogFrame, HudField, HudIcon, HudIconButton, HudOption,
-    HudPresetChip, HudTab, HudToggle, NoticeTone, chevron, hazard, hud_icon, seg7,
+    HudButton, HudDay, HudDialogFrame, HudField, HudIcon, HudIconButton, HudOption, HudPresetChip,
+    HudTab, HudToggle, NoticeTone, chamfer_double_frame, hazard, hud_icon, mirrored_hazard_band,
+    seg7,
 };
 use super::picker::{DURATION_PRESETS, PickerSession};
 use super::theme::{HudTheme, dim, opacity};
-use super::views::{hud_gif, visible_mono, warning_line};
+use super::views::{attached_gif_thumb, has_state_gif, visible_mono, warning_line};
 
 pub const MISSED_MSG: &str = "회차가 이미 지나 실행 없이 완료했습니다(missed)";
 
@@ -1990,7 +1990,7 @@ impl Render for SettingsDialogView {
                         div()
                             .text_color(t.ink_soft)
                             .hud_type(HudType::Note)
-                            .child("트레이로 보내면 창만 숨고 스케줄러·알림은 계속 돕니다. 헤더 \"종료\"와 트레이 \"종료\"는 늘 앱을 완전히 끕니다."),
+                            .child("헤더 \"닫기\", Alt+F4, macOS 닫기가 모두 이 설정을 따릅니다(트레이 숨김 시 미니 바는 열리지 않음). 헤더 \"접기\"는 항상 상단 미니 바(UC-23)로 접고, 헤더·트레이 \"종료\"는 늘 앱 전체를 끕니다."),
                     ),
             )
             // 2. 끝난 타이머 재사용
@@ -2398,16 +2398,125 @@ pub fn render_delete_dialog(
         .theme(t)
 }
 
-// ───── 발화·실패·결과 유실 팝업 (UC-10, UC-11, UC-11b) ─────
+// ───── 완료 비우기 확인 대화상자 (N13 요구 2 · N5-R1-03 포인터 전용 확인) ─────
 
-const POPUP_CHEVRON_ROWS: usize = 6;
+pub struct ClearDoneConfirmState {
+    pub ids: Vec<String>,
+    pub counts: ClearDoneCounts,
+    pub cancel_focus: FocusHandle,
+    pub ok_focus: FocusHandle,
+}
+
+impl ClearDoneConfirmState {
+    pub fn new(
+        ids: Vec<String>,
+        counts: ClearDoneCounts,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let cancel_focus = cx.focus_handle().tab_stop(true);
+        let ok_focus = cx.focus_handle().tab_stop(true);
+        // N5-R1-03: 첫 포커스는 중립 "취소".
+        cancel_focus.focus(window, cx);
+        let cf = cancel_focus.clone();
+        window.on_next_frame(move |w, cx| cf.focus(w, cx));
+        ClearDoneConfirmState {
+            ids,
+            counts,
+            cancel_focus,
+            ok_focus,
+        }
+    }
+
+    pub fn focus_order(&self) -> Vec<FocusHandle> {
+        vec![self.cancel_focus.clone(), self.ok_focus.clone()]
+    }
+}
+
+pub fn render_clear_done_dialog(
+    state: &ClearDoneConfirmState,
+    on_cancel: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    on_confirm: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> HudDialogFrame {
+    let t = HudTheme::normal();
+    let c = state.counts;
+    let breakdown = format!(
+        "총 {}건 삭제 대상: 완료된 명령 타이머 {}건 · 알림 전용 타이머 {}건",
+        c.total, c.command_count, c.notify_count
+    );
+    let body = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(dim::S3))
+        .child(
+            div()
+                .id("clear-done-summary")
+                .role(Role::Status)
+                .accessibility_id("clear-done-summary")
+                .aria_label(breakdown.clone())
+                .text_color(t.ink)
+                .hud_type(HudType::Sub)
+                .child(breakdown),
+        )
+        .child(
+            div()
+                .text_color(t.ink)
+                .hud_type(HudType::Body)
+                .child(
+                    "완료된 단발 타이머만 삭제합니다. 실행 중·승인 대기·일시정지·놓침(MISSED) 타이머는 건드리지 않으며 실행 이력 기록은 남습니다.",
+                ),
+        )
+        .child(
+            div()
+                .text_color(t.ink_soft)
+                .hud_type(HudType::Note)
+                .child("안전 확인: Enter·Space 키로는 실행되지 않으며, 마우스 클릭으로만 확정됩니다."),
+        );
+
+    let actions = vec![
+        HudButton::new("clear-done-cancel", "취소", "CANCEL")
+            .theme(t)
+            .track_focus(&state.cancel_focus)
+            .accessibility_id("clear-done-cancel")
+            .on_click(on_cancel)
+            .into_any_element(),
+        HudButton::new("clear-done-ok", "완료 비우기", "CLEAR DONE")
+            .danger()
+            .click_only()
+            .theme(t)
+            .track_focus(&state.ok_focus)
+            .accessibility_id("clear-done-ok")
+            .on_click(on_confirm)
+            .into_any_element(),
+    ];
+
+    HudDialogFrame::new(
+        "clear-done-dialog",
+        "완료 비우기",
+        "CLEAR COMPLETED ONE-SHOTS",
+        520.0,
+        body,
+    )
+    .hazard(c.command_count > 0)
+    .aria_label("완료 비우기 확인")
+    .actions(actions)
+    .theme(t)
+}
+
+// ───── 발화·실패·결과 유실 경보 팝업 (N13 요구 3: HudAlertDialog 356×396, UC-10/11/11b) ─────
 
 pub struct PopupView {
     theme_dir: PathBuf,
     have_gif: [bool; 6],
     notice: Notice,
-    chev_tick: u64,
-    chev_task: Option<Task<()>>,
+    seen_hms: String,
+    /// 판정어 3단계 점등(0 → 1(.28) → 2(1.0), 100ms 간격 1회; reduce_motion이면 즉시 2).
+    verdict_step: u8,
+    /// FAILED 등급 중앙 판 500ms(1Hz) 점멸 토글.
+    plate_dim: bool,
+    _reveal_task: Option<Task<()>>,
+    _blink_task: Option<Task<()>>,
     close_focus: FocusHandle,
 }
 
@@ -2422,42 +2531,63 @@ impl PopupView {
         let close_focus = cx.focus_handle().tab_stop(true);
         close_focus.focus(window, cx);
 
-        let max_tick = chevron_ticks(POPUP_CHEVRON_ROWS);
+        let seen_hms = Zoned::now().strftime("%H:%M:%S").to_string();
         let reduce = cx.reduce_motion();
-        let mut view = PopupView {
+        let spec = alert_spec(&notice, false);
+
+        let reveal_task = if reduce {
+            None
+        } else {
+            Some(cx.spawn(async move |this, cx| {
+                for step in [1u8, 2u8] {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                    if this
+                        .update(cx, |p, cx| {
+                            p.verdict_step = step;
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }))
+        };
+
+        let blink_task = if !reduce && spec.blinks_plate {
+            Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    if this
+                        .update(cx, |p, cx| {
+                            p.plate_dim = !p.plate_dim;
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
+        PopupView {
             theme_dir,
             have_gif,
             notice,
-            chev_tick: if reduce { max_tick } else { 0 },
-            chev_task: None,
+            seen_hms,
+            verdict_step: if reduce { 2 } else { 0 },
+            plate_dim: false,
+            _reveal_task: reveal_task,
+            _blink_task: blink_task,
             close_focus,
-        };
-        if !reduce {
-            view.start_chevrons(max_tick, cx);
         }
-        view
-    }
-
-    fn start_chevrons(&mut self, max_tick: u64, cx: &mut Context<Self>) {
-        self.chev_task = Some(cx.spawn(async move |this, cx| {
-            for tick in 1..=max_tick {
-                cx.background_executor()
-                    .timer(Duration::from_millis(CHEVRON_STEP_MS))
-                    .await;
-                if this
-                    .update(cx, |p, cx| {
-                        p.chev_tick = tick;
-                        if tick >= max_tick {
-                            p.chev_task = None;
-                        }
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }));
     }
 
     fn on_key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -2471,128 +2601,304 @@ impl PopupView {
 impl Render for PopupView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = HudTheme::normal();
-        let meta = popup_meta(&self.notice);
-        let cap = meta.chevron.cap();
+        let raw_gif = match self.notice.kind {
+            seal_timer::scheduler::NoticeKind::Fired => "fired",
+            _ => "failed",
+        };
+        let has_media = has_state_gif(&self.have_gif, raw_gif);
+        let spec = alert_spec(&self.notice, has_media);
 
-        // 양옆 6단 쉐브론(아래→위 1회 점등, i=0이 맨 아래 y=330, i=5가 맨 위 y=50).
-        let mut chevrons = Vec::with_capacity(POPUP_CHEVRON_ROWS * 2);
-        for i in 0..POPUP_CHEVRON_ROWS {
-            let y = 330.0 - (i as f32) * 56.0;
-            let stage = chevron_stage(i, self.chev_tick, cap);
-            chevrons.push(div().absolute().left(px(14.)).top(px(y)).child(chevron(
-                ChevronSize::Popup,
-                true,
-                meta.chevron,
-                stage,
-                &t,
-            )));
-            chevrons.push(div().absolute().right(px(14.)).top(px(y)).child(chevron(
-                ChevronSize::Popup,
-                false,
-                meta.chevron,
-                stage,
-                &t,
-            )));
-        }
-
-        let btn_mt = if meta.chevron == ChevronKind::Done {
-            14.0
-        } else {
-            12.0
+        let (frame_col, verdict_border, verdict_text) = match spec.severity {
+            AlertSeverity::Fired => (t.ink, t.done, t.done),
+            AlertSeverity::Failed => (t.danger, t.danger, t.danger),
+            AlertSeverity::Lost => (t.amber, t.amber, t.danger),
         };
 
-        // #10 프레임리스 HUD 창(1px HUD 테두리 + 빈 배경 드래그 이동) & N10c-R1-3(긴 제목에도 하단 닫기 버튼 고정).
+        let verdict_op = match self.verdict_step {
+            0 => 0.0,
+            1 => opacity::DIM,
+            _ => 1.0,
+        };
+
+        let kind_tag = match self.notice.schedule_kind {
+            Some(ScheduleKind::Countdown) => "ONE-SHOT",
+            Some(ScheduleKind::Interval) => "INTERVAL",
+            Some(ScheduleKind::Alarm) => "ALARM",
+            None => "EVENT",
+        };
+        let slot_tag = match spec.severity {
+            AlertSeverity::Fired if spec.show_media => format!("{kind_tag} · GIF"),
+            AlertSeverity::Failed => format!("{kind_tag} · 3/3"),
+            _ => kind_tag.to_string(),
+        };
+
+        let thumb = if spec.show_media {
+            attached_gif_thumb(
+                &self.theme_dir,
+                &self.have_gif,
+                "popup",
+                spec.gif_name,
+                92.0,
+                56.0,
+                &t,
+            )
+        } else {
+            None
+        };
+
+        let kind_ko = match self.notice.schedule_kind {
+            Some(ScheduleKind::Countdown) => "1회 · 카운트다운",
+            Some(ScheduleKind::Interval) => "반복 타이머",
+            Some(ScheduleKind::Alarm) => "시각 알람",
+            None => "알림 이벤트",
+        };
+
+        // 구조화 3행 텔레메트리
+        let rows: [(&'static str, &'static str, String, bool); 3] = match spec.severity {
+            AlertSeverity::Fired => [
+                ("발화", "FIRED", self.seen_hms.clone(), false),
+                ("종류", "KIND", kind_ko.to_string(), false),
+                (
+                    if spec.show_media {
+                        "미디어"
+                    } else {
+                        "내용"
+                    },
+                    if spec.show_media { "MEDIA" } else { "DETAIL" },
+                    if spec.show_media {
+                        format!("{}.gif", spec.gif_name)
+                    } else {
+                        self.notice.body.clone()
+                    },
+                    false,
+                ),
+            ],
+            AlertSeverity::Failed => [
+                ("시도", "TRIES", "3/3 소진 · 일시정지".into(), true),
+                ("시각", "SEEN", self.seen_hms.clone(), true),
+                ("내용", "DETAIL", self.notice.body.clone(), false),
+            ],
+            AlertSeverity::Lost => [
+                ("유형", "EVENT", format!("{kind_ko} · 결과 유실"), false),
+                ("확인", "SEEN", self.seen_hms.clone(), false),
+                ("안내", "HINT", "끝난 타이머·이력에서 확인".into(), false),
+            ],
+        };
+
+        let dl = div()
+            .id("popup-body-scroll")
+            .occlude()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pr(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .children(rows.into_iter().map(|(ko, en, val, is_danger)| {
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .w(px(76.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_color(t.ink_soft)
+                                            .hud_type(HudType::Caption)
+                                            .child(ko),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(t.ink_soft)
+                                            .hud_type(HudType::EnMicro)
+                                            .child(en),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(if is_danger { t.danger } else { t.ink })
+                                    .hud_type(HudType::Ui)
+                                    .child(val),
+                            )
+                    })),
+            )
+            .overflow_y_scrollbar();
+
+        // #10 프레임리스 모따기 이중 테두리 경보창(356×396) + 빈 곳 드래그 + 닫기/스크롤 .occlude()
         div()
             .id("popup-root")
+            .accessibility_id("popup-root")
+            .role(Role::AlertDialog)
+            .aria_label(format!("{} {}", spec.plate_ko, self.notice.title))
             .relative()
             .size_full()
             .overflow_hidden()
             .bg(t.ground)
-            .border_1()
-            .border_color(t.ink)
             .text_color(t.ink)
             .on_key_down(cx.listener(Self::on_key_down))
+            // 빈 배경 드래그 이동(#10)
             .child(
                 div()
                     .absolute()
                     .inset_0()
                     .window_control_area(WindowControlArea::Drag),
             )
-            .children(chevrons)
+            // 외곽 2px(14px 모따기) + 내곽 1px(3px 안쪽 9px 모따기) 이중 테두리
+            .child(
+                chamfer_double_frame(14.0, 9.0, 5.5, frame_col)
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+            )
             .child(
                 div()
-                    .absolute()
-                    .left(px(72.))
-                    .right(px(72.))
-                    .top(px(20.))
-                    .bottom(px(16.))
+                    .relative()
+                    .size_full()
+                    .px(px(16.))
+                    .pt(px(15.))
+                    .pb(px(14.))
                     .flex()
                     .flex_col()
-                    .items_center()
-                    .justify_between()
-                    .child(hud_gif(
-                        &self.theme_dir,
-                        &self.have_gif,
-                        "popup",
-                        meta.gif,
-                        160.0,
+                    .gap(px(9.))
+                    // 1. 18px 대칭 45° 해저드 띠 + 중앙 등급 판 + 2px 바
+                    .child(mirrored_hazard_band(
+                        18.0,
+                        6.0,
+                        12.0,
+                        frame_col,
+                        spec.plate_ko,
+                        spec.plate_en,
+                        self.plate_dim,
                         &t,
                     ))
+                    // 2. 타이머 제목 + 슬롯/종류 태그 + 3px 잉크 선
                     .child(
-                        // N12B-R1-2: 뒤쪽 전체 배경 WindowControlArea::Drag(HTCAPTION)가
-                        // 스크롤바 드래그·닫기 버튼 마우스 클릭을 가로채지 않도록 .occlude()로 차단.
                         div()
-                            .id("popup-body-scroll")
-                            .occlude()
-                            .flex_1()
-                            .min_h_0()
                             .w_full()
-                            .mt(px(12.))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
                             .child(
                                 div()
                                     .w_full()
                                     .min_w_0()
-                                    .pr(px(12.))
                                     .flex()
-                                    .flex_col()
-                                    .items_center()
+                                    .items_baseline()
+                                    .gap(px(8.))
                                     .child(
                                         div()
-                                            .w_full()
-                                            .text_center()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_color(t.ink)
-                                            .hud_type(HudType::Title)
+                                            .hud_type(HudType::Section)
                                             .child(self.notice.title.clone()),
                                     )
                                     .child(
                                         div()
-                                            .mt(px(2.))
-                                            .w_full()
-                                            .text_center()
+                                            .flex_none()
                                             .text_color(t.ink_soft)
-                                            .hud_type(HudType::En)
-                                            .child(meta.subtitle),
+                                            .hud_type(HudType::EnMed)
+                                            .whitespace_nowrap()
+                                            .child(slot_tag),
+                                    ),
+                            )
+                            .child(div().w_full().h(px(3.)).bg(t.ink)),
+                    )
+                    // 3. 부제(트리거 원인)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_none()
+                            .truncate()
+                            .text_color(t.ink_soft)
+                            .hud_type(HudType::Caption)
+                            .child(spec.sub_ko_en),
+                    )
+                    // 4. 박스 판정어 (+ 사용자 미디어 첨부 시에만 92×56 썸네일)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .id("popup-verdict")
+                                    .accessibility_id("popup-verdict")
+                                    .flex_none()
+                                    .px(px(12.))
+                                    .py(px(4.))
+                                    .border(px(dim::BW_VERDICT))
+                                    .border_color(verdict_border)
+                                    .rounded(px(dim::RADIUS_VERDICT))
+                                    .opacity(verdict_op)
+                                    .text_color(verdict_text)
+                                    .hud_type(HudType::Verdict)
+                                    .whitespace_nowrap()
+                                    .child(spec.verdict),
+                            )
+                            .children(thumb),
+                    )
+                    // 5. 구조화 텔레메트리 3행
+                    .child(dl)
+                    // 6. 하단 Esc 안내 + 단일 안전 닫기 버튼(.occlude())
+                    .child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .flex()
+                            .items_end()
+                            .justify_between()
+                            .gap(px(dim::S2))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .pb(px(4.))
+                                    .child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .border_1()
+                                            .border_color(t.ink_soft)
+                                            .rounded(px(dim::RADIUS))
+                                            .text_color(t.ink)
+                                            .hud_type(HudType::EnMed)
+                                            .child("Esc"),
                                     )
                                     .child(
                                         div()
-                                            .mt(px(dim::S2))
-                                            .w_full()
-                                            .text_center()
-                                            .text_color(t.ink)
-                                            .hud_type(meta.body_type)
-                                            .child(self.notice.body.clone()),
+                                            .text_color(t.ink_soft)
+                                            .hud_type(HudType::Caption)
+                                            .child("닫기"),
                                     ),
                             )
-                            .overflow_y_scrollbar(),
-                    )
-                    .child(
-                        div().flex_none().mt(px(btn_mt)).occlude().child(
-                            HudButton::new("popup-close", "닫기", "CLOSE")
-                                .theme(t)
-                                .track_focus(&self.close_focus)
-                                .accessibility_id("popup-close")
-                                .on_click(|_, w, _| w.remove_window()),
-                        ),
+                            .child(
+                                div().flex_none().occlude().child(
+                                    HudButton::new("popup-close", "닫기", "CLOSE")
+                                        .small()
+                                        .theme(t)
+                                        .track_focus(&self.close_focus)
+                                        .accessibility_id("popup-close")
+                                        .on_click(|_, w, _| w.remove_window()),
+                                ),
+                            ),
                     ),
             )
     }

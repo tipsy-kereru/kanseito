@@ -323,23 +323,30 @@ impl Gallery {
             .child(sample("비교: Malgun Gothic 700(OS)".into(), "Malgun Gothic", 700., "잔여 승인요청 진행률 임박 · 0123 ABC", false))
             .child(sample("비교: Segoe UI 400(OS)".into(), "Segoe UI", 400., "REMAIN · APPROVAL REQUIRED · NEXT FIRE", false));
         let types = div()
-            .child(section("글자 스타일 17종", "TYPE · HudType", t))
+            .child(section("글자 스타일 24종", "TYPE · HudType", t))
             .children(HudType::ALL.into_iter().map(|ty| {
                 let s = ty.spec();
                 let text = match ty {
                     HudType::Hero => "잔여",
                     HudType::Title => "승인요청",
                     HudType::Section => "진행률 임박",
+                    HudType::Slot => "T1",
                     HudType::Sub => "정기점검 다음 발화",
                     HudType::Label => "일시정지 월 화",
+                    HudType::Slab => "실행 임박 완료",
                     HudType::Body => "시간이 되었습니다",
                     HudType::Ui => "승인: 12-10 21:04:11",
                     HudType::Caption => "주의: 여러 줄 명령(2줄)",
                     HudType::Note => "비우면 데이터 폴더",
                     HudType::Micro => "cwd: · 타임아웃: 2분",
+                    HudType::Verdict => "TIME UP",
+                    HudType::VerdictSm => "EXEC FAILED",
+                    HudType::Stamp => "MISSED",
                     HudType::Brand => "SEAL-TIMER",
                     HudType::EnLg => "REMAIN",
                     HudType::En => "APPROVAL REQUIRED",
+                    HudType::EnBold => "ALERT · WARNING",
+                    HudType::EnMed => "ACTIVE · GIF",
                     HudType::EnMicro => "NEXT FIRE · CLOSE",
                     HudType::Tick => "0 · 5 · 10 · DUE",
                     HudType::Code => "ping -n 1 example.com",
