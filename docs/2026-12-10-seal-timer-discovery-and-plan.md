@@ -1,13 +1,13 @@
 # seal-timer: Discovery brief + 실행 계획
 
 Date: 2026-12-10 · Mode: build · Status: DONE (2026-12-10 사용자 승인)
-Chaldea: 0.11.1 (portable, `C:\Users\tiny-kereru\.claude\skills`) · 근거: `chal-discover`, `chal-plan`
+Chaldea: 0.11.1 (portable, `%USERPROFILE%\.claude\skills`) · 근거: `chal-discover`, `chal-plan`
 
 ## context_start
 
 - 작업: seal-timer discovery → plan. task/dispatch/run/round: 없음. caller: Claude Code(Opus 5.5) 코디네이터.
-- 관찰: `D:\development\seal-timer` 없음(신규), 작업 컨테이너 비어 있었음. ai-memory MCP 미연결 → 과거 결정 조회 불가, 사용자 답변·현재 도구 상태만 근거.
-- 읽은 근거: `D:\agent-workspace\AGENTS.md`, 컨테이너 `AGENTS.md`(Chaldea 블록 + harness 정책), `chal-plan`/`chal-discover`/`chal-context`/`chal-harness` SKILL.md, `orca --help`(automations 존재), `agy models`, `orca agent installed --json`.
+- 관찰: `seal-timer` 원본 저장소 없음(신규), 작업 컨테이너 비어 있었음. ai-memory MCP 미연결 → 과거 결정 조회 불가, 사용자 답변·현재 도구 상태만 근거.
+- 읽은 근거: 워크스페이스 루트 `AGENTS.md`, 컨테이너 `AGENTS.md`(Chaldea 블록 + harness 정책), `chal-plan`/`chal-discover`/`chal-context`/`chal-harness` SKILL.md, `orca --help`(automations 존재), `agy models`, `orca agent installed --json`.
 - 도구: Rust 1.100 / cargo 1.100, Node 24, Lean 4.36.0 + elan/lake, crates.io: gpui-component 0.13.0, rmcp 3.13.0, interprocess 2.4.11, notify-rust 4.19.0.
 - 권한: 이 문서 단계는 계획만. 구현·git init·커밋은 승인 후.
 
@@ -58,9 +58,9 @@ Chaldea: 0.11.1 (portable, `C:\Users\tiny-kereru\.claude\skills`) · 근거: `ch
 
 | 항목 | 값 |
 |---|---|
-| 원본 | `D:\development\seal-timer` (신규 `git init`, 기본 브랜치 `main`, remote 없음) |
-| worktree | `D:\agent-workspace\workspaces\seal-timer\worktrees\<node>` (브랜치 `seal/<node>`) |
-| 보고·증거 | `D:\agent-workspace\workspaces\seal-timer\reports\<node>\` |
+| 원본 | `<저장소 루트>\seal-timer` (신규 `git init`, 기본 브랜치 `main`, remote 없음) |
+| worktree | `<작업 컨테이너>\worktrees\<node>` (브랜치 `seal/<node>`) |
+| 보고·증거 | `<작업 컨테이너>\reports\<node>\` |
 | 사용자 데이터 | `%USERPROFILE%\.seal-timer\` (테스트는 `SEAL_TIMER_HOME` 환경변수로 임시 폴더) |
 | commit | 각 worktree에서 DoD 통과 후 허용 |
 | 로컬 merge | 독립 리뷰 PASS + 같은 revision 검증 후 원본 `main`에 (워크스페이스 기본 절차) |
@@ -73,8 +73,8 @@ Chaldea: 0.11.1 (portable, `C:\Users\tiny-kereru\.claude\skills`) · 근거: `ch
 ## 3. 노드
 
 ### N0 부트스트랩 — coordinator, worker light
-- 작업: `D:\development\seal-timer` git init, 단일 crate(`seal-timer` bin), `.gitignore`(`target/`), 프로젝트 `AGENTS.md`(공통 계약 `D:\agent-workspace\AGENTS.md` 필독 명시 + 위 경로·DoD·권한, Chaldea/harness 블록 이관), 이 문서를 `docs/`에 커밋. Orca repo 등록 + `orca repo set --repo id:<repoId> --external-worktree-visibility show --json`.
-- DoD: `cargo build` 0; `git -C D:\development\seal-timer log --oneline` 1커밋; `git worktree list --porcelain`와 `worktrees\` 폴더 대조 일치; Orca 목록에 repo 확인.
+- 작업: 원본 저장소에서 `git init`, 단일 crate(`seal-timer` bin), `.gitignore`(`target/`), 프로젝트 `AGENTS.md`(워크스페이스 루트 `AGENTS.md` 필독 명시 + 위 경로·DoD·권한, Chaldea/harness 블록 이관), 이 문서를 `docs/`에 커밋. Orca repo 등록 + `orca repo set --repo id:<repoId> --external-worktree-visibility show --json`.
+- DoD: `cargo build` 0; 원본에서 `git log --oneline` 1커밋; `git worktree list --porcelain`와 `worktrees\` 폴더 대조 일치; Orca 목록에 repo 확인.
 - Lean: not applicable — 스캐폴딩.
 
 ### N1a Lean 명세 + 시나리오 생성 — worker hard (선행: N0)
@@ -163,7 +163,7 @@ N8 BLOCKED · N9 out of scope
 
 결정(사용자 승인 범위: `reports\design\screens-plan.md` S3 절, 2026-12-11 사용자 결정).
 
-16. 디자인 기준 = `D:\agent-workspace\workspaces\seal-timer\design\screens\index.html` sha256 `d523e8c71b8772e3556525fcfc3e07baa6e6fef114074df35cb429989a4eda17`(S1/S1b/S1c 최종 PASS, `reports\design\system-review-r2-verdict.md`). 값·글자·부품 상태·GPUI 대응은 Spec 아트보드 4장(spec-tokens, spec-type, spec-states, spec-gpui)과 Motion 보드가 기준이고, 코드는 `src/ui/hud/`의 `HudTheme`(normal/hot)·`HudType` 17종만 쓴다(리터럴 금지). 기준 파일이 바뀌면 해시를 다시 적고 영향 노드를 재검증한다.
+16. 디자인 기준 = `<작업 컨테이너>\design\screens\index.html` sha256 `d523e8c71b8772e3556525fcfc3e07baa6e6fef114074df35cb429989a4eda17`(S1/S1b/S1c 최종 PASS, `reports\design\system-review-r2-verdict.md`). 값·글자·부품 상태·GPUI 대응은 Spec 아트보드 4장(spec-tokens, spec-type, spec-states, spec-gpui)과 Motion 보드가 기준이고, 코드는 `src/ui/hud/`의 `HudTheme`(normal/hot)·`HudType` 17종만 쓴다(리터럴 금지). 기준 파일이 바뀌면 해시를 다시 적고 영향 노드를 재검증한다.
 17. 폰트: 4종을 바이너리에 번들(`include_bytes!` + `add_fonts`). 한글 2종(Noto Serif KR 700·900, IBM Plex Sans KR 400·500)은 정적 인스턴스 → KS X 1001 한글 2,350자 + ASCII + UI 기호(`·×–—…←→↑↓≤°`) 서브셋, 영문 2종(Archivo Narrow 400·500 = 가변 원본의 정적 인스턴스, 글리프 전부 / JetBrains Mono 400·500 = 릴리스 v2.304 TTF 그대로)은 원본. 서브셋 밖 글자는 OS 폴백. 출처는 google/fonts `0971bed9ebd93c249db44ee5a31ec097da47fe24`와 JetBrains Mono 릴리스 v2.304만, 재현 스크립트 `tools/fonts/build_fonts.py`(원본 sha256 고정, 두 번 실행 결과 동일), 출처·sha256·글리프 수는 `assets/fonts/MANIFEST.txt`, 각 OFL 파일을 함께 둔다. IBM Plex는 OFL Reserved Font Name "Plex"가 있어 서브셋(수정본)은 패밀리 이름을 `Seal Sans KR`로 바꾼다(OFL §3). 고정폭은 합자(`calt`) 끔. 서브셋 도구 fontTools는 저장소 밖 venv에서만 쓴다(PEP 668로 `--user` 설치가 막혀 같은 패키지를 격리 설치).
 18. 노드 분할: **N10a** 기반(폰트 번들, 토큰·글자, 부품 프리미티브, 표시 규칙 순수 함수, `SEAL_TIMER_GALLERY=1` 확인용 갤러리 창; 기존 창 동작 무변경) → **N10b** 메인 창(헤더·목록 행·상세 HUD·이력·완료 보드·접힘 레이아웃·UC-14/15 모션) → **N10c** 대화상자·팝업(추가/편집 폼, 승인·삭제 확인, 승인 결과 안내, 발화·실패 팝업). 세 노드 모두 Lean: not applicable(표시만, 상태 머신·저장소 API 무변경), 공통 DoD + Windows 실제 실행 증거, 승인 경로를 건드리는 N10c는 `chal-security-review` 대상.
 19. (2026-12-11 추가, N10b 구현 규약) 메인 창은 `Main`(헤더·레이아웃·이력)·`RowView`(행별 Entity)·`DetailView`(상세 HUD Entity)·`FinishedView`(완료 보드 Entity)로 분리해 1초 카운트다운과 500ms 막대 깜빡임이 목록 전체나 `Main`을 다시 그리지 않게 한다. 창이 숨김·최소화(`IsIconic`)·비활성(`is_window_active`)이면 0.5초 저장소 재읽기와 모든 모션 타이머를 즉시 해제하고, 다시 보이면 최신 스냅샷을 바로 그린다(지난 애니메이션 재생 없음). 폭 1060px 미만(최소 480×560)에서는 상세를 선택 행 안으로 접고 이력·완료 보드는 목록 자리를 대신 쓰며 "뒤로"/Esc로 돌아온다. 기존 N5 접근성 ID(`add`, `quit`, `approve-{id}`, `edit-{id}`, `history-{id}`, `pause-{id}`, `rm-{id}`)를 상세 버튼에 유지하고 행에 `row-{id}`를 부여한다(gpui AccessKit 노드 생성을 위해 `Role` 지정). N10c 전까지 기존 N5 대화상자·팝업은 `ThemeMode::Dark` 기반 `apply_component_theme`로 가독성만 맞추고 구조·동작은 변경하지 않는다. `SEAL_TIMER_DEBUG_NOTIFY=<파일>` 환경 변수가 있을 때만 활성·숨김 전환 시점의 누적 notify/poll 카운터를 기록한다(미설정 시 I/O 없음).
@@ -274,3 +274,28 @@ N8 BLOCKED · N9 out of scope
   5. **콜드 스타트 자동 실행 E2E:** 앱 미실행·격리 `SEAL_TIMER_HOME`(`SEAL_TIMER_NO_LAUNCH` 미설정)에서 외부 `seal-timer add --cmd` → `--hidden` 자동 실행 후 15초 신선도 창으로 독립 승인 팝업 자동 표시 확인 후 격리 테스트 프로세스만 종료.
   6. **설정 토글 OFF 억제:** `UC-16` 설정 모달의 `auto_approval_popup` 토글 확인(`n14-04-settings-toggle.png`) → OFF 저장 후 추가 외부 `add --cmd` 시 자동 팝업 미표시 검증.
   7. **정적/컴파일 게이트:** `cargo fmt --check`(0), `cargo clippy --locked --all-targets -- -D warnings`(0), `cargo test --locked`(0), `cargo build --release --locked`(0), macOS `#[cfg(target_os = "macos")]` 컴파일 호환, 보호 경로(`AGENTS.md`, `src/cli.rs`, `src/mcp.rs`, `src/instance.rs`, `formal/`) 0 diff.
+
+## N15 알림음 합성 및 설정 미리 듣기 (2026-12-12 추가)
+
+34. (N15a-audio) **알림음 5종**: 외부 음원·샘플·난수·새 의존성 없이 순수 Rust로 44.1 kHz, 16비트 모노 PCM WAV를 합성한다. 주파수 이동을 적분한 위상에 배음과 짧은 금속성 변조음, 대역을 제한한 클릭을 더한다. DC 차단 후 `tanh`로 피크를 제한하고 각 음의 시작 3 ms와 끝 24 ms를 부드럽게 처리한다. 원본 참고 자료·시청용 파일은 저장소에 넣지 않는다.
+
+    | 상황 | `SoundCue` / `kind` | `profile` | 길이(허용 범위) | 구별 기준 |
+    |---|---|---|---|---|
+    | 한 번 | `Countdown` / `countdown` | `eva_countdown_lock` | 460 ms (380–520) | 짧은 첫 음 뒤 높은 확정음 |
+    | 반복 | `Interval` / `interval` | `eva_interval_telemetry` | 320 ms (260–380) | 130 ms 간격의 높은 두 음 |
+    | 알람 | `Alarm` / `alarm` | `eva_alarm_klaxon` | 820 ms (650–950) | 260 ms 간격의 세 음, 마지막 음 상승 |
+    | 명령 실패·결과 유실 | `Failed` / `failed` | `eva_command_fault` | 560 ms (420–620) | 두 번 낮아지는 경고음 |
+    | 외부 명령 승인 요청 | `Approval` / `approval` | `eva_approval_ping` | 290 ms (220–360) | 작고 짧은 단음 |
+
+35. **재생 조건**: 일반 발화는 타이머 종류에 따라 한 번만 재생한다. `Outcome::Failed`·`Lost`는 일반음 대신 실패음, 새 외부 명령이 독립 승인 팝업에 실제로 표시될 때는 요청음을 한 번만 낸다. 대기열 등록·재그리기·수동 승인에는 요청음을 내지 않는다. 세 경우 모두 타이머별 `sound` 우선, 없으면 종류별 기본값을 따른다. 꺼져 있으면 시각 경고가 필수여도 재생하지 않는다. 전용 스레드와 길이 8의 비차단 큐, 종류별 `OnceLock` 캐시를 쓴다. Windows는 `PlaySoundW`, macOS는 임시 파일과 `afplay`, 그 외 플랫폼은 무음이다.
+
+36. **`UC-16` 설정**: 한 번·반복·알람 행 오른쪽과 그 아래 명령 실패·승인 요청 그룹에 각각 `미리 듣기 TEST`를 둔다. 저장 전·소리 끔 상태에서도 사용자가 누른 음만 미리 듣는다. 설정이나 타이머 상태를 바꾸거나 승인·실행하지 않는다. `SEAL_TIMER_SOUND_LOG`를 지정한 경우 `ts_ms=… kind=… profile=… sound=… played=…` 순서를 유지하고 `source=event` 또는 `source=preview`를 덧붙인다. `played`는 재생 큐 접수 여부이며 실제 출력 장치의 성공을 의미하지 않는다.
+
+### N15b-impl 구현·검증 테스트 매트릭스
+
+| 대상 | 검증 기준 |
+|---|---|
+| 합성 | RIFF/WAVE 헤더·길이·형식·위 표의 시간 범위, 반복 합성 동일, 서로 다른 10쌍의 파형 구별. 절댓값 피크 2,000–22,000 및 31,000 미만, 평균 절댓값이 아닌 **부호 있는 평균의 절댓값** 150 미만, 양 끝 표본 0 및 처음·마지막 16표본 절댓값 500 미만. |
+| 라우팅·로그 | 종류 3종, 실패·유실, 승인 대기열 첫 표시·다음 항목·중복 억제, 기본값과 개별 재정의 양방향. 음소거 시 큐 호출 0회와 `sound=false played=false`, 큐 포화 시 UI 대기 없이 `played=false`. |
+| 설정·회귀 | 격리된 Windows GUI에서 저장 전 다섯 버튼의 `source=preview`와 실제 이벤트 로그를 구분한다. 취소 후 설정 불변, 키보드 포커스·스크롤·저장 버튼 접근, 기존 승인 팝업 및 미니 바 동작을 확인한다. |
+| 플랫폼·위생 | Windows 버퍼 정렬·수명, macOS 전 분기와 임시 파일 정리, 타 플랫폼 무음, 포맷·린트·테스트·릴리스 빌드, 저장소 내 미디어·개인 경로·새 의존성 없음. |

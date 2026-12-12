@@ -22,6 +22,7 @@ use seal_timer::settings::{
 use seal_timer::store::{CommandSpec, Store, Timer};
 
 use super::super::model::{self, Done, Kind};
+use super::super::sound::{self, SoundCue};
 use super::fonts::{HudText, HudType};
 use super::logic::{
     AlertSeverity, ApproveSnapshot, ClearDoneCounts, FormErrorField, alert_spec,
@@ -1708,6 +1709,7 @@ pub struct SettingsDialogView {
     auto_approval_focus: FocusHandle,
     sound_focus: [FocusHandle; 3],
     method_focus: [[FocusHandle; 4]; 3],
+    preview_focus: [FocusHandle; 5],
     cancel_focus: FocusHandle,
     save_focus: FocusHandle,
 }
@@ -1748,6 +1750,7 @@ impl SettingsDialogView {
             auto_approval_focus,
             sound_focus,
             method_focus,
+            preview_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             cancel_focus,
             save_focus,
         }
@@ -1762,14 +1765,16 @@ impl SettingsDialogView {
     }
 
     pub fn focus_order(&self) -> Vec<FocusHandle> {
-        let mut out = Vec::with_capacity(21);
+        let mut out = Vec::with_capacity(26);
         out.extend(self.close_focus.iter().cloned());
         out.push(self.reuse_focus.clone());
         out.push(self.auto_approval_focus.clone());
         for k in 0..3 {
             out.push(self.sound_focus[k].clone());
             out.extend(self.method_focus[k].iter().cloned());
+            out.push(self.preview_focus[k].clone());
         }
+        out.extend(self.preview_focus[3..].iter().cloned());
         out.push(self.cancel_focus.clone());
         out.push(self.save_focus.clone());
         out
@@ -1810,13 +1815,25 @@ impl SettingsDialogView {
 impl Render for SettingsDialogView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = HudTheme::normal();
+        let preview = |idx: usize, ko: &str, cue: SoundCue| {
+            div().flex_none().occlude().child(
+                HudButton::new(("settings-preview", idx), "미리 듣기", "TEST")
+                    .small()
+                    .theme(t)
+                    .track_focus(&self.preview_focus[idx])
+                    .accessibility_id(format!("settings-preview-{}", cue.slug()))
+                    .aria_label(format!("{ko} 알림음 미리 듣기"))
+                    .on_click(move |_, _, _| sound::preview(cue)),
+            )
+        };
         let kinds = [
-            (0usize, "한 번", "COUNTDOWN", "countdown"),
-            (1usize, "반복", "INTERVAL", "interval"),
-            (2usize, "알람", "ALARM", "alarm"),
+            (0usize, "한 번", "COUNTDOWN", SoundCue::Countdown),
+            (1usize, "반복", "INTERVAL", SoundCue::Interval),
+            (2usize, "알람", "ALARM", SoundCue::Alarm),
         ];
 
-        let kind_rows = kinds.into_iter().map(|(ki, ko, en, slug)| {
+        let kind_rows = kinds.into_iter().map(|(ki, ko, en, cue)| {
+            let slug = cue.slug();
             let kn = self.kind_ref(ki);
             let sound_on = kn.sound;
             let methods = kn.methods.clone();
@@ -1891,6 +1908,26 @@ impl Render for SettingsDialogView {
                                 .children(method_opts),
                         ),
                 )
+                .child(preview(ki, ko, cue))
+        });
+        let other_cues = [
+            (3, "명령 실패", SoundCue::Failed),
+            (4, "승인 요청", SoundCue::Approval),
+        ]
+        .into_iter()
+        .map(|(idx, ko, cue)| {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(dim::S3))
+                .py(px(dim::S2))
+                .border_1()
+                .border_color(t.line_sub)
+                .rounded(px(dim::RADIUS))
+                .child(div().text_color(t.ink).hud_type(HudType::Label).child(ko))
+                .child(preview(idx, ko, cue))
         });
 
         div()
@@ -2119,9 +2156,13 @@ impl Render for SettingsDialogView {
                                     .text_color(t.ink_soft)
                                     .hud_type(HudType::EnMicro)
                                     .child("NOTIFY BY KIND"),
-                            ),
+                            )
+                            .child(div().flex_1())
+                            .child(div().text_color(t.ink_soft).hud_type(HudType::Note)
+                                .child("소리를 꺼도 미리 들을 수 있습니다.")),
                     )
                     .child(div().flex().flex_col().gap(px(dim::S2)).children(kind_rows))
+                    .child(div().w_full().flex().gap(px(dim::S2)).children(other_cues))
                     .child(
                         div()
                             .pt(px(dim::S1))
