@@ -10,14 +10,7 @@
 use seal_timer::cli::{parse_at, parse_duration};
 
 /// 카운트다운·반복 빠른 선택 프리셋 6종(UC-18).
-pub const DURATION_PRESETS: [(&str, u64); 6] = [
-    ("1분", 60),
-    ("5분", 300),
-    ("10분", 600),
-    ("15분", 900),
-    ("30분", 1800),
-    ("1시간", 3600),
-];
+pub const DURATION_PRESETS: [u64; 6] = [60, 300, 600, 900, 1800, 3600];
 
 /// 카운트다운·반복 시간 피커 드래프트(시 0–23, 분 0–59, 초 0–59).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

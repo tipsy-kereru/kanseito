@@ -1,4 +1,5 @@
 //! GUI(결정 7): 목록·추가/편집·승인·이력·설정·발화 팝업·시스템 트레이 + 앱 스케줄러.
+use crate::ui::hud::i18n as tr;
 mod gallery;
 mod hud;
 mod model;
@@ -33,10 +34,11 @@ pub fn run(hidden: bool, auto_toast: bool) {
             std::process::exit(1);
         }
     };
+    tr::activate(seal_timer::settings::load(&home).settings.language);
     let store = match Store::open(&home) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("저장소 열기 실패: {e}");
+            eprintln!("{}", tr::store_error(e));
             std::process::exit(1);
         }
     };

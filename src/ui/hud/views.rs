@@ -1,6 +1,7 @@
 //! N10b HUD 메인 창 Entity 뷰: 목록 행(`RowView`), 상세 HUD(`DetailView`), 완료 보드(`FinishedView`), 이력(`render_history`).
 //! 상세 HUD와 각 목록 행을 별도 Entity로 분리해 초 단위 갱신이 목록 전체를 다시 그리지 않게 한다(Spec·GPUI, Motion 보드).
 
+use crate::ui::hud::i18n as tr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -8,8 +9,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, FocusHandle, HighlightStyle, Hsla, KeyDownEvent,
-    ObjectFit, Render, Role, SharedString, StyledText, Task, UnderlineStyle, Window, div, img, px,
-    relative,
+    ObjectFit, Render, Role, SharedString, Task, UnderlineStyle, Window, div, img, px, relative,
 };
 use gpui_component::scroll::ScrollableElement;
 use jiff::Zoned;
@@ -20,7 +20,7 @@ use seal_timer::store::{CommandSpec, HistoryEntry, Timer};
 
 use super::super::model::{self, Done};
 use super::debug_notify;
-use super::fonts::{HudText, HudType};
+use super::fonts::{HudText, HudType, mixed, mixed_highlighted};
 use super::logic::{
     BLANK_5M_MS, CHEVRON_STEP_MS, ChipTone, HOT_FLASH_MS, MS_TICK_MS, RowVisualState, TimerDisplay,
     chevron_stage, chevron_ticks, crossed_five_min, finished_board_plan, finished_hhmm,
@@ -60,7 +60,7 @@ pub fn cwd_text(c: &CommandSpec, home: &Path) -> String {
     c.cwd
         .as_deref()
         .map(model::visible)
-        .unwrap_or_else(|| format!("(데이터 폴더) {}", home.display()))
+        .unwrap_or_else(|| tr::data_folder(home.display()))
 }
 
 /// 해당 상태의 사용자 커스텀 GIF 파일이 실제로 존재하는지 확인한다.
@@ -211,13 +211,13 @@ fn render_state_slab(state: RowVisualState, t: &HudTheme) -> Div {
                     .whitespace_nowrap()
                     .child(ko),
             )
-            .child(
+            .children(tr::secondary(|| {
                 div()
                     .text_color(text_en)
                     .hud_type(HudType::EnMed)
                     .whitespace_nowrap()
-                    .child(en),
-            ),
+                    .child(en)
+            })),
     )
     .children(right_strip)
 }
@@ -250,8 +250,8 @@ fn render_row_lamp(state: RowVisualState, hot_blink_off: bool, t: &HudTheme) -> 
 #[allow(dead_code)]
 pub fn status_chip(timer: &Timer, done: Done, t: &HudTheme) -> HudChip {
     let (label, mark): (String, Mark) = match done {
-        Done::Completed => ("완료".into(), Mark::Fill(t.done)),
-        Done::Missed => ("완료(missed)".into(), Mark::Hollow(t.amber)),
+        Done::Completed => (tr::done().into(), Mark::Fill(t.done)),
+        Done::Missed => (tr::done_missed().into(), Mark::Hollow(t.amber)),
         Done::No => {
             let mark = match timer.state.phase {
                 Phase::Pending => Mark::Fill(t.amber),
@@ -270,7 +270,7 @@ pub fn status_chip(timer: &Timer, done: Done, t: &HudTheme) -> HudChip {
 pub(crate) fn visible_mono(text: &str, ty: HudType, t: &HudTheme) -> Div {
     let (vis, ranges) = visible_with_hidden_ranges(text);
     let styled = if ranges.is_empty() {
-        StyledText::new(vis)
+        mixed(vis, ty)
     } else {
         let hi = HighlightStyle {
             color: Some(t.danger),
@@ -285,7 +285,11 @@ pub(crate) fn visible_mono(text: &str, ty: HudType, t: &HudTheme) -> Div {
             }),
             ..Default::default()
         };
-        StyledText::new(vis).with_highlights(ranges.into_iter().map(|r| (r, hi)))
+        mixed_highlighted(
+            vis.into(),
+            ty,
+            ranges.into_iter().map(|r| (r, hi)).collect(),
+        )
     };
     div()
         .w_full()
@@ -398,17 +402,14 @@ fn row_command_block(
                         .min_w_0()
                         .text_color(t.ink)
                         .hud_type(HudType::CodeSm)
-                        .child(format!("cwd: {}", cwd_text(c, store_dir))),
-                )
-                .child(
-                    div()
-                        .text_color(t.ink_soft)
-                        .hud_type(HudType::Micro)
-                        .child(format!(
-                            "타임아웃: {}",
-                            model::fmt_secs(c.timeout_secs.into()).unwrap_or_default()
+                        .child(mixed(
+                            format!("cwd: {}", cwd_text(c, store_dir)),
+                            HudType::CodeSm,
                         )),
                 )
+                .child(div().text_color(t.ink_soft).hud_type(HudType::Micro).child(
+                    tr::timeout_desc(model::fmt_secs(c.timeout_secs.into()).unwrap_or_default()),
+                ))
                 .children(approval_meta),
         )
         .when(tampered, |d| d.child(tamper_line(approved, t)))
@@ -420,7 +421,7 @@ pub fn reuse_command_warning(t: &HudTheme) -> impl IntoElement {
         .id("reuse-command-warning")
         .role(Role::Alert)
         .accessibility_id("reuse-command-warning")
-        .aria_label("명령이 달린 타이머를 다시 시작하면 승인 대기로 돌아갑니다")
+        .aria_label(tr::reuse_aria())
         .w_full()
         .flex()
         .items_stretch()
@@ -443,13 +444,13 @@ pub fn reuse_command_warning(t: &HudTheme) -> impl IntoElement {
                     div()
                         .text_color(t.ink)
                         .hud_type(HudType::Ui)
-                        .child("재사용하면 기존 승인이 풀려 승인 대기로 돌아갑니다. 이 창에서 다시 승인하기 전에는 명령이 실행되지 않습니다."),
+                        .child(tr::reuse_warning()),
                 )
                 .child(
                     div()
                         .text_color(t.ink_soft)
                         .hud_type(HudType::Note)
-                        .child("보안 경계: 재사용과 승인은 GUI 전용(CLI·MCP에 승인·재사용 수단 없음). 이전 실행 이력은 그대로 남습니다."),
+                        .child(tr::security()),
                 ),
         )
 }
@@ -484,20 +485,20 @@ fn action_buttons(
 
     if timer.state.phase == Phase::Pending {
         out.push(mk(
-            HudButton::new(format!("btn-approve-{id}"), "승인…", "REVIEW").go(),
+            HudButton::new(format!("btn-approve-{id}"), tr::review(), "REVIEW").go(),
             &focuses[0],
             format!("approve-{id}"),
             MainAction::Approve(id.to_string()),
         ));
     }
     out.push(mk(
-        HudButton::new(format!("btn-edit-{id}"), "편집…", "EDIT"),
+        HudButton::new(format!("btn-edit-{id}"), tr::edit_menu(), "EDIT"),
         &focuses[1],
         format!("edit-{id}"),
         MainAction::Edit(id.to_string()),
     ));
     out.push(mk(
-        HudButton::new(format!("btn-history-{id}"), "이력", "HISTORY"),
+        HudButton::new(format!("btn-history-{id}"), tr::history(), "HISTORY"),
         &focuses[2],
         format!("history-{id}"),
         MainAction::ToggleHistory(id.to_string()),
@@ -505,9 +506,9 @@ fn action_buttons(
     if timer.state.phase != Phase::Pending && done == Done::No {
         let paused = matches!(timer.state.phase, Phase::Paused(_));
         let btn = if paused {
-            HudButton::new(format!("btn-pause-{id}"), "재개", "RESUME").go()
+            HudButton::new(format!("btn-pause-{id}"), tr::resume(), "RESUME").go()
         } else {
-            HudButton::new(format!("btn-pause-{id}"), "일시정지", "PAUSE")
+            HudButton::new(format!("btn-pause-{id}"), tr::pause(), "PAUSE")
         };
         out.push(mk(
             btn,
@@ -517,14 +518,14 @@ fn action_buttons(
         ));
     }
     out.push(mk(
-        HudButton::new(format!("btn-rm-{id}"), "삭제…", "DELETE").danger(),
+        HudButton::new(format!("btn-rm-{id}"), tr::delete_menu(), "DELETE").danger(),
         &focuses[4],
         format!("rm-{id}"),
         MainAction::Delete(id.to_string()),
     ));
     if done != Done::No && reuse_finished {
         out.push(mk(
-            HudButton::new(format!("btn-reuse-{id}"), "다시 시작", "REUSE").go(),
+            HudButton::new(format!("btn-reuse-{id}"), tr::reuse_button(), "REUSE").go(),
             &focuses[5],
             format!("reuse-{id}"),
             MainAction::Reuse(id.to_string()),
@@ -972,8 +973,8 @@ impl Render for RowView {
 
         // 7세그 카운트다운 / 완료·놓침 시각 표기(5:00 경계 100ms 비움 존중)
         let (seg_val, unit_str): (String, &'static str) = match state {
-            RowVisualState::Done => (finished_hhmm(&self.timer, &now), "완료"),
-            RowVisualState::Missed => (finished_hhmm(&self.timer, &now), "놓침"),
+            RowVisualState::Done => (finished_hhmm(&self.timer, &now), tr::done()),
+            RowVisualState::Missed => (finished_hhmm(&self.timer, &now), tr::missed()),
             _ => (
                 self.display
                     .rem
@@ -1052,14 +1053,14 @@ impl Render for RowView {
                                             div()
                                                 .text_color(t.ink)
                                                 .hud_type(HudType::Section)
-                                                .child("잔여"),
+                                                .child(tr::remain()),
                                         )
-                                        .child(
+                                        .children(tr::secondary(|| {
                                             div()
                                                 .text_color(t.ink_soft)
                                                 .hud_type(HudType::EnMicro)
-                                                .child("REMAIN"),
-                                        ),
+                                                .child("REMAIN")
+                                        })),
                                 )
                                 .when(!self.blank_5m, |d| {
                                     d.child(rem_digits)
@@ -1242,7 +1243,10 @@ impl Render for RowView {
                                                     .truncate()
                                                     .text_color(t.ink)
                                                     .hud_type(HudType::Sub)
-                                                    .child(self.timer.title.clone()),
+                                                    .child(mixed(
+                                                        self.timer.title.clone(),
+                                                        HudType::Sub,
+                                                    )),
                                             )
                                             .when(has_media, |d| d.child(media_badge(&t))),
                                     )
@@ -1745,7 +1749,7 @@ impl Render for DetailView {
                     .pr(px(16.))
                     .text_color(t.ink)
                     .hud_type(HudType::Code)
-                    .child(cwd_text(c, &self.store_dir))
+                    .child(mixed(cwd_text(c, &self.store_dir), HudType::Code))
                     .overflow_y_scrollbar()
                     .into_any_element();
                 let row = |ko: &'static str, en: &'static str, val: AnyElement| {
@@ -1759,12 +1763,12 @@ impl Render for DetailView {
                                 .w(px(72.))
                                 .flex_none()
                                 .child(div().text_color(t.ink_soft).hud_type(HudType::Ui).child(ko))
-                                .child(
+                                .children(tr::secondary(|| {
                                     div()
                                         .text_color(t.ink_soft)
                                         .hud_type(HudType::EnMicro)
-                                        .child(en),
-                                ),
+                                        .child(en)
+                                })),
                         )
                         .child(div().flex_1().min_w_0().child(val))
                 };
@@ -1781,20 +1785,19 @@ impl Render for DetailView {
                                 div()
                                     .text_color(t.ink_soft)
                                     .hud_type(HudType::Ui)
-                                    .child("명령"),
+                                    .child(tr::command()),
                             )
-                            .child(
+                            .children(tr::secondary(|| {
                                 div()
                                     .text_color(t.ink_soft)
                                     .hud_type(HudType::EnMicro)
-                                    .child("COMMAND"),
-                            ),
+                                    .child("COMMAND")
+                            })),
                     )
                     .child(div().flex_1().min_w_0().child(cmd_body));
-                let timeout_str = format!(
-                    "{} ({}초)",
+                let timeout_str = tr::timeout_value(
                     model::fmt_secs(c.timeout_secs.into()).unwrap_or_default(),
-                    c.timeout_secs
+                    c.timeout_secs,
                 );
                 let limit_val: AnyElement = div()
                     .flex()
@@ -1852,8 +1855,8 @@ impl Render for DetailView {
                     .rounded(px(dim::RADIUS))
                     .children(model::command_warning(c).map(|w| warning_line(w, &t).flex_none()))
                     .child(cmd_row)
-                    .child(row("위치", "CWD", cwd_body))
-                    .child(row("제한", "TIMEOUT", limit_val))
+                    .child(row(tr::cwd(), "CWD", cwd_body))
+                    .child(row(tr::limit(), "TIMEOUT", limit_val))
                     .when(tampered, |d| d.child(tamper_line(approved, &t)))
             }
             None => div()
@@ -1874,14 +1877,14 @@ impl Render for DetailView {
                             div()
                                 .text_color(t.ink_soft)
                                 .hud_type(HudType::Ui)
-                                .child("알림"),
+                                .child(tr::notify()),
                         )
-                        .child(
+                        .children(tr::secondary(|| {
                             div()
                                 .text_color(t.ink_soft)
                                 .hud_type(HudType::EnMicro)
-                                .child("NOTIFY"),
-                        ),
+                                .child("NOTIFY")
+                        })),
                 )
                 .child(
                     div()
@@ -1899,10 +1902,10 @@ impl Render for DetailView {
         };
 
         let status_tabs = [
-            ("대기", "PENDING"),
-            ("활성", "ACTIVE"),
-            ("정지", "PAUSED"),
-            ("완료", "DONE"),
+            (tr::pending(), "PENDING"),
+            (tr::active(), "ACTIVE"),
+            (tr::paused(), "PAUSED"),
+            (tr::done(), "DONE"),
         ]
         .into_iter()
         .enumerate()
@@ -2042,7 +2045,7 @@ impl Render for DetailView {
                             .pt(px(1.))
                             .text_color(t.ink)
                             .hud_type(HudType::Section)
-                            .child(if vis_hot { "임박" } else { "진행률" }),
+                            .child(if vis_hot { tr::hot() } else { tr::progress() }),
                     ),
             )
             // 모따기 패널
@@ -2125,13 +2128,9 @@ impl Render for DetailView {
                                                                                     .text_color(
                                                                                         t.ink,
                                                                                     )
-                                                                                    .hud_type(
-                                                                                        HudType::Hero,
-                                                                                    )
-                                                                                    .child("잔여"),
+                                                                                    .hud_type(if tr::lang()==tr::UiLang::Ko {HudType::Hero} else {HudType::Title}).child(tr::remain()),
                                                                             )
-                                                                            .child(
-                                                                                div()
+                                                                            .children(tr::secondary(||div()
                                                                                     .mt(px(
                                                                                         dim::S1,
                                                                                     ))
@@ -2143,8 +2142,7 @@ impl Render for DetailView {
                                                                                     )
                                                                                     .child(
                                                                                         "REMAIN",
-                                                                                    ),
-                                                                            ),
+                                                                                    ))),
                                                                     )
                                                                     .child(
                                                                         div()
@@ -2234,12 +2232,7 @@ impl Render for DetailView {
                                                                                     )
                                                                                     .overflow_hidden(
                                                                                     )
-                                                                                    .child(
-                                                                                        timer
-                                                                                            .title
-                                                                                            .clone(
-                                                                                            ),
-                                                                                    ),
+                                                                                    .child(mixed(timer.title.clone(), HudType::Title)),
                                                                             )
                                                                             .child(
                                                                                 div()
@@ -2292,8 +2285,7 @@ impl Render for DetailView {
                                                                                     )
                                                                                     .child(p_ko),
                                                                             )
-                                                                            .child(
-                                                                                div()
+                                                                            .children(tr::secondary(||div()
                                                                                     .flex_1()
                                                                                     .pt(px(5.))
                                                                                     .text_color(
@@ -2302,12 +2294,8 @@ impl Render for DetailView {
                                                                                     .hud_type(
                                                                                         HudType::EnMicro,
                                                                                     )
-                                                                                    .child(p_en),
-                                                                            )
-                                                                            .child(seg7(
-                                                                                &p_val, 24.0,
-                                                                                t.ink,
-                                                                            )),
+                                                                                    .child(p_en)))
+                                                                            .when(tr::lang()!=tr::UiLang::En || matches!(timer.schedule,seal_timer::schedule::Schedule::Alarm{..}), |d|d.child(seg7(&p_val,24.0,t.ink))),
                                                                     )
                                                                     .child(
                                                                         div()
@@ -2322,10 +2310,9 @@ impl Render for DetailView {
                                                                                     .hud_type(
                                                                                         HudType::Section,
                                                                                     )
-                                                                                    .child("시도"),
+                                                                                    .child(tr::tries()),
                                                                             )
-                                                                            .child(
-                                                                                div()
+                                                                            .children(tr::secondary(||div()
                                                                                     .flex_1()
                                                                                     .pt(px(5.))
                                                                                     .text_color(
@@ -2334,8 +2321,7 @@ impl Render for DetailView {
                                                                                     .hud_type(
                                                                                         HudType::EnMicro,
                                                                                     )
-                                                                                    .child("RETRY"),
-                                                                            )
+                                                                                    .child("RETRY")))
                                                                             .child(seg7(
                                                                                 &timer
                                                                                     .state
@@ -2377,16 +2363,14 @@ impl Render for DetailView {
                                                                             .text_color(t.ink)
                                                                             .hud_type(HudType::Sub)
                                                                             .whitespace_nowrap()
-                                                                            .child("다음 발화"),
+                                                                            .child(tr::next_fire()),
                                                                     )
-                                                                    .child(
-                                                                        div()
+                                                                    .children(tr::secondary(||div()
                                                                             .text_color(t.ink_soft)
                                                                             .hud_type(
                                                                                 HudType::EnMicro,
                                                                             )
-                                                                            .child("NEXT FIRE"),
-                                                                    ),
+                                                                            .child("NEXT FIRE"))),
                                                             )
                                                             .child(seg7(
                                                                 &disp.next_hms,
@@ -2603,13 +2587,13 @@ fn double_summary_chip(
                         .whitespace_nowrap()
                         .child(ko),
                 )
-                .child(
+                .children(tr::secondary(|| {
                     div()
                         .text_color(t.ink_soft)
                         .hud_type(HudType::EnMed)
                         .whitespace_nowrap()
-                        .child(en),
-                ),
+                        .child(en)
+                })),
         )
 }
 
@@ -2647,7 +2631,8 @@ impl Render for FinishedView {
                         .into_any_element()
                 };
                 if plan.show_footer_reuse {
-                    let mut btn = HudButton::new(format!("fin-reuse-{id}"), "다시 시작", "REUSE");
+                    let mut btn =
+                        HudButton::new(format!("fin-reuse-{id}"), tr::reuse_button(), "REUSE");
                     if plan.footer_reuse_primary {
                         btn = btn.go();
                     }
@@ -2659,19 +2644,19 @@ impl Render for FinishedView {
                     ));
                 }
                 out.push(mk(
-                    HudButton::new(format!("fin-history-{id}"), "이력", "HISTORY"),
+                    HudButton::new(format!("fin-history-{id}"), tr::history(), "HISTORY"),
                     &self.btn_focus[2],
                     format!("history-{id}"),
                     MainAction::ToggleHistory(id.clone()),
                 ));
                 out.push(mk(
-                    HudButton::new(format!("fin-edit-{id}"), "편집", "EDIT"),
+                    HudButton::new(format!("fin-edit-{id}"), tr::edit(), "EDIT"),
                     &self.btn_focus[1],
                     format!("edit-{id}"),
                     MainAction::Edit(id.clone()),
                 ));
                 out.push(mk(
-                    HudButton::new(format!("fin-rm-{id}"), "삭제", "DELETE").danger(),
+                    HudButton::new(format!("fin-rm-{id}"), tr::delete(), "DELETE").danger(),
                     &self.btn_focus[4],
                     format!("rm-{id}"),
                     MainAction::Delete(id.clone()),
@@ -2695,16 +2680,16 @@ impl Render for FinishedView {
                 let sched_hhmm = finished_hhmm(tm, &now);
                 let elapsed = missed_elapsed_ko(tm, &now);
                 let reason = if tm.command.is_some() {
-                    "승인 중 회차 지남 APPROVAL LATE"
+                    tr::approval_late()
                 } else {
-                    "앱 꺼짐 APP CLOSED"
+                    tr::app_closed()
                 };
 
                 div()
                     .id(SharedString::from(format!("missed-card-{id}")))
                     .role(Role::Group)
                     .accessibility_id(SharedString::from(format!("missed-card-{id}")))
-                    .aria_label(format!("놓침 {}", tm.title))
+                    .aria_label(tr::missed_aria(&tm.title))
                     .relative()
                     .w_full()
                     .bg(t.ground)
@@ -2764,7 +2749,10 @@ impl Render for FinishedView {
                                                             .truncate()
                                                             .text_color(t.ink)
                                                             .hud_type(HudType::Sub)
-                                                            .child(tm.title.clone()),
+                                                            .child(mixed(
+                                                                tm.title.clone(),
+                                                                HudType::Sub,
+                                                            )),
                                                     ),
                                             )
                                             .child(
@@ -2791,7 +2779,7 @@ impl Render for FinishedView {
                                                         d.child(
                                                             HudButton::new(
                                                                 format!("missed-rerun-{id}"),
-                                                                "다시 실행",
+                                                                tr::rerun(),
                                                                 "RERUN",
                                                             )
                                                             .small()
@@ -2816,7 +2804,7 @@ impl Render for FinishedView {
                                                     .child(
                                                         HudButton::new(
                                                             format!("missed-dismiss-{id}"),
-                                                            "확인",
+                                                            tr::dismiss(),
                                                             "DISMISS",
                                                         )
                                                         .small()
@@ -2852,7 +2840,7 @@ impl Render for FinishedView {
                                                 div()
                                                     .text_color(t.ink_soft)
                                                     .hud_type(HudType::Micro)
-                                                    .child(format!("예약 {sched_hhmm} · {reason}")),
+                                                    .child(tr::scheduled(sched_hhmm, reason)),
                                             )
                                             .child(
                                                 div()
@@ -2883,7 +2871,13 @@ impl Render for FinishedView {
                 let has_media = has_state_gif(&self.have_gif, model::gif_name(tm));
                 let hhmm = finished_hhmm(tm, &now);
                 let (out_ko, out_en) = finished_outcome_pill(tm);
-                let pill_col = if out_en == "NOTIFY" || out_en == "EXIT 0" {
+                let pill_col = if matches!(
+                    tm.state.last,
+                    Some(
+                        seal_timer::model::Outcome::Notified | seal_timer::model::Outcome::Success
+                    )
+                ) || (tm.state.last.is_none() && tm.command.is_none())
+                {
                     t.done
                 } else {
                     t.danger
@@ -2943,7 +2937,7 @@ impl Render for FinishedView {
                                     .truncate()
                                     .text_color(t.ink)
                                     .hud_type(HudType::Ui)
-                                    .child(tm.title.clone()),
+                                    .child(mixed(tm.title.clone(), HudType::Ui)),
                             )
                             .when(has_media, |d| d.child(media_badge(&t))),
                     )
@@ -2969,7 +2963,7 @@ impl Render for FinishedView {
                             .flex()
                             .items_center()
                             .gap(px(4.))
-                            .when(!self.compact, |d| {
+                            .when(!self.compact && tr::lang() != tr::UiLang::En, |d| {
                                 d.child(
                                     div()
                                         .text_color(pill_col)
@@ -2995,9 +2989,9 @@ impl Render for FinishedView {
             .map(|(id, tm, d)| {
                 let hhmm = finished_hhmm(tm, &now);
                 let tail = if *d == Done::Missed {
-                    "놓침"
+                    tr::missed()
                 } else {
-                    "완료"
+                    tr::done()
                 };
                 format!(
                     "{} {} · {} {}",
@@ -3007,7 +3001,7 @@ impl Render for FinishedView {
                     tail
                 )
             })
-            .unwrap_or_else(|| "끝난 단발 타이머·1회 알람 보드.".into());
+            .unwrap_or_else(|| tr::board_hint().into());
 
         let back_cb = self.on_action.clone();
         let clear_cb = self.on_action.clone();
@@ -3039,7 +3033,7 @@ impl Render for FinishedView {
                             .gap(px(dim::S2))
                             .when(self.compact, |d| {
                                 d.child(
-                                    HudButton::new("fin-back", "뒤로", "BACK")
+                                    HudButton::new("fin-back", tr::back(), "BACK")
                                         .small()
                                         .theme(t)
                                         .track_focus(&self.back_focus)
@@ -3059,14 +3053,14 @@ impl Render for FinishedView {
                                         div()
                                             .text_color(t.ink)
                                             .hud_type(HudType::Title)
-                                            .child("끝난 타이머"),
+                                            .child(tr::finished()),
                                     )
-                                    .child(
+                                    .children(tr::secondary(|| {
                                         div()
                                             .text_color(t.ink_soft)
                                             .hud_type(HudType::En)
-                                            .child("FINISHED · ONE-SHOT"),
-                                    ),
+                                            .child("FINISHED · ONE-SHOT")
+                                    })),
                             ),
                     )
                     .child(
@@ -3076,7 +3070,7 @@ impl Render for FinishedView {
                             .gap(px(dim::S2))
                             .child(if plan.show_missed_triage {
                                 double_summary_chip(
-                                    format!("놓침 {miss_n}"),
+                                    tr::missed_count(miss_n),
                                     "MISSED",
                                     t.amber,
                                     t.amber,
@@ -3084,7 +3078,7 @@ impl Render for FinishedView {
                                 )
                             } else {
                                 double_summary_chip(
-                                    "놓침 0".into(),
+                                    tr::clear_chip().into(),
                                     "ALL CLEAR",
                                     t.done,
                                     t.done,
@@ -3092,7 +3086,7 @@ impl Render for FinishedView {
                                 )
                             })
                             .child(double_summary_chip(
-                                format!("완료 {done_n}"),
+                                tr::done_count(done_n),
                                 "DONE",
                                 t.done,
                                 t.done,
@@ -3139,7 +3133,7 @@ impl Render for FinishedView {
                                         .id("missed-all-clear")
                                         .role(Role::Status)
                                         .accessibility_id("missed-all-clear")
-                                        .aria_label("놓침 0 ALL CLEAR")
+                                        .aria_label(tr::clear_aria())
                                         .w_full()
                                         .h(px(28.))
                                         .px(px(10.))
@@ -3154,7 +3148,7 @@ impl Render for FinishedView {
                                                 .text_color(t.done)
                                                 .hud_type(HudType::Caption)
                                                 .whitespace_nowrap()
-                                                .child("놓침 0 · ALL CLEAR"),
+                                                .child(tr::clear_wide()),
                                         )
                                         .child(
                                             div()
@@ -3162,9 +3156,7 @@ impl Render for FinishedView {
                                                 .truncate()
                                                 .text_color(t.ink_soft)
                                                 .hud_type(HudType::Micro)
-                                                .child(
-                                                    "놓친 타이머가 없습니다 — 전체 높이를 완료 기록에 사용합니다",
-                                                ),
+                                                .child(tr::no_missed()),
                                         ),
                                 )
                             })
@@ -3185,20 +3177,20 @@ impl Render for FinishedView {
                                                 div()
                                                     .text_color(t.ink)
                                                     .hud_type(HudType::Label)
-                                                    .child("완료"),
+                                                    .child(tr::done()),
                                             )
                                             .child(
                                                 div()
                                                     .text_color(t.ink_soft)
                                                     .hud_type(HudType::EnMicro)
-                                                    .child("DONE · 최근 순"),
+                                                    .child(tr::newest()),
                                             ),
                                     )
                                     .when(plan.show_clear_done, |d| {
                                         d.child(
                                             HudButton::new(
                                                 "fin-clear-done",
-                                                "완료 비우기",
+                                                tr::clear_done(),
                                                 "CLEAR DONE",
                                             )
                                             .small()
@@ -3206,9 +3198,11 @@ impl Render for FinishedView {
                                             .track_focus(&self.clear_done_focus)
                                             .tab_stop(true)
                                             .accessibility_id("clear-done")
-                                            .on_click(move |_, w, cx| {
-                                                clear_cb(MainAction::RequestClearDone, w, cx);
-                                            }),
+                                            .on_click(
+                                                move |_, w, cx| {
+                                                    clear_cb(MainAction::RequestClearDone, w, cx);
+                                                },
+                                            ),
                                         )
                                     }),
                             )
@@ -3218,7 +3212,7 @@ impl Render for FinishedView {
                                         .py(px(dim::S3))
                                         .text_color(t.ink_soft)
                                         .hud_type(HudType::Note)
-                                        .child("완료된 단발 타이머가 없습니다."),
+                                        .child(tr::no_completed()),
                                 )
                             })
                             .when(!done_rows.is_empty(), |d| {
@@ -3261,7 +3255,7 @@ impl Render for FinishedView {
                                     .truncate()
                                     .text_color(t.ink_soft)
                                     .hud_type(HudType::Note)
-                                    .child(sel_label),
+                                    .child(mixed(sel_label, HudType::Note)),
                             )
                             .child(
                                 div()
@@ -3291,9 +3285,9 @@ pub fn render_history(
 ) -> Div {
     let t = HudTheme::normal();
     let head_btn = if compact {
-        HudButton::new(format!("history-close-{id}"), "뒤로", "BACK")
+        HudButton::new(format!("history-close-{id}"), tr::back(), "BACK")
     } else {
-        HudButton::new(format!("history-close-{id}"), "이력 닫기", "CLOSE")
+        HudButton::new(format!("history-close-{id}"), tr::history_close(), "CLOSE")
     }
     .small()
     .theme(t)
@@ -3314,7 +3308,7 @@ pub fn render_history(
                     .pt(px(dim::S5))
                     .text_color(t.ink_soft)
                     .hud_type(HudType::Note)
-                    .child("이력 없음. 첫 발화 뒤에 여기에 쌓입니다."),
+                    .child(tr::no_history()),
             )
         })
         .children(entries.iter().enumerate().map(|(i, e)| {
@@ -3332,7 +3326,7 @@ pub fn render_history(
                 ("STDERR", e.stderr.as_str(), true),
             ]
             .into_iter()
-            .chain(e.note.as_deref().map(|n| ("메모", n, false)))
+            .chain(e.note.as_deref().map(|n| (tr::note(), n, false)))
             .filter(|(_, s, _)| !s.trim().is_empty())
             .map(|(lbl, s, is_en)| {
                 div()
@@ -3417,19 +3411,19 @@ pub fn render_history(
                             div()
                                 .text_color(t.ink)
                                 .hud_type(HudType::Title)
-                                .child("실행 이력"),
+                                .child(tr::history_title(id.to_ascii_uppercase())),
                         )
-                        .child(
+                        .children(tr::secondary(|| {
                             div()
                                 .text_color(t.ink_soft)
                                 .hud_type(HudType::En)
-                                .child(format!("HISTORY · {}", id.to_ascii_uppercase())),
-                        )
+                                .child(format!("HISTORY · {}", id.to_ascii_uppercase()))
+                        }))
                         .child(
                             div()
                                 .text_color(t.ink)
                                 .hud_type(HudType::Body)
-                                .child(title.to_string()),
+                                .child(mixed(title.to_string(), HudType::Body)),
                         ),
                 )
                 .child(head_btn),

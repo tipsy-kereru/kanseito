@@ -2,6 +2,7 @@
 //! 상태(hover/active/focus/disabled/선택/오류)는 Spec·부품 상태(DS-3) 표 그대로다.
 //! GPUI에는 outline이 없어 focus 테두리는 요소 밖으로 내민 절대 위치 테두리로 그린다.
 
+use crate::ui::hud::i18n as tr;
 use std::rc::Rc;
 
 use gpui::prelude::*;
@@ -12,7 +13,7 @@ use gpui::{
 };
 use gpui_component::scroll::ScrollableElement;
 
-use super::fonts::{HudText, HudType};
+use super::fonts::{HudText, HudType, mixed};
 use super::geom::{self, ChevronSize, Poly};
 use super::logic::{Band, meter_band};
 use super::theme::{HudTheme, RAIL_STOPS, dim, opacity};
@@ -65,6 +66,7 @@ struct Interact {
     accessibility_id: Option<SharedString>,
     aria_label: Option<SharedString>,
     role: Option<Role>,
+    toggled: Option<bool>,
     on_click: Option<ClickFn>,
 }
 
@@ -81,6 +83,7 @@ impl Interact {
             accessibility_id: None,
             aria_label: None,
             role: None,
+            toggled: None,
             on_click: None,
         }
     }
@@ -133,6 +136,13 @@ impl Interact {
         let has_role = self.role.is_some();
         if let Some(r) = self.role {
             s = s.role(r);
+            if let Some(v) = self.toggled {
+                s = s.aria_toggled(if v {
+                    gpui::Toggled::True
+                } else {
+                    gpui::Toggled::False
+                });
+            }
         }
         if let Some(aid) = self.accessibility_id {
             s = s.accessibility_id(aid);
@@ -298,11 +308,13 @@ impl RenderOnce for HudButton {
                 HudType::Sub
             })
             .child(self.ko);
-        let en = div()
-            .text_color(t.ink_soft)
-            .whitespace_nowrap()
-            .hud_type(HudType::EnMicro)
-            .child(self.en);
+        let en = tr::secondary(|| {
+            div()
+                .text_color(t.ink_soft)
+                .whitespace_nowrap()
+                .hud_type(HudType::EnMicro)
+                .child(self.en)
+        });
         let bar_color = match self.kind {
             BtnKind::Plain => None,
             BtnKind::Go => Some(t.done),
@@ -335,9 +347,10 @@ impl RenderOnce for HudButton {
         }
         ia.role = Some(Role::Button);
         let base = base
+            .when(tr::lang() == tr::UiLang::En, |d| d.justify_center())
             .flex_none()
             .child(label)
-            .child(en)
+            .children(en)
             .children(bar_color.map(|c| bar(c, 6.0, bottom, h)));
         ia.apply(base, border, ink, t, 3.0, window)
     }
@@ -460,16 +473,20 @@ impl RenderOnce for HudTab {
             .flex_none()
             .w(px(self.width))
             .h(px(64.))
-            .pt(px(6.))
+            .pt(px(if tr::lang() == tr::UiLang::En {
+                18.
+            } else {
+                6.
+            }))
             .pl(px(10.))
             .text_color(t.ink)
             .child(div().hud_type(HudType::Sub).child(self.ko))
-            .child(
+            .children(tr::secondary(|| {
                 div()
                     .text_color(t.ink_soft)
                     .hud_type(HudType::EnMicro)
-                    .child(self.en),
-            )
+                    .child(self.en)
+            }))
             .when(self.on, |d| d.child(bar(t.ink, 6.0, 5.0, 6.0)));
         let mut ia = self.ia;
         if ia.on_click.is_some() || ia.focus.is_some() {
@@ -1061,6 +1078,7 @@ pub struct HudOption {
     label: SharedString,
     on: bool,
     compact: bool,
+    language: Option<tr::UiLang>,
     theme: HudTheme,
 }
 
@@ -1071,6 +1089,7 @@ impl HudOption {
             label: label.into(),
             on: false,
             compact: false,
+            language: None,
             theme: HudTheme::normal(),
         }
     }
@@ -1081,6 +1100,10 @@ impl HudOption {
     }
 
     /// 설정 알림 방식·시간 피커 모드용 34px 소형 높이.
+    pub fn language(mut self, language: tr::UiLang) -> Self {
+        self.language = Some(language);
+        self
+    }
     pub fn compact(mut self) -> Self {
         self.compact = true;
         self
@@ -1109,14 +1132,26 @@ impl RenderOnce for HudOption {
             .pb(px(dim::S1))
             .text_color(ink)
             .whitespace_nowrap()
-            .hud_type(ty)
+            .hud_type_lang(
+                if self.language == Some(tr::UiLang::En) {
+                    HudType::EnBold
+                } else {
+                    ty
+                },
+                self.language.unwrap_or_else(tr::lang),
+            )
             .child(self.label)
             .when(self.on, |d| d.child(bar(ink, 5.0, 4.0, 4.0)));
         let mut ia = self.ia;
         if ia.aria_label.is_none() {
             ia.aria_label = Some(lbl_aria);
         }
-        ia.role = Some(Role::Button);
+        if self.language.is_some() {
+            ia.role = Some(Role::RadioButton);
+            ia.toggled = Some(self.on);
+        } else {
+            ia.role = Some(Role::Button);
+        }
         ia.apply(base, border, ink, t, 3.0, window)
     }
 }
@@ -1338,13 +1373,13 @@ pub fn mirrored_hazard_band(
                                 .whitespace_nowrap()
                                 .child(plate_ko.to_string()),
                         )
-                        .child(
+                        .children(tr::secondary(|| {
                             div()
                                 .text_color(color)
                                 .hud_type(HudType::EnBold)
                                 .whitespace_nowrap()
-                                .child(plate_en.to_string()),
-                        ),
+                                .child(plate_en.to_string())
+                        })),
                 )
                 .child(hazard(band, period, color).flex_1().h_full()),
         )
@@ -1682,13 +1717,13 @@ impl RenderOnce for HudDialogFrame {
                             .hud_type(HudType::Title)
                             .child(self.title_ko),
                     )
-                    .child(
+                    .children(tr::secondary(|| {
                         div()
                             .mt(px(3.))
                             .text_color(t.ink_soft)
                             .hud_type(HudType::En)
-                            .child(self.title_en),
-                    ),
+                            .child(self.title_en)
+                    })),
             )
             .child(if self.with_hazard {
                 div()
@@ -1839,7 +1874,7 @@ impl RenderOnce for HudNotice {
             .id((self.id.clone(), "close"))
             .role(Role::Button)
             .accessibility_id(self.close_id)
-            .aria_label("알림 닫기")
+            .aria_label(tr::close_notice())
             .flex_none()
             .px(px(4.))
             .py(px(2.))
@@ -1847,7 +1882,7 @@ impl RenderOnce for HudNotice {
             .text_color(t.ink_soft)
             .hover(move |s| s.text_color(t.ink))
             .hud_type(HudType::EnMicro)
-            .child("CLOSE");
+            .child(tr::close());
         if let Some(f) = self.on_close {
             close_btn = close_btn.on_click(move |e, w, cx| f(e, w, cx));
         }
@@ -1888,12 +1923,12 @@ impl RenderOnce for HudNotice {
                                     .hud_type(HudType::Sub)
                                     .child(self.title_ko),
                             )
-                            .child(
+                            .children(tr::secondary(|| {
                                 div()
                                     .text_color(t.ink_soft)
                                     .hud_type(HudType::EnMicro)
-                                    .child(self.title_en),
-                            ),
+                                    .child(self.title_en)
+                            })),
                     )
                     .child(close_btn),
             )
@@ -1901,7 +1936,7 @@ impl RenderOnce for HudNotice {
                 div()
                     .text_color(t.ink)
                     .hud_type(HudType::Ui)
-                    .child(self.body),
+                    .child(mixed(self.body, HudType::Ui)),
             )
             .child(bar_el)
     }

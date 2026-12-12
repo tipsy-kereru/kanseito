@@ -4,6 +4,7 @@
 //! #9: 포커스 상실(`!is_window_active`)로는 멈추지 않으며, 숨김(트레이/`!IsWindowVisible`)·최소화(`IsIconic`)일 때만
 //! 저장소 재읽기와 모션·고빈도 틱을 멈추고 다시 보이면 즉시 갱신한다.
 
+use crate::ui::hud::i18n as tr;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -34,11 +35,11 @@ use seal_timer::store::{HistoryEntry, Store, Timer, Timers};
 use super::hud::debug_notify;
 use super::hud::dialogs::{
     ApprovalActionFn, ApprovalPopupAction, ApprovalPopupItem, ApprovalPopupView, ApproveState,
-    ClearDoneConfirmState, DeleteConfirmState, HudFormView, MISSED_MSG, NoticeData, PopupView,
+    ClearDoneConfirmState, DeleteConfirmState, HudFormView, NoticeData, PopupError, PopupView,
     SettingsDialogView, approve_now, render_approve_dialog, render_clear_done_dialog,
     render_delete_dialog,
 };
-use super::hud::fonts::{HudText, HudType};
+use super::hud::fonts::{HudText, HudType, mixed};
 use super::hud::logic::{
     ALERT_H, ALERT_W, APPROVAL_POPUP_H, APPROVAL_POPUP_TOP_OFFSET, APPROVAL_POPUP_W, BANNER_H,
     BANNER_SLOT_GAP, BANNER_TOP_OFFSET, BANNER_W, BannerSlotTable, COMPACT_HEADER_WIDTH,
@@ -546,22 +547,14 @@ impl SharedApprovalPopup {
                         self.notify_main_reload(cx);
                         if let Some(v) = view_opt {
                             v.update(cx, |v, cx| {
-                                v.set_error_banner(
-                                    "승인 실패 · COMMAND CHANGED (F12)",
-                                    "이 창을 연 뒤 디스크의 명령이 바뀌었습니다. 승인하지 않았으며, 새 명령 전문을 확인한 뒤 다시 승인하세요.",
-                                    cx,
-                                );
+                                v.set_error_banner(PopupError::Changed, cx);
                             });
                         }
                     }
                     Err(e) => {
                         if let Some(v) = view_opt {
                             v.update(cx, |v, cx| {
-                                v.set_error_banner(
-                                    "승인 실패 · APPROVE FAILED",
-                                    format!("승인 실패: {e}"),
-                                    cx,
-                                );
+                                v.set_error_banner(PopupError::Approval(e.to_string()), cx);
                             });
                         }
                     }
@@ -577,11 +570,7 @@ impl SharedApprovalPopup {
                     Err(e) => {
                         if let Some(v) = view_opt {
                             v.update(cx, |v, cx| {
-                                v.set_error_banner(
-                                    "삭제 실패 · DELETE FAILED",
-                                    format!("삭제 실패: {e}"),
-                                    cx,
-                                );
+                                v.set_error_banner(PopupError::Delete(e.to_string()), cx);
                             });
                         }
                     }
@@ -1450,10 +1439,6 @@ impl Main {
             return;
         }
         let loaded = settings::load(self.ctx.store.dir());
-        self.settings = loaded.settings.clone();
-        *self.shared_settings.borrow_mut() = loaded.settings.clone();
-        self.settings_err = loaded.error.clone();
-        self.close_action.set(self.settings.close_action);
         let dlg = cx.new(|cx| SettingsDialogView::new(loaded.settings, loaded.error, window, cx));
         self.modals.push(Modal::Settings(dlg));
         debug_notify::inc_main();
@@ -1472,9 +1457,9 @@ impl Main {
                 if t.command.is_some() {
                     self.push_notice(
                         NoticeData {
-                            title_ko: "승인 대기로 복귀".into(),
+                            title_ko: tr::reapprove().into(),
                             title_en: "RE-APPROVAL".into(),
-                            body: "재사용되었습니다. 명령이 달린 타이머는 이 창에서 다시 승인하기 전에는 실행되지 않습니다.".into(),
+                            body: tr::reused_pending().into(),
                             tone: NoticeTone::Missed,
                         },
                         cx,
@@ -1482,9 +1467,9 @@ impl Main {
                 } else {
                     self.push_notice(
                         NoticeData {
-                            title_ko: "다시 시작됨".into(),
+                            title_ko: tr::reused_active().into(),
                             title_en: "REUSED · ACTIVE".into(),
-                            body: "지금 시각 기준으로 다시 시작했습니다.".into(),
+                            body: tr::restarted().into(),
                             tone: NoticeTone::Success,
                         },
                         cx,
@@ -1494,7 +1479,7 @@ impl Main {
             }
             Err(e) => {
                 self.push_notice(
-                    NoticeData::error("재사용 실패", "REUSE FAILED", e.to_string()),
+                    NoticeData::error(tr::reuse_failed(), "REUSE FAILED", tr::diagnostic(e)),
                     cx,
                 );
             }
@@ -1509,7 +1494,7 @@ impl Main {
         }
         if let Err(e) = self.ctx.store.remove(&id, Timestamp::now()) {
             self.push_notice(
-                NoticeData::error("확인 처리 실패", "DISMISS FAILED", e.to_string()),
+                NoticeData::error(tr::dismiss_failed(), "DISMISS FAILED", tr::diagnostic(e)),
                 cx,
             );
         }
@@ -1552,9 +1537,9 @@ impl Main {
         if removed > 0 {
             self.push_notice(
                 NoticeData {
-                    title_ko: "완료 목록 비움".into(),
+                    title_ko: tr::cleared().into(),
                     title_en: "DONE CLEARED".into(),
-                    body: format!("완료된 단발 타이머 {removed}건을 정리했습니다.").into(),
+                    body: tr::cleared_count(removed).into(),
                     tone: NoticeTone::Success,
                 },
                 cx,
@@ -1659,10 +1644,13 @@ impl Main {
         };
         match r {
             Ok(t) if t.schedule.one_shot() && model::done(&t, &Zoned::now()) == Done::Missed => {
-                self.push_notice(NoticeData::missed("지난 회차", MISSED_MSG), cx);
+                self.push_notice(NoticeData::missed(tr::past(), tr::missed_message()), cx);
             }
             Ok(_) => {}
-            Err(e) => self.push_notice(NoticeData::error("작업 실패", "ERROR", e.to_string()), cx),
+            Err(e) => self.push_notice(
+                NoticeData::error(tr::operation_failed(), "ERROR", tr::diagnostic(e)),
+                cx,
+            ),
         }
         self.reload(cx);
     }
@@ -1681,18 +1669,21 @@ impl Main {
                             format!("EDIT NOTIFY · {}", id.to_ascii_uppercase())
                         };
                         (
-                            "편집",
+                            tr::edit(),
                             sub,
-                            "타이머 편집",
+                            tr::edit_timer(
+                                if has_cmd { "COMMAND" } else { "NOTIFY" },
+                                id.to_ascii_uppercase(),
+                            ),
                             has_cmd,
                             f.cancel_focus().clone(),
                             f.save_focus().clone(),
                         )
                     } else {
                         (
-                            "추가",
+                            tr::add_header(),
                             "ADD TIMER".to_string(),
-                            "타이머 추가",
+                            tr::add_timer().to_owned(),
                             false,
                             f.cancel_focus().clone(),
                             f.save_focus().clone(),
@@ -1701,13 +1692,13 @@ impl Main {
                 };
                 let form_save = form.clone();
                 let actions = vec![
-                    HudButton::new("form-cancel", "취소", "CANCEL")
+                    HudButton::new("form-cancel", tr::cancel(), "CANCEL")
                         .theme(t)
                         .track_focus(&cancel_fh)
                         .accessibility_id("form-cancel")
                         .on_click(cx.listener(|m, _, w, cx| m.close_top_modal(w, cx)))
                         .into_any_element(),
-                    HudButton::new("form-save", "저장", "SAVE")
+                    HudButton::new("form-save", tr::save(), "SAVE")
                         .go()
                         .theme(t)
                         .track_focus(&save_fh)
@@ -1735,9 +1726,9 @@ impl Main {
                                 if outcome.notify_only_kept_approval {
                                     m.push_notice(
                                         NoticeData {
-                                            title_ko: "알림 설정 저장됨".into(),
+                                            title_ko: tr::notify_saved().into(),
                                             title_en: "NOTIFY SAVED · APPROVAL KEPT".into(),
-                                            body: "명령 승인 해시가 유지되어 재승인 없이 알림 설정만 반영했습니다.".into(),
+                                            body: tr::notify_applied().into(),
                                             tone: NoticeTone::Success,
                                         },
                                         cx,
@@ -1750,7 +1741,11 @@ impl Main {
                 ];
                 HudDialogFrame::new(
                     ("form-dialog", idx),
-                    title_ko,
+                    if tr::lang() == tr::UiLang::En {
+                        aria.clone()
+                    } else {
+                        title_ko.to_owned()
+                    },
                     title_en,
                     600.0,
                     form.clone(),
@@ -1788,7 +1783,11 @@ impl Main {
                     cx.listener(move |m, _, w, cx| {
                         if let Err(e) = m.ctx.store.remove(&id_del, Timestamp::now()) {
                             m.push_notice(
-                                NoticeData::error("삭제 실패", "DELETE FAILED", e.to_string()),
+                                NoticeData::error(
+                                    tr::delete_failed(),
+                                    "DELETE FAILED",
+                                    tr::diagnostic(e),
+                                ),
                                 cx,
                             );
                         }
@@ -1817,13 +1816,13 @@ impl Main {
                 };
                 let dlg_save = dlg.clone();
                 let actions = vec![
-                    HudButton::new("settings-cancel", "취소", "CANCEL")
+                    HudButton::new("settings-cancel", tr::cancel(), "CANCEL")
                         .theme(t)
                         .track_focus(&cancel_fh)
                         .accessibility_id("settings-cancel")
                         .on_click(cx.listener(|m, _, w, cx| m.close_top_modal(w, cx)))
                         .into_any_element(),
-                    HudButton::new("settings-save", "저장", "SAVE")
+                    HudButton::new("settings-save", tr::save(), "SAVE")
                         .go()
                         .theme(t)
                         .track_focus(&save_fh)
@@ -1831,6 +1830,21 @@ impl Main {
                         .on_click(cx.listener(move |m, _, w, cx| {
                             let dir = m.ctx.store.dir().to_path_buf();
                             if let Some(saved) = dlg_save.update(cx, |s, cx| s.save(&dir, cx)) {
+                                if tr::lang() != saved.language {
+                                    tr::activate(saved.language);
+                                    gpui_component::Theme::update(cx, |theme| {
+                                        theme.font_family =
+                                            super::hud::fonts::sans(tr::lang()).into()
+                                    });
+                                    m.sync_tray();
+                                    m.notices.clear();
+                                    for modal in &m.modals {
+                                        if let Modal::Form(form) = modal {
+                                            form.update(cx, |v, cx| v.relocalize(w, cx));
+                                        }
+                                    }
+                                    cx.refresh_windows();
+                                }
                                 m.settings = saved.clone();
                                 *m.shared_settings.borrow_mut() = saved;
                                 m.settings_err = None;
@@ -1845,9 +1859,9 @@ impl Main {
                                 m.sync_children(false, cx);
                                 m.push_notice(
                                     NoticeData {
-                                        title_ko: "설정 저장됨".into(),
+                                        title_ko: tr::saved().into(),
                                         title_en: "SETTINGS SAVED".into(),
-                                        body: "변경된 설정을 즉시 적용했습니다.".into(),
+                                        body: tr::applied().into(),
                                         tone: NoticeTone::Success,
                                     },
                                     cx,
@@ -1858,12 +1872,12 @@ impl Main {
                 ];
                 HudDialogFrame::new(
                     ("settings-dialog", idx),
-                    "설정",
+                    tr::settings(),
                     "SETTINGS · CLOSE · REUSE · APPROVAL · NOTIFY",
-                    680.0,
+                    760.0,
                     dlg.clone(),
                 )
-                .aria_label("설정")
+                .aria_label(tr::settings())
                 .actions(actions)
                 .theme(t)
                 .into_any_element()
@@ -1910,16 +1924,16 @@ impl Main {
         let narrow_hdr = self.viewport_w < COMPACT_HEADER_WIDTH;
         let count_text = if self.compact {
             if pending > 0 {
-                format!("{total}개 · 승인 대기 {pending}")
+                tr::short_pending(total, pending)
             } else {
-                format!("{total}개")
+                tr::short_count(total)
             }
         } else if total == 0 {
-            "타이머 0개 · 대기 중".to_string()
+            tr::standby_count().to_string()
         } else if pending > 0 {
-            format!("타이머 {total}개 · 승인 대기 {pending}개")
+            tr::pending_count(total, pending)
         } else {
-            format!("타이머 {total}개")
+            tr::count(total)
         };
         let border = if self.header_hot { t.danger } else { t.ink };
         let pl_px = if cfg!(target_os = "macos") {
@@ -1930,7 +1944,7 @@ impl Main {
         let pr_px = if narrow_hdr { dim::S2 } else { dim::S3 };
 
         let settings_btn: AnyElement = if narrow_hdr {
-            HudIconButton::new("hdr-settings", HudIcon::Tune, "설정")
+            HudIconButton::new("hdr-settings", HudIcon::Tune, tr::settings())
                 .small()
                 .theme(*t)
                 .track_focus(&self.settings_focus)
@@ -1939,7 +1953,7 @@ impl Main {
                 .on_click(cx.listener(|m, _, w, cx| m.open_settings(w, cx)))
                 .into_any_element()
         } else {
-            HudButton::new("hdr-settings", "설정…", "SETTINGS")
+            HudButton::new("hdr-settings", tr::settings_menu(), "SETTINGS")
                 .small()
                 .theme(*t)
                 .track_focus(&self.settings_focus)
@@ -1950,7 +1964,7 @@ impl Main {
         };
 
         let quit_btn: AnyElement = if narrow_hdr {
-            HudIconButton::new("hdr-quit", HudIcon::Power, "종료(앱 끄기)")
+            HudIconButton::new("hdr-quit", HudIcon::Power, tr::quit_app())
                 .small()
                 .theme(*t)
                 .track_focus(&self.quit_focus)
@@ -1964,7 +1978,7 @@ impl Main {
                 }))
                 .into_any_element()
         } else {
-            HudButton::new("hdr-quit", "종료", "QUIT")
+            HudButton::new("hdr-quit", tr::quit(), "QUIT")
                 .small()
                 .theme(*t)
                 .track_focus(&self.quit_focus)
@@ -1980,8 +1994,8 @@ impl Main {
         };
 
         let close_aria = match self.settings.close_action {
-            CloseAction::Tray => "닫기(트레이로 보내기)",
-            CloseAction::Quit => "닫기(앱 종료)",
+            CloseAction::Tray => tr::close_tray(),
+            CloseAction::Quit => tr::close_quit(),
         };
 
         // N13 요구 4: 양 OS 공통, 헤더 창 제어는 오직 2개(`접기` · `닫기`). 최소화·최대화 완전 제거.
@@ -1996,8 +2010,8 @@ impl Main {
                 HudWinCtrlButton::new(
                     "win-collapse",
                     HudIcon::Collapse,
-                    "접기",
-                    "접기 — 상단 미니 바",
+                    tr::fold(),
+                    tr::fold_aria(),
                 )
                 .theme(*t)
                 .track_focus(&self.win_collapse_focus)
@@ -2006,7 +2020,7 @@ impl Main {
                 .on_click(cx.listener(|m, _, w, cx| m.collapse_to_minibar(w, cx))),
             )
             .child(
-                HudWinCtrlButton::new("win-close", HudIcon::Close, "닫기", close_aria)
+                HudWinCtrlButton::new("win-close", HudIcon::Close, tr::close(), close_aria)
                     .theme(*t)
                     .track_focus(&self.win_close_focus)
                     .tab_stop(true)
@@ -2060,7 +2074,7 @@ impl Main {
             )
             .child(
                 div().flex_none().occlude().child(
-                    HudButton::new("hdr-add", "추가…", "ADD")
+                    HudButton::new("hdr-add", tr::add(), "ADD")
                         .small()
                         .go()
                         .theme(*t)
@@ -2110,35 +2124,35 @@ impl Main {
                                 div()
                                     .text_color(t.ink)
                                     .hud_type(HudType::Sub)
-                                    .child("저장소를 읽지 못함"),
+                                    .child(tr::read_failed()),
                             )
-                            .child(
+                            .children(tr::secondary(|| {
                                 div()
                                     .text_color(t.ink_soft)
                                     .hud_type(HudType::EnMicro)
-                                    .child("STORE READ FAILED"),
-                            ),
+                                    .child("STORE READ FAILED")
+                            })),
                     )
                     .child(
                         div()
                             .text_color(t.ink)
                             .hud_type(HudType::Code)
-                            .child(err.to_string()),
+                            .child(mixed(tr::diagnostic(err), HudType::Code)),
                     )
                     .child(
                         div()
                             .text_color(t.ink_soft)
                             .hud_type(HudType::Note)
-                            .child("목록은 마지막으로 읽은 상태입니다. 0.5초마다 다시 읽습니다."),
+                            .child(tr::retry_read()),
                     ),
             )
-            .child(
+            .children(tr::secondary(|| {
                 div()
                     .flex_none()
                     .text_color(t.ink_soft)
                     .hud_type(HudType::EnMicro)
-                    .child("RETRY 0.5S"),
-            )
+                    .child("RETRY 0.5S")
+            }))
     }
 
     fn render_empty(&self, t: &HudTheme, cx: &mut Context<Self>) -> Div {
@@ -2179,15 +2193,15 @@ impl Main {
                                         div()
                                             .text_color(t.ink)
                                             .hud_type(HudType::Hero)
-                                            .child("타이머 없음"),
+                                            .child(tr::empty()),
                                     )
-                                    .child(
+                                    .children(tr::secondary(|| {
                                         div()
                                             .mt(px(dim::S1))
                                             .text_color(t.ink_soft)
                                             .hud_type(HudType::EnLg)
-                                            .child("STANDBY · 0 SLOTS"),
-                                    ),
+                                            .child("STANDBY · 0 SLOTS")
+                                    })),
                             )
                             .child(
                                 div()
@@ -2229,10 +2243,7 @@ impl Main {
                                     .min_w_0()
                                     .text_color(t.ink_soft)
                                     .hud_type(HudType::Note)
-                                    .child(
-                                        "위 \"추가…\"로 카운트다운·반복·알람을 만들거나, 에이전트·터미널에서 CLI로 만드세요. \
-                                         명령이 달린 타이머는 이 창에서 승인해야 실행됩니다. 알림 전용 타이머는 설정된 채널(OS 알림·앱 팝업·배너·테두리 빛)로 바로 발화합니다.",
-                                    ),
+                                    .child(tr::empty_hint()),
                             ),
                     )
                     .child(
@@ -2253,11 +2264,11 @@ impl Main {
                                 div()
                                     .text_color(t.ink)
                                     .hud_type(HudType::Code)
-                                    .child("seal-timer add --title \"물 마시기\" --every 20m"),
+                                    .child(mixed(tr::example_cli(), HudType::Code)),
                             ),
                     )
                     .child(
-                        HudButton::new("empty-add", "추가…", "ADD TIMER")
+                        HudButton::new("empty-add", tr::add(), "ADD TIMER")
                             .go()
                             .theme(*t)
                             .track_focus(&self.empty_add_focus)
@@ -2881,7 +2892,7 @@ pub fn toast(summary: &str, body: &str) {
         .body(body)
         .show();
     if let Err(e) = r {
-        eprintln!("toast 실패: {e}");
+        eprintln!("{}", tr::toast_error(e));
     }
 }
 
@@ -2993,6 +3004,8 @@ pub fn run(
             KeyBinding::new("shift-tab", ModalTabPrev, Some(MODAL_CONTEXT)),
             KeyBinding::new("escape", ModalEscape, Some(MODAL_CONTEXT)),
         ]);
+        let init_settings = settings::load(ctx.store.dir()).settings;
+        tr::activate(init_settings.language);
         super::hud::fonts::register(cx);
         super::hud::apply_component_theme(cx, &HudTheme::normal());
         // Windows 기본(스크롤바 자동 숨김)은 마우스를 올려야 보인다. 승인·명령이 잘렸음을 늘 보이게(N5-R1-01).
@@ -3007,13 +3020,13 @@ pub fn run(
         let (tray_ctrl, mut tray_rx) = match TrayController::new(init_tray_state, &init_tray_tip) {
             Ok((ctrl, rx)) => (Some(ctrl), Some(rx)),
             Err(e) => {
-                eprintln!("시스템 트레이 초기화 실패(트레이 없이 계속): {e}");
+                eprintln!("{}", tr::tray_error(e));
                 (None, None)
             }
         };
         let tray: SharedTray = Rc::new(RefCell::new(tray_ctrl));
         let mini_bar: SharedMiniBar = Rc::new(RefCell::new(None));
-        let init_settings = settings::load(ctx.store.dir()).settings;
+
         let close_action = Rc::new(Cell::new(init_settings.close_action));
         let init_auto_approval = init_settings.auto_approval_popup;
         let shared_settings: SharedSettings = Rc::new(RefCell::new(init_settings));
@@ -3117,7 +3130,7 @@ pub fn run(
             cx.activate(true);
         }
         if auto_toast {
-            toast("seal-timer", "토스트 확인");
+            toast("seal-timer", tr::toast_check());
         }
         let tray_for_notice = tray.clone();
         let notice_ctx = ctx.clone();
@@ -3143,8 +3156,12 @@ pub fn run(
                     }
                     if dispatch.os_toast {
                         let title = n.title.clone();
-                        let body = n.body.clone();
-                        std::thread::spawn(move || toast(&title, &body));
+                        let body = tr::notice_body(&n);
+                        let language = tr::lang();
+                        std::thread::spawn(move || {
+                            tr::activate(language);
+                            toast(&title, body)
+                        });
                     }
                     if dispatch.banner {
                         open_banner(&notice_ctx, n.clone(), &banner_slots, cx);
@@ -3213,7 +3230,7 @@ pub fn run(
         .detach();
         cx.spawn(async move |cx| {
             let Ok(handle) = opening.await else {
-                return eprintln!("창 열기 실패");
+                return eprintln!("{}", tr::window_error());
             };
             let handle_tray = handle;
             if let Some(mut rx) = tray_rx.take() {

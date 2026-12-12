@@ -1,6 +1,7 @@
 //! 확인용 갤러리 창(N10a). `SEAL_TIMER_GALLERY=1`일 때만 열린다. 저장소·스케줄러·단일 인스턴스를 쓰지 않는다.
 //! 시안 Spec·토큰 / Spec·글자 / Spec·부품 상태 아트보드와 나란히 비교하는 화면이다.
 
+use crate::ui::hud::i18n as tr;
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -32,17 +33,22 @@ pub fn requested() -> bool {
     std::env::var_os(ENV).is_some_and(|v| v == "1")
 }
 
-const PAGES: [(&str, &str); 5] = [
-    ("글자", "TYPE · FONTS"),
-    ("토큰", "TOKENS"),
-    ("부품", "STATES"),
-    ("도형", "SHAPES · MOTION"),
-    ("상세", "DETAIL · HOT"),
-];
+fn pages() -> [(&'static str, &'static str); 5] {
+    [
+        (tr::type_fonts(), "TYPE · FONTS"),
+        (tr::tokens(), "TOKENS"),
+        (tr::states(), "STATES"),
+        (tr::shapes(), "SHAPES · MOTION"),
+        (tr::detail_hot(), "DETAIL · HOT"),
+    ]
+}
 
 /// 갤러리만 띄운다(메인 창·트레이·스케줄러 없음).
 pub fn run() {
     gpui_platform::application().run(|cx: &mut App| {
+        if let Ok(dir) = super::home() {
+            tr::activate(seal_timer::settings::load(&dir).settings.language);
+        }
         gpui_component::init(cx);
         hud::fonts::register(cx);
         hud::apply_component_theme(cx, &HudTheme::normal());
@@ -108,7 +114,7 @@ impl Gallery {
         .into_iter()
         .map(|v| mk(v, window, cx))
         .collect();
-        let live_input = cx.new(|cx| InputState::new(window, cx).placeholder("예: 물 마시기"));
+        let live_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr::title_hint()));
         let code_input = mk("ping -n 1 example.com -> != =>", window, cx);
         let textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -220,12 +226,12 @@ fn section(ko: &str, en: &str, t: &HudTheme) -> Div {
         .border_b_2()
         .border_color(t.ink)
         .child(div().hud_type(HudType::Section).child(ko.to_string()))
-        .child(
+        .children(tr::secondary(|| {
             div()
                 .text_color(t.ink_soft)
                 .hud_type(HudType::En)
-                .child(en.to_string()),
-        )
+                .child(en.to_string())
+        }))
 }
 
 fn note(s: impl Into<SharedString>, t: &HudTheme) -> Div {
@@ -257,14 +263,14 @@ fn row(t: &HudTheme) -> Div {
 
 fn state_chips(t: &HudTheme) -> Vec<HudChip> {
     [
-        ("승인 대기", Mark::Fill(t.amber)),
-        ("활성", Mark::Fill(t.ink)),
-        ("실행 중", Mark::Fill(t.ink)),
+        (tr::pending_phase(), Mark::Fill(t.amber)),
+        (tr::active(), Mark::Fill(t.ink)),
+        (tr::running_phase(), Mark::Fill(t.ink)),
         ("재시도 대기(2/3)", Mark::Fill(t.danger)),
-        ("일시정지", Mark::Hollow(t.ink_soft)),
-        ("일시정지(실패)", Mark::Fill(t.danger)),
-        ("완료", Mark::Fill(t.done)),
-        ("완료(missed)", Mark::Hollow(t.amber)),
+        (tr::pause(), Mark::Hollow(t.ink_soft)),
+        (tr::failed_phase(), Mark::Fill(t.danger)),
+        (tr::done(), Mark::Fill(t.done)),
+        (tr::done_missed(), Mark::Hollow(t.amber)),
     ]
     .into_iter()
     .map(|(l, m)| HudChip::new(l, m).theme(*t))
@@ -300,10 +306,10 @@ impl Gallery {
                     .child(div().flex_1().child(s))
             };
         let fonts = div()
-            .child(section("번들 폰트", "BUNDLED FONTS · add_fonts", t))
+            .child(section(tr::fonts(), "BUNDLED FONTS · add_fonts", t))
             .child(note(
                 format!(
-                    "include_bytes! 8개 {} bytes. 한글 2종은 KS X 1001 2,350자 서브셋, 영문 2종은 원본 글리프 전부. IBM Plex Sans KR 서브셋은 OFL §3(RFN \"Plex\") 때문에 패밀리 이름 \"{SANS}\".",
+                    "include_bytes! 16개 {} bytes. 한글 2종은 KS X 1001 2,350자 서브셋, 영문 2종은 원본 글리프 전부. IBM Plex Sans KR 서브셋은 OFL §3(RFN \"Plex\") 때문에 패밀리 이름 \"{SANS}\".",
                     total
                 ),
                 t,
@@ -316,14 +322,14 @@ impl Gallery {
             .child(sample(format!("{NARROW} 400 · ArchivoNarrow-Regular"), NARROW, 400., "REMAIN · APPROVAL REQUIRED · NEXT FIRE", false))
             .child(sample(format!("{MONO} 400 · 합자 끔(calt 0)"), MONO, 400., "ping -n 1 example.com -> != => <= === www", true))
             .child(sample(format!("{MONO} 500 · 합자 끔(calt 0)"), MONO, 500., "ping -n 1 example.com -> != => <= === www", true))
-            .child(section("폴백 아님 근거", "EVIDENCE", t))
+            .child(section(tr::evidence(), "EVIDENCE", t))
             .child(sample(format!("{MONO} 400 · 비교: 합자 켬(기본)"), MONO, 400., "ping -n 1 example.com -> != => <= === www", false))
             .child(sample(format!("{SERIF} 900 · KS X 1001 밖 글자(뷁 똠 햏)"), SERIF, 900., "명조 뷁 똠 햏 명조", false))
             .child(note("위 줄: 서브셋에 없는 뷁·똠·햏만 OS 폴백 고딕으로 그려진다(시스템 Noto Serif KR VF였다면 명조로 그려졌을 것). 번들 서브셋이 선택됐다는 근거.", t))
             .child(sample("비교: Malgun Gothic 700(OS)".into(), "Malgun Gothic", 700., "잔여 승인요청 진행률 임박 · 0123 ABC", false))
             .child(sample("비교: Segoe UI 400(OS)".into(), "Segoe UI", 400., "REMAIN · APPROVAL REQUIRED · NEXT FIRE", false));
         let types = div()
-            .child(section("글자 스타일 24종", "TYPE · HudType", t))
+            .child(section(tr::type_styles(), "TYPE · HudType", t))
             .children(HudType::ALL.into_iter().map(|ty| {
                 let s = ty.spec();
                 let text = match ty {
@@ -418,7 +424,7 @@ impl Gallery {
         };
         let hot = HudTheme::hot();
         div()
-            .child(section("색 · 선 · 면", "COLORS · HudTheme::normal()", t))
+            .child(section(tr::colors(), "COLORS · HudTheme::normal()", t))
             .child(
                 div()
                     .flex()
@@ -426,7 +432,7 @@ impl Gallery {
                     .gap_x(px(dim::S6))
                     .children(colors.into_iter().map(swatch)),
             )
-            .child(section("레일", "RAIL · 2색 그라데이션 4개", t))
+            .child(section(tr::rail(), "RAIL · 2색 그라데이션 4개", t))
             .child(div().w(px(900.)).h(px(28.)).child(rail(t)))
             .child(note(
                 format!("{} · 위치 {:?}", t.rail.map(hex).join(" → "), RAIL_STOPS),
@@ -445,7 +451,7 @@ impl Gallery {
                         "그대로(동작 버튼)",
                     ))),
             )
-            .child(section("치수 · 간격", "RADIUS · BORDER · S1–S6", t))
+            .child(section(tr::dimensions(), "RADIUS · BORDER · S1–S6", t))
             .child(
                 div()
                     .flex()
@@ -491,7 +497,7 @@ impl Gallery {
                             .child(note(format!("bw-thin {}", dim::BW_THIN), t)),
                     ),
             )
-            .child(section("불투명도", "OPACITY", t))
+            .child(section(tr::opacity(), "OPACITY", t))
             .child(
                 div().flex().gap(px(dim::S6)).children(
                     [
@@ -526,12 +532,12 @@ impl Gallery {
         };
         let head = row(&t).border_b_2().border_color(t.ink).children(
             [
-                "부품",
-                "기본",
+                tr::states(),
+                tr::default_state(),
                 "hover",
-                "active(눌림)",
+                tr::pressed(),
                 "focus",
-                "비활성·오류·선택",
+                tr::disabled_states(),
             ]
             .into_iter()
             .enumerate()
@@ -548,41 +554,40 @@ impl Gallery {
         );
         let forces = [Force::None, Force::Hover, Force::Active, Force::Focus];
         let label = |s: &str| cell(130.).child(div().hud_type(HudType::Ui).child(s.to_string()));
-        let btn_row =
-            row(&t)
-                .child(label("버튼"))
-                .children(forces.iter().enumerate().map(|(i, f)| {
-                    cell(w).child(HudButton::new(id("b", i), "편집…", "EDIT").force(*f))
-                }))
-                .child(
-                    last()
-                        .child(HudButton::new("b-dis", "편집…", "EDIT").disabled(true))
-                        .child(note("비활성: 불투명 .45", &t)),
-                );
+        let btn_row = row(&t)
+            .child(label(tr::button()))
+            .children(forces.iter().enumerate().map(|(i, f)| {
+                cell(w).child(HudButton::new(id("b", i), tr::edit_menu(), "EDIT").force(*f))
+            }))
+            .child(
+                last()
+                    .child(HudButton::new("b-dis", tr::edit_menu(), "EDIT").disabled(true))
+                    .child(note("비활성: 불투명 .45", &t)),
+            );
         let go_row = row(&t)
-            .child(label("주·위험 버튼"))
+            .child(label(tr::primary_danger()))
             .child(
                 cell(w)
-                    .child(HudButton::new("go0", "승인", "APPROVE").go())
-                    .child(HudButton::new("dg0", "삭제…", "DELETE").danger()),
+                    .child(HudButton::new("go0", tr::approve(), "APPROVE").go())
+                    .child(HudButton::new("dg0", tr::delete_menu(), "DELETE").danger()),
             )
             .child(
                 cell(w).child(
-                    HudButton::new("go1", "승인", "APPROVE")
+                    HudButton::new("go1", tr::approve(), "APPROVE")
                         .go()
                         .force(Force::Hover),
                 ),
             )
             .child(
                 cell(w).child(
-                    HudButton::new("dg2", "삭제…", "DELETE")
+                    HudButton::new("dg2", tr::delete_menu(), "DELETE")
                         .danger()
                         .force(Force::Active),
                 ),
             )
             .child(
                 cell(w).child(
-                    HudButton::new("go3", "승인", "APPROVE")
+                    HudButton::new("go3", tr::approve(), "APPROVE")
                         .go()
                         .force(Force::Focus),
                 ),
@@ -597,43 +602,43 @@ impl Gallery {
                 ),
             );
         let sm_row = row(&t)
-            .child(label("소형 버튼"))
+            .child(label(tr::small_button()))
             .children(forces.iter().enumerate().map(|(i, f)| {
                 cell(w).child(
-                    HudButton::new(id("s", i), "이력", "HISTORY")
+                    HudButton::new(id("s", i), tr::history(), "HISTORY")
                         .small()
                         .force(*f),
                 )
             }))
             .child(
                 last().child(
-                    HudButton::new("s-dis", "이력", "HISTORY")
+                    HudButton::new("s-dis", tr::history(), "HISTORY")
                         .small()
                         .disabled(true),
                 ),
             );
         let kind_row = row(&t)
-            .child(label("탭(종류 120)"))
+            .child(label(tr::type_tab()))
             .children(forces.iter().enumerate().map(|(i, f)| {
-                cell(w).child(HudTab::kind(id("tk", i), "반복", "INTERVAL").force(*f))
+                cell(w).child(HudTab::kind(id("tk", i), tr::interval(), "INTERVAL").force(*f))
             }))
             .child(
                 last()
-                    .child(HudTab::kind("tk-on", "알람", "ALARM").on(true))
-                    .child(HudTab::kind("tk-dis", "한 번", "COUNTDOWN").disabled(true)),
+                    .child(HudTab::kind("tk-on", tr::alarm(), "ALARM").on(true))
+                    .child(HudTab::kind("tk-dis", tr::countdown(), "COUNTDOWN").disabled(true)),
             );
         let state_row = row(&t)
-            .child(label("탭(상태 84)"))
+            .child(label(tr::state_tab()))
             .children(forces.iter().enumerate().map(|(i, f)| {
-                cell(w).child(HudTab::state(id("ts", i), "대기", "PENDING").force(*f))
+                cell(w).child(HudTab::state(id("ts", i), tr::pending(), "PENDING").force(*f))
             }))
             .child(
                 last()
-                    .child(HudTab::state("ts-on", "활성", "ACTIVE").on(true))
+                    .child(HudTab::state("ts-on", tr::active(), "ACTIVE").on(true))
                     .child(note("선택 = 잉크 바(빨강 아님)", &t)),
             );
         let day_row = row(&t)
-            .child(label("요일 토글"))
+            .child(label(tr::day_toggle()))
             .children(
                 forces
                     .iter()
@@ -643,7 +648,7 @@ impl Gallery {
             .child(
                 last()
                     .child(HudDay::new("d-on", "월").on(true))
-                    .child(HudDay::new("d-dis", "일").disabled(true))
+                    .child(HudDay::new("d-dis", tr::day_names()[6]).disabled(true))
                     .child(note("켜짐 = 잉크 바 · 비활성 .45", &t).w_full()),
             );
         let inp = |i: usize| Input::new(&self.inputs[i]).appearance(false);
@@ -652,10 +657,10 @@ impl Gallery {
                 .focused(self.inputs[i].read(cx).focus_handle(cx).is_focused(window))
         };
         let input_row = row(&t)
-            .child(label("입력"))
+            .child(label(tr::input()))
             .child(cell(w).child(div().w(px(150.)).child(field(0))))
             .child(cell(w).child(div().w(px(150.)).child(field(1).force(Force::Hover))))
-            .child(cell(w).child(note("해당 없음", &t)))
+            .child(cell(w).child(note(tr::not_applicable(), &t)))
             .child(cell(w).child(div().w(px(150.)).child(field(2).force(Force::Focus))))
             .child(
                 last()
@@ -691,7 +696,7 @@ impl Gallery {
                     )
                     .child(note("오류 = 빨강 · 읽기 전용 = 점선 · 비활성 .45", &t).w_full()),
             );
-        let chips = row(&t).child(label("상태 칩")).child(
+        let chips = row(&t).child(label(tr::state_chip())).child(
             div()
                 .flex()
                 .flex_wrap()
@@ -710,7 +715,7 @@ impl Gallery {
         };
         let live = div()
             .child(section(
-                "실제 동작",
+                tr::live(),
                 "LIVE · 마우스 hover/눌림, 클릭하면 포커스",
                 &t,
             ))
@@ -719,13 +724,21 @@ impl Gallery {
                     .flex()
                     .items_start()
                     .gap(px(dim::S3))
-                    .child(focus_btn(0, HudButton::new("live0", "편집…", "EDIT")))
-                    .child(focus_btn(1, HudButton::new("live1", "재개", "RESUME").go()))
+                    .child(focus_btn(
+                        0,
+                        HudButton::new("live0", tr::edit_menu(), "EDIT"),
+                    ))
+                    .child(focus_btn(
+                        1,
+                        HudButton::new("live1", tr::resume(), "RESUME").go(),
+                    ))
                     .child(focus_btn(
                         2,
-                        HudButton::new("live2", "삭제…", "DELETE").danger().small(),
+                        HudButton::new("live2", tr::delete_menu(), "DELETE")
+                            .danger()
+                            .small(),
                     ))
-                    .child(note(format!("클릭 {}회", self.clicks), &t))
+                    .child(note(tr::clicks(self.clicks), &t))
                     .child(
                         div().w(px(260.)).child(
                             HudField::new(
@@ -756,9 +769,9 @@ impl Gallery {
                 ),
             );
         let kinds = [
-            ("한 번", "COUNTDOWN"),
-            ("반복", "INTERVAL"),
-            ("알람", "ALARM"),
+            (tr::countdown(), "COUNTDOWN"),
+            (tr::interval(), "INTERVAL"),
+            (tr::alarm(), "ALARM"),
         ];
         let live_kinds = div()
             .flex()
@@ -775,11 +788,11 @@ impl Gallery {
                         cx.notify();
                     }))
             }));
-        let live_days = div().flex().gap(px(dim::S2)).children(
-            ["월", "화", "수", "목", "금", "토", "일"]
-                .into_iter()
-                .enumerate()
-                .map(|(i, n)| {
+        let live_days =
+            div()
+                .flex()
+                .gap(px(dim::S2))
+                .children(tr::day_names().into_iter().enumerate().map(|(i, n)| {
                     let h = self.day_focus[i].clone();
                     HudDay::new(id("ld", i), n)
                         .on(self.days[i])
@@ -790,8 +803,7 @@ impl Gallery {
                             h.focus(window, cx);
                             cx.notify();
                         }))
-                }),
-        );
+                }));
         let live = live.child(
             div()
                 .flex()
@@ -803,7 +815,7 @@ impl Gallery {
         );
         div()
             .child(section(
-                "부품 상태",
+                tr::component_states(),
                 "COMPONENT STATES · Spec 부품 상태표",
                 &t,
             ))
@@ -962,7 +974,7 @@ impl Gallery {
                         &t,
                     ))
                     .child(
-                        HudButton::new("replay", "다시", "REPLAY")
+                        HudButton::new("replay", tr::replay(), "REPLAY")
                             .small()
                             .on_click(cx.listener(|g, _, _, cx| g.play_chevrons(cx))),
                     ),
@@ -994,7 +1006,7 @@ impl Gallery {
                     )
                     .child(
                         div()
-                            .child(div().hud_type(HudType::Sub).child("저장소를 읽지 못함"))
+                            .child(div().hud_type(HudType::Sub).child(tr::read_failed()))
                             .child(note("STORE READ FAILED 띠(UC-02) 예시", &t)),
                     ),
             )
@@ -1005,17 +1017,17 @@ impl Gallery {
             );
         div()
             .child(section(
-                "7세그",
+                tr::seg7(),
                 "SEG7 · PathBuilder 다각형, 획 10%, 폭 62%",
                 &t,
             ))
             .child(segs)
-            .child(section("남은 시간 표기", "fmt_rem · seg_h (UC-14)", &t))
+            .child(section(tr::remaining(), "fmt_rem · seg_h (UC-14)", &t))
             .child(rem_table)
-            .child(section("진행 막대", "HudMeter · 4색 구간", &t))
+            .child(section(tr::meter(), "HudMeter · 4색 구간", &t))
             .child(meters)
             .child(section(
-                "쉐브론",
+                tr::chevron(),
                 "CHEVRON · 완료 민트 / 실패 빨강 / 놓침 앰버",
                 &t,
             ))
@@ -1034,7 +1046,7 @@ impl Gallery {
                     .child(live),
             )
             .child(section(
-                "사선",
+                tr::hazard(),
                 "HAZARD · 평행사변형 띠 (pattern_slash 안 씀)",
                 &t,
             ))
@@ -1061,13 +1073,13 @@ impl Gallery {
                     .mt(px(dim::S1))
                     .child(
                         div()
-                            .child(div().hud_type(HudType::Hero).child("잔여"))
-                            .child(
+                            .child(div().hud_type(HudType::Hero).child(tr::remain()))
+                            .children(tr::secondary(|| {
                                 div()
                                     .text_color(t.ink_soft)
                                     .hud_type(HudType::EnLg)
-                                    .child("REMAIN"),
-                            ),
+                                    .child("REMAIN")
+                            })),
                     )
                     .child(
                         div()
@@ -1098,7 +1110,7 @@ impl Gallery {
                         .pb(px(10.))
                         .pl(px(dim::S3))
                         .child(div().hud_type(HudType::Sub).child("T1·10MIN"))
-                        .child(div().hud_type(HudType::Title).child("정기점검"))
+                        .child(div().hud_type(HudType::Title).child(tr::example_check()))
                         .child(
                             div()
                                 .text_color(t.ink_soft)
@@ -1116,10 +1128,14 @@ impl Gallery {
         let tabs = div()
             .flex()
             .gap(px(dim::S3))
-            .child(HudTab::state("m-p", "대기", "PENDING").theme(t))
-            .child(HudTab::state("m-a", "활성", "ACTIVE").on(true).theme(t))
-            .child(HudTab::state("m-s", "정지", "PAUSED").theme(t))
-            .child(HudTab::state("m-d", "완료", "DONE").theme(t))
+            .child(HudTab::state("m-p", tr::pending(), "PENDING").theme(t))
+            .child(
+                HudTab::state("m-a", tr::active(), "ACTIVE")
+                    .on(true)
+                    .theme(t),
+            )
+            .child(HudTab::state("m-s", tr::paused(), "PAUSED").theme(t))
+            .child(HudTab::state("m-d", tr::done(), "DONE").theme(t))
             .child(
                 div()
                     .flex_1()
@@ -1132,13 +1148,13 @@ impl Gallery {
                     .border_color(t.ink)
                     .child(
                         div()
-                            .child(div().hud_type(HudType::Sub).child("다음 발화"))
-                            .child(
+                            .child(div().hud_type(HudType::Sub).child(tr::next_fire()))
+                            .children(tr::secondary(|| {
                                 div()
                                     .text_color(t.ink_soft)
                                     .hud_type(HudType::EnMicro)
-                                    .child("NEXT FIRE"),
-                            ),
+                                    .child("NEXT FIRE")
+                            })),
                     )
                     .child(seg7("20:53:24", 20.0, t.ink)),
             );
@@ -1146,10 +1162,14 @@ impl Gallery {
             .flex()
             .justify_end()
             .gap(px(dim::S3))
-            .child(HudButton::new("m-e", "편집…", "EDIT").theme(t))
-            .child(HudButton::new("m-h", "이력", "HISTORY").theme(t))
-            .child(HudButton::new("m-pz", "일시정지", "PAUSE").theme(t))
-            .child(HudButton::new("m-x", "삭제…", "DELETE").danger().theme(t));
+            .child(HudButton::new("m-e", tr::edit_menu(), "EDIT").theme(t))
+            .child(HudButton::new("m-h", tr::history(), "HISTORY").theme(t))
+            .child(HudButton::new("m-pz", tr::pause(), "PAUSE").theme(t))
+            .child(
+                HudButton::new("m-x", tr::delete_menu(), "DELETE")
+                    .danger()
+                    .theme(t),
+            );
         let content = div()
             .absolute()
             .top_0()
@@ -1205,7 +1225,7 @@ impl Gallery {
                             .left(px(12.))
                             .text_color(t.ink)
                             .hud_type(HudType::Section)
-                            .child(if hot { "임박" } else { "진행률" }),
+                            .child(if hot { tr::hot() } else { tr::progress() }),
                     ),
             )
             .child(
@@ -1239,7 +1259,7 @@ impl Gallery {
             (Phase::Paused(PauseReason::User), Some(10), "일시정지"),
         ];
         div()
-            .child(section("상세 HUD", "DETAIL · 레일 + 모따기 패널 + 탭 머리", &t))
+            .child(section(tr::detail_hud(), "DETAIL · 레일 + 모따기 패널 + 탭 머리", &t))
             .child(
                 div()
                     .flex()
@@ -1259,7 +1279,7 @@ impl Gallery {
                         &t,
                     ))
                     .child(
-                        HudButton::new("hot-toggle", "임박 전환", "HOT FLASH")
+                        HudButton::new("hot-toggle", tr::hot_flash(), "HOT FLASH")
                             .small()
                             .go()
                             .on_click(cx.listener(|g, _, _, cx| g.toggle_hot(cx))),
@@ -1276,21 +1296,21 @@ impl Gallery {
                 format!(
                     "왼쪽: 실제 전환(200ms 켜짐-꺼짐-켜짐 1회, 지금 {}). 오른쪽: hot 최종 상태. 동작 버튼은 hot에서도 주황(ink_base).",
                     if !self.hot {
-                        "평소"
+                        tr::normal()
                     } else if self.flash_on {
-                        "켜짐"
+                        tr::on()
                     } else {
-                        "꺼짐"
+                        tr::off()
                     }
                 ),
                 &t,
             ))
-            .child(section("hot 판정", "is_hot · 60초 이하, 재시도 대기 제외", &t))
+            .child(section(tr::hot_test(), "is_hot · 60초 이하, 재시도 대기 제외", &t))
             .child(
                 div().flex().flex_wrap().gap(px(dim::S3)).children(hot_cases.map(|(p, s, l)| {
                     let hot = is_hot(p, s);
                     HudChip::new(
-                        format!("{l} → {}", if hot { "임박" } else { "평소" }),
+                        format!("{l} → {}", if hot { tr::hot() } else { tr::normal() }),
                         if hot { Mark::Fill(t.danger) } else { Mark::Hollow(t.ink_soft) },
                     )
                 })),
@@ -1308,8 +1328,8 @@ impl Render for Gallery {
             3 => self.page_shapes(cx),
             _ => self.page_detail(cx),
         };
-        let tabs = PAGES.iter().enumerate().map(|(i, (ko, en))| {
-            HudTab::kind(id("page", i), *ko, *en)
+        let tabs = pages().into_iter().enumerate().map(|(i, (ko, en))| {
+            HudTab::kind(id("page", i), ko, en)
                 .on(self.page == i)
                 .on_click(cx.listener(move |g, _, _, cx| {
                     g.page = i;

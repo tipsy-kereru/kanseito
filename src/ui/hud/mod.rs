@@ -6,6 +6,7 @@
 pub mod dialogs;
 pub mod fonts;
 pub mod geom;
+pub mod i18n;
 pub mod logic;
 pub mod overlays;
 pub mod parts;
@@ -30,7 +31,7 @@ pub fn apply_component_theme(cx: &mut App, t: &HudTheme) {
     let t = *t;
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, move |th| {
-        th.font_family = fonts::SANS.into();
+        th.font_family = fonts::sans(i18n::lang()).into();
         th.mono_font_family = fonts::MONO.into();
         th.font_size = px(15.);
         th.radius = px(theme::dim::RADIUS);

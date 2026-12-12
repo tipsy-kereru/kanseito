@@ -1,5 +1,6 @@
 //! HUD 표시 규칙(순수 함수). 시안 `window.fmtRem`·`segH`·`meterBand`·`chevronOnce`·`mainSetup`과 같은 값을 낸다.
 
+use crate::ui::hud::i18n as tr;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
@@ -15,8 +16,11 @@ use super::super::sound::SoundCue;
 use super::theme::opacity;
 
 /// 남은 시간 표기 단위(UC-14) 및 실행 중 경과(UC-08).
+#[cfg(test)]
 pub const UNIT_MS: &str = "분 · 초";
+#[cfg(test)]
 pub const UNIT_HM: &str = "시간 · 분";
+#[cfg(test)]
 pub const UNIT_ELAPSED: &str = "경과";
 /// UC-14: 5:00 경계 비움 길이(ms).
 pub const BLANK_5M_MS: u64 = 100;
@@ -36,10 +40,10 @@ pub fn window_live_gate(hidden_start: bool, os_visible: bool, os_minimized: bool
 /// UC-14 / #8: 5분(300초) 이하면 `MM:SS`(두 자리 분, 1초 단위), 넘으면 시:분(분 올림: 5:01–6:00 → 0:06).
 pub fn fmt_rem(secs: u64) -> (String, &'static str) {
     if secs <= 300 {
-        return (format!("{:02}:{:02}", secs / 60, secs % 60), UNIT_MS);
+        return (format!("{:02}:{:02}", secs / 60, secs % 60), tr::ms());
     }
     let m = secs.div_ceil(60);
-    (format!("{}:{:02}", m / 60, m % 60), UNIT_HM)
+    (format!("{}:{:02}", m / 60, m % 60), tr::hm())
 }
 
 /// #8: 밀리초 단위 남은 시간 포맷.
@@ -52,11 +56,11 @@ pub fn fmt_rem_ms(rem_ms: u64) -> (String, Option<u32>, &'static str) {
         return (
             format!("{:02}:{:02}", secs / 60, secs % 60),
             Some(ms),
-            UNIT_MS,
+            tr::ms(),
         );
     }
     let m = rem_ms.div_ceil(60_000);
-    (format!("{}:{:02}", m / 60, m % 60), None, UNIT_HM)
+    (format!("{}:{:02}", m / 60, m % 60), None, tr::hm())
 }
 
 /// 상세 7세그 높이: 숫자 3자리 이하 68, 4자리 56(10시간 이상), 5자리 이상 48(주간 알람 최대 167:59).
@@ -200,13 +204,13 @@ pub fn scale_ticks(period: u64) -> ScaleTicks {
         };
     }
     let (div, unit) = if period < 120 {
-        (1.0, "초")
+        (1.0, tr::second())
     } else if period < 7_200 {
-        (60.0, "분")
+        (60.0, tr::minute())
     } else if period < 172_800 {
-        (3_600.0, "시간")
+        (3_600.0, tr::hour())
     } else {
-        (86_400.0, "일")
+        (86_400.0, tr::day())
     };
     let full = period as f64 / div;
     ScaleTicks {
@@ -248,30 +252,46 @@ pub fn kind_en(t: &Timer) -> &'static str {
     }
 }
 
-/// 상세 우측 첫 번째 쌍(한글, 영문, 7세그 값).
-pub fn period_pair(s: &Schedule) -> (&'static str, &'static str, String) {
+pub fn period_pair(s: &Schedule) -> (String, &'static str, String) {
     match s {
         Schedule::Interval { secs } => {
-            if *secs >= 86_400 && secs.is_multiple_of(86_400) {
-                ("주기", "EVERY DAY", (secs / 86_400).to_string())
-            } else if *secs >= 3_600 && secs.is_multiple_of(3_600) {
-                ("주기", "EVERY HR", (secs / 3_600).to_string())
-            } else if *secs >= 60 && secs.is_multiple_of(60) {
-                ("주기", "EVERY MIN", (secs / 60).to_string())
+            let (n, unit, caption) = if secs.is_multiple_of(86400) {
+                (secs / 86400, "DAY", "EVERY DAY")
+            } else if secs.is_multiple_of(3600) {
+                (secs / 3600, "HR", "EVERY HR")
+            } else if secs.is_multiple_of(60) {
+                (secs / 60, "MIN", "EVERY MIN")
             } else {
-                ("주기", "EVERY SEC", secs.to_string())
-            }
+                (*secs, "SEC", "EVERY SEC")
+            };
+            (tr::period(n, unit), caption, n.to_string())
         }
         Schedule::Countdown { secs } => {
-            if *secs >= 3_600 && secs.is_multiple_of(3_600) {
-                ("기간", "HOURS", (secs / 3_600).to_string())
-            } else if *secs >= 60 && secs.is_multiple_of(60) {
-                ("기간", "MINUTES", (secs / 60).to_string())
+            let (n, unit) = if secs.is_multiple_of(3600) {
+                (secs / 3600, "HOURS")
+            } else if secs.is_multiple_of(60) {
+                (secs / 60, "MINUTES")
             } else {
-                ("기간", "SECONDS", secs.to_string())
-            }
+                (*secs, "SECONDS")
+            };
+            (
+                tr::duration(
+                    n,
+                    if n == 1 {
+                        unit.trim_end_matches('S')
+                    } else {
+                        unit
+                    },
+                ),
+                unit,
+                n.to_string(),
+            )
         }
-        Schedule::Alarm { time, .. } => ("시각", "ALARM", time.strftime("%H:%M").to_string()),
+        Schedule::Alarm { time, .. } => (
+            tr::alarm_time().into(),
+            "ALARM",
+            time.strftime("%H:%M").to_string(),
+        ),
     }
 }
 
@@ -287,10 +307,8 @@ pub fn retries_left(phase: Phase) -> Option<usize> {
 pub fn finished_when(s: &Schedule) -> String {
     match s {
         Schedule::Alarm { time, .. } => time.strftime("%H:%M").to_string(),
-        Schedule::Countdown { secs } => {
-            format!("{} 후", model::fmt_secs(*secs).unwrap_or_default())
-        }
-        Schedule::Interval { secs } => format!("매 {}", model::fmt_secs(*secs).unwrap_or_default()),
+        Schedule::Countdown { secs } => tr::in_duration(model::fmt_secs(*secs).unwrap_or_default()),
+        Schedule::Interval { secs } => tr::every(model::fmt_secs(*secs).unwrap_or_default()),
     }
 }
 
@@ -351,8 +369,8 @@ pub fn timer_display(id: &str, t: &Timer, now: &Zoned) -> TimerDisplay {
 
     if d != Done::No {
         let next = match d {
-            Done::Completed => "완료",
-            Done::Missed => "완료(missed: 실행 없이 지나감)",
+            Done::Completed => tr::done(),
+            Done::Missed => tr::missed_explain(),
             Done::No => "",
         };
         return TimerDisplay {
@@ -417,12 +435,12 @@ pub fn timer_display(id: &str, t: &Timer, now: &Zoned) -> TimerDisplay {
             TimerDisplay {
                 rem: Some(v),
                 rem_ms: None,
-                unit: UNIT_ELAPSED,
+                unit: tr::elapsed(),
                 secs_to_fire,
                 hot,
                 needs_1s: true,
                 next_hms,
-                sub_line: format!("{id} · {sched} · 실행 중 · {elapsed}초째"),
+                sub_line: format!("{id} · {sched} · {}", tr::running_for(elapsed)),
                 status_tab,
                 done: Done::No,
             }
@@ -436,8 +454,8 @@ pub fn timer_display(id: &str, t: &Timer, now: &Zoned) -> TimerDisplay {
                 // N10b-R1-3: 5분 초과는 1분 단위(분 올림)로 표기해 0.5초 폴링마다 행이 매 초 재렌더되지 않게 한다.
                 let next_part = if ms > 300_000 {
                     let mins = ms.div_ceil(60_000);
-                    let dur = model::fmt_secs(mins * 60).unwrap_or_else(|| "곧".into());
-                    format!("다음 발화까지 {dur} ({})", model::local(n, now))
+                    let dur = model::fmt_secs(mins * 60).unwrap_or_else(|| tr::soon().into());
+                    tr::next(dur, model::local(n, now))
                 } else {
                     model::next_text(t, now)
                 };
@@ -462,7 +480,7 @@ pub fn timer_display(id: &str, t: &Timer, now: &Zoned) -> TimerDisplay {
                 hot: false,
                 needs_1s: false,
                 next_hms: "--:--:--".into(),
-                sub_line: format!("{id} · {sched} · 다음 회차 없음"),
+                sub_line: format!("{id} · {sched} · {}", tr::no_next()),
                 status_tab,
                 done: Done::No,
             },
@@ -482,19 +500,19 @@ pub enum ChipTone {
 
 pub fn history_chip(e: &HistoryEntry) -> (&'static str, ChipTone) {
     match (e.kind, e.outcome) {
-        (_, Some(Outcome::Success)) => ("성공", ChipTone::Done),
-        (_, Some(Outcome::Notified)) => ("발화", ChipTone::Done),
-        (_, Some(Outcome::Failed)) => ("실패", ChipTone::Danger),
-        (_, Some(Outcome::TimedOut)) => ("타임아웃", ChipTone::Danger),
-        (_, Some(Outcome::Lost)) => ("유실", ChipTone::Danger),
-        (_, Some(Outcome::SkippedOverlap)) => ("건너뜀(실행 중)", ChipTone::Amber),
-        (_, Some(Outcome::SkippedRetrying)) => ("건너뜀(재시도)", ChipTone::Amber),
-        (HistoryKind::Missed, _) => ("놓침", ChipTone::AmberHollow),
-        (HistoryKind::Demote, _) => ("검증 강등", ChipTone::Danger),
-        (HistoryKind::Recover, _) => ("복구", ChipTone::Danger),
-        (HistoryKind::Fire, None) => ("발화", ChipTone::Ink),
-        (HistoryKind::Run, None) => ("실행", ChipTone::Ink),
-        (HistoryKind::Reuse, _) => ("재사용", ChipTone::Ink),
+        (_, Some(Outcome::Success)) => (tr::success(), ChipTone::Done),
+        (_, Some(Outcome::Notified)) => (tr::fired(), ChipTone::Done),
+        (_, Some(Outcome::Failed)) => (tr::failed(), ChipTone::Danger),
+        (_, Some(Outcome::TimedOut)) => (tr::timeout(), ChipTone::Danger),
+        (_, Some(Outcome::Lost)) => (tr::lost(), ChipTone::Danger),
+        (_, Some(Outcome::SkippedOverlap)) => (tr::skip_overlap(), ChipTone::Amber),
+        (_, Some(Outcome::SkippedRetrying)) => (tr::skip_retry(), ChipTone::Amber),
+        (HistoryKind::Missed, _) => (tr::missed(), ChipTone::AmberHollow),
+        (HistoryKind::Demote, _) => (tr::demoted(), ChipTone::Danger),
+        (HistoryKind::Recover, _) => (tr::recover(), ChipTone::Danger),
+        (HistoryKind::Fire, None) => (tr::fired(), ChipTone::Ink),
+        (HistoryKind::Run, None) => (tr::run(), ChipTone::Ink),
+        (HistoryKind::Reuse, _) => (tr::reuse(), ChipTone::Ink),
     }
 }
 
@@ -577,7 +595,6 @@ impl ApproveSnapshot {
     }
 }
 
-/// UC-03/04: `model::build_add`·`model::build_spec` 오류 문자열을 어느 필드에 붙일지 분류한다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FormErrorField {
     Title,
@@ -585,23 +602,16 @@ pub enum FormErrorField {
     Command,
     Cwd,
     Timeout,
+    NeedsCommand,
     General,
 }
 
-pub fn map_form_error(err: &str) -> FormErrorField {
-    if err.starts_with("제목") {
-        FormErrorField::Title
-    } else if err.starts_with("시간:") || err.starts_with("간격:") || err.starts_with("시각:")
-    {
-        FormErrorField::When
-    } else if err.starts_with("명령") {
-        FormErrorField::Command
-    } else if err.starts_with("작업 폴더:") {
-        FormErrorField::Cwd
-    } else if err.starts_with("타임아웃") {
-        FormErrorField::Timeout
-    } else {
-        FormErrorField::General
+#[derive(Debug)]
+pub struct FormError(pub FormErrorField, pub String);
+
+impl FormError {
+    pub fn store(e: impl std::fmt::Display) -> Self {
+        Self(FormErrorField::General, tr::diagnostic(e))
     }
 }
 
@@ -824,27 +834,31 @@ pub fn edge_glow_opacity(elapsed_ms: u64, reduce_motion: bool) -> f32 {
 /// UC-04/UC-21 폼의 현재 종류 기본값 요약 문구(예: `"반복 기본값: 소리 켬 · OS 알림 + 앱 팝업"`).
 pub fn kind_default_summary(kind: ScheduleKind, kn: &KindNotify) -> String {
     let kind_ko = match kind {
-        ScheduleKind::Countdown => "한 번",
-        ScheduleKind::Interval => "반복",
-        ScheduleKind::Alarm => "알람",
+        ScheduleKind::Countdown => tr::countdown(),
+        ScheduleKind::Interval => tr::interval(),
+        ScheduleKind::Alarm => tr::alarm(),
     };
-    let sound_ko = if kn.sound { "소리 켬" } else { "소리 끔" };
+    let sound_ko = if kn.sound {
+        tr::sound_on()
+    } else {
+        tr::sound_off()
+    };
     let methods: Vec<&'static str> = [
-        (NotifyMethod::Banner, "상단 배너"),
-        (NotifyMethod::EdgeGlow, "테두리 빛"),
-        (NotifyMethod::OsToast, "OS 알림"),
-        (NotifyMethod::AppPopup, "앱 팝업"),
+        (NotifyMethod::Banner, tr::banner()),
+        (NotifyMethod::EdgeGlow, tr::edge()),
+        (NotifyMethod::OsToast, tr::os()),
+        (NotifyMethod::AppPopup, tr::popup()),
     ]
     .into_iter()
     .filter(|(m, _)| kn.methods.contains(m))
     .map(|(_, l)| l)
     .collect();
     let methods_ko = if methods.is_empty() {
-        "알림 방식 없음".to_string()
+        tr::no_channels().to_string()
     } else {
         methods.join(" + ")
     };
-    format!("{kind_ko} 기본값: {sound_ko} · {methods_ko}")
+    tr::defaults(kind_ko, sound_ko, methods_ko)
 }
 
 // ───── N13 계기판 덱 9상태 · 동적 알림 문구 · 완료/놓침 보드 · 경보 팝업 · 미니 바 ─────
@@ -888,18 +902,24 @@ pub fn row_visual_state(timer: &Timer, disp: &TimerDisplay, now: &Zoned) -> RowV
 }
 
 /// N13 상태 슬랩 문구 `(한글, 영문 코드)`.
-pub fn row_slab_labels(state: RowVisualState) -> (&'static str, String) {
+pub fn row_slab_labels(state: RowVisualState) -> (String, String) {
     match state {
-        RowVisualState::Active => ("실행", "ACTIVE".into()),
-        RowVisualState::Running => ("구동", "RUNNING".into()),
-        RowVisualState::Hot => ("임박", "HOT".into()),
-        RowVisualState::Retrying(n) => ("재시도", format!("RETRY {n}/{MAX_RETRIES}")),
-        RowVisualState::Failed => ("실패", format!("FAILED {MAX_RETRIES}/{MAX_RETRIES}")),
-        RowVisualState::Paused => ("정지", "PAUSED".into()),
-        RowVisualState::Awaiting => ("승인대기", "AWAITING".into()),
-        RowVisualState::Suspect => ("변조의심", "SUSPECT".into()),
-        RowVisualState::Done => ("완료", "DONE".into()),
-        RowVisualState::Missed => ("놓침", "MISSED".into()),
+        RowVisualState::Active => (tr::active_slab().into(), "ACTIVE".into()),
+        RowVisualState::Running => (tr::running().into(), "RUNNING".into()),
+        RowVisualState::Hot => (tr::hot().into(), "HOT".into()),
+        RowVisualState::Retrying(n) => (
+            tr::retry_slab(n, MAX_RETRIES),
+            format!("RETRY {n}/{MAX_RETRIES}"),
+        ),
+        RowVisualState::Failed => (
+            tr::failed_slab(MAX_RETRIES),
+            format!("FAILED {MAX_RETRIES}/{MAX_RETRIES}"),
+        ),
+        RowVisualState::Paused => (tr::paused().into(), "PAUSED".into()),
+        RowVisualState::Awaiting => (tr::awaiting().into(), "AWAITING".into()),
+        RowVisualState::Suspect => (tr::suspect().into(), "SUSPECT".into()),
+        RowVisualState::Done => (tr::done().into(), "DONE".into()),
+        RowVisualState::Missed => (tr::missed().into(), "MISSED".into()),
     }
 }
 
@@ -913,33 +933,33 @@ pub fn row_meta_summary(
     let sched = model::describe(&timer.schedule);
     let kind_part = if timer.command.is_some() {
         match state {
-            RowVisualState::Awaiting => "승인 전에는 실행되지 않음".to_string(),
-            RowVisualState::Failed => "재시도 소진 · 일시정지".to_string(),
+            RowVisualState::Awaiting => tr::blocked().to_string(),
+            RowVisualState::Failed => tr::exhausted_hint().to_string(),
             RowVisualState::Retrying(n) => {
                 let left = MAX_RETRIES.saturating_sub(n);
-                format!("재시도 대기 · 여유 {left}/{MAX_RETRIES}")
+                tr::retry_left(left, MAX_RETRIES)
             }
-            RowVisualState::Suspect => "승인 시각 없음 · 변조 의심".to_string(),
-            RowVisualState::Running => "승인된 명령 · 실행 중".to_string(),
-            _ => "승인된 명령".to_string(),
+            RowVisualState::Suspect => tr::no_approval_time().to_string(),
+            RowVisualState::Running => tr::approved_running().to_string(),
+            _ => tr::approved_command().to_string(),
         }
     } else {
         match state {
-            RowVisualState::Hot => "1분 미만 · 알림 전용".to_string(),
-            RowVisualState::Paused => "일시정지 중".to_string(),
+            RowVisualState::Hot => tr::under_minute().to_string(),
+            RowVisualState::Paused => tr::paused_hint().to_string(),
             RowVisualState::Done => {
                 if has_media {
-                    "완료 · 알림 + GIF 첨부".to_string()
+                    tr::done_gif().to_string()
                 } else {
-                    "완료 · 알림 전용".to_string()
+                    tr::done_only().to_string()
                 }
             }
-            RowVisualState::Missed => format!("놓침 · {}", missed_elapsed_ko(timer, now)),
+            RowVisualState::Missed => tr::missed_reason(missed_elapsed_ko(timer, now)),
             _ => {
                 if has_media {
-                    "알림 전용 · GIF 첨부".to_string()
+                    tr::notify_gif().to_string()
                 } else {
-                    "알림 전용 · 실행 중".to_string()
+                    tr::notify_running().to_string()
                 }
             }
         }
@@ -957,27 +977,32 @@ pub fn notify_only_detail_summary(
 ) -> String {
     let eff = settings.notify_for_kind(schedule_kind, notify_override);
     if eff.methods.is_empty() && !eff.sound {
-        return "알림 전용(명령 없음) · 알림 꺼짐 (무음)".into();
+        return tr::notify_off().into();
     }
     let methods: Vec<&'static str> = [
-        (NotifyMethod::OsToast, "OS 알림"),
-        (NotifyMethod::AppPopup, "앱 팝업"),
-        (NotifyMethod::Banner, "상단 배너"),
-        (NotifyMethod::EdgeGlow, "테두리 빛"),
+        (NotifyMethod::OsToast, tr::os()),
+        (NotifyMethod::AppPopup, tr::popup()),
+        (NotifyMethod::Banner, tr::banner()),
+        (NotifyMethod::EdgeGlow, tr::edge()),
     ]
     .into_iter()
     .filter(|(m, _)| eff.methods.contains(m))
     .map(|(_, l)| l)
     .collect();
     let methods_ko = if methods.is_empty() {
-        "알림 방식 없음".to_string()
+        tr::no_channels().to_string()
     } else {
         methods.join(" · ")
     };
-    let sound_ko = if eff.sound { "소리 켬" } else { "무음" };
-    let mut out = format!("알림 전용(명령 없음) · 발화 시 {methods_ko} ({sound_ko})으로 알립니다.");
+    let sound_ko = if eff.sound {
+        tr::sound_on()
+    } else {
+        tr::muted()
+    };
+    let mut out = tr::notify_methods(methods_ko, sound_ko);
     if has_custom_gif && eff.methods.contains(&NotifyMethod::AppPopup) {
-        out.push_str(" · 테마 GIF 첨부됨");
+        out.push_str(" · ");
+        out.push_str(tr::theme_gif());
     }
     out
 }
@@ -1080,13 +1105,13 @@ pub fn finished_hhmm(t: &Timer, now: &Zoned) -> String {
 /// 완료/놓침 행의 결과 칩 `(한글, 영문)`.
 pub fn finished_outcome_pill(t: &Timer) -> (&'static str, &'static str) {
     match t.state.last {
-        Some(Outcome::Notified) => ("알림", "NOTIFY"),
-        Some(Outcome::Success) => ("종료", "EXIT 0"),
-        Some(Outcome::Failed) => ("실패", "FAILED"),
-        Some(Outcome::TimedOut) => ("초과", "TIMEOUT"),
-        Some(Outcome::Lost) => ("유실", "LOST"),
-        _ if t.command.is_some() => ("명령", "CMD"),
-        _ => ("알림", "NOTIFY"),
+        Some(Outcome::Notified) => (tr::notify(), "NOTIFY"),
+        Some(Outcome::Success) => (tr::exit_zero(), "EXIT 0"),
+        Some(Outcome::Failed) => (tr::failed(), "FAILED"),
+        Some(Outcome::TimedOut) => (tr::timeout_short(), "TIMEOUT"),
+        Some(Outcome::Lost) => (tr::lost(), "LOST"),
+        _ if t.command.is_some() => (tr::cmd(), "CMD"),
+        _ => (tr::notify(), "NOTIFY"),
     }
 }
 
@@ -1100,17 +1125,17 @@ pub fn missed_elapsed_ko(t: &Timer, now: &Zoned) -> String {
     });
     let elapsed = now.timestamp().duration_since(due_ts).as_secs().max(0) as u64;
     if elapsed < 60 {
-        "방금 놓침".into()
+        tr::just_missed().into()
     } else {
         let mins = elapsed / 60;
         let hours = mins / 60;
         let rem_m = mins % 60;
         if hours > 0 && rem_m > 0 {
-            format!("{hours}시간 {rem_m}분 전에 놓침")
+            tr::missed_hm(hours, rem_m)
         } else if hours > 0 {
-            format!("{hours}시간 전에 놓침")
+            tr::missed_h(hours)
         } else {
-            format!("{rem_m}분 전에 놓침")
+            tr::missed_m(rem_m)
         }
     }
 }
@@ -1141,9 +1166,9 @@ pub fn alert_spec(notice: &Notice, has_media: bool) -> AlertSpec {
     match notice.kind {
         NoticeKind::Failed if notice.body == scheduler::LOST_BODY => AlertSpec {
             severity: AlertSeverity::Lost,
-            plate_ko: "주의",
+            plate_ko: tr::caution(),
             plate_en: "CAUTION",
-            sub_ko_en: "앱이 꺼져 있던 동안 WHILE APP CLOSED",
+            sub_ko_en: tr::while_closed(),
             verdict: "MISSED EVENT",
             gif_name: "failed",
             blinks_plate: false,
@@ -1151,9 +1176,9 @@ pub fn alert_spec(notice: &Notice, has_media: bool) -> AlertSpec {
         },
         NoticeKind::Missed => AlertSpec {
             severity: AlertSeverity::Lost,
-            plate_ko: "주의",
+            plate_ko: tr::caution(),
             plate_en: "CAUTION",
-            sub_ko_en: "승인·재개 전 회차 지남 MISSED SCHEDULE",
+            sub_ko_en: tr::before_approval(),
             verdict: "MISSED EVENT",
             gif_name: "failed",
             blinks_plate: false,
@@ -1161,9 +1186,9 @@ pub fn alert_spec(notice: &Notice, has_media: bool) -> AlertSpec {
         },
         NoticeKind::Failed => AlertSpec {
             severity: AlertSeverity::Failed,
-            plate_ko: "경고",
+            plate_ko: tr::warning_plate(),
             plate_en: "WARNING",
-            sub_ko_en: "재시도 모두 소진 RETRY EXHAUSTED",
+            sub_ko_en: tr::exhausted(),
             verdict: "EXEC FAILED",
             gif_name: "failed",
             blinks_plate: true,
@@ -1171,9 +1196,9 @@ pub fn alert_spec(notice: &Notice, has_media: bool) -> AlertSpec {
         },
         NoticeKind::Fired => AlertSpec {
             severity: AlertSeverity::Fired,
-            plate_ko: "경보",
+            plate_ko: tr::alert(),
             plate_en: "ALERT",
-            sub_ko_en: "예약 시각 도달 SCHEDULE REACHED",
+            sub_ko_en: tr::reached(),
             verdict: "TIME UP",
             gif_name: "fired",
             blinks_plate: false,
@@ -1215,7 +1240,7 @@ pub const MINIBAR_PILLS: usize = 16;
 pub fn minibar_slot_tag(id: &str, s: &Schedule) -> String {
     let up = id.to_ascii_uppercase();
     let tail = match s {
-        Schedule::Countdown { .. } => "1회".to_string(),
+        Schedule::Countdown { .. } => tr::once().to_string(),
         Schedule::Interval { secs } => {
             if *secs >= 86_400 && secs.is_multiple_of(86_400) {
                 format!("{}D", secs / 86_400)
@@ -1293,7 +1318,7 @@ pub fn minibar_snapshot(timers: &Timers, now: &Zoned) -> MiniBarSnapshot {
         None => MiniBarSnapshot {
             id: None,
             slot_tag: "STANDBY".into(),
-            title: "대기 중 · 활성 타이머 없음".into(),
+            title: tr::standby().into(),
             rem_text: "--:--".into(),
             other_active: 0,
             is_hot: false,
@@ -1959,7 +1984,7 @@ mod tests {
         );
         assert_eq!(
             period_pair(&Schedule::Interval { secs: 600 }),
-            ("주기", "EVERY MIN", "10".into())
+            ("주기".into(), "EVERY MIN", "10".into())
         );
     }
 
@@ -2070,65 +2095,52 @@ mod tests {
 
         let mut e_title = base(Kind::Interval);
         e_title.title = "  ";
-        assert_eq!(
-            map_form_error(&build_add(&e_title).unwrap_err()),
-            FormErrorField::Title
-        );
+        assert_eq!(build_add(&e_title).unwrap_err().0, FormErrorField::Title);
 
         let mut e_ctrl = base(Kind::Interval);
         e_ctrl.title = "bad\x07title";
-        assert_eq!(
-            map_form_error(&build_add(&e_ctrl).unwrap_err()),
-            FormErrorField::Title
-        );
+        assert_eq!(build_add(&e_ctrl).unwrap_err().0, FormErrorField::Title);
 
         let mut e_cd = base(Kind::Countdown);
         e_cd.when = "0s";
-        assert_eq!(
-            map_form_error(&build_add(&e_cd).unwrap_err()),
-            FormErrorField::When
-        );
+        assert_eq!(build_add(&e_cd).unwrap_err().0, FormErrorField::When);
 
         let mut e_iv = base(Kind::Interval);
         e_iv.when = "nope";
-        assert_eq!(
-            map_form_error(&build_add(&e_iv).unwrap_err()),
-            FormErrorField::When
-        );
+        assert_eq!(build_add(&e_iv).unwrap_err().0, FormErrorField::When);
 
         let mut e_al = base(Kind::Alarm);
         e_al.when = "7시반";
-        assert_eq!(
-            map_form_error(&build_add(&e_al).unwrap_err()),
-            FormErrorField::When
-        );
+        assert_eq!(build_add(&e_al).unwrap_err().0, FormErrorField::When);
 
         assert_eq!(
-            map_form_error(&build_spec("  ", "", "", 60).unwrap_err()),
+            build_spec("  ", "", "", 60).unwrap_err().0,
             FormErrorField::Command
         );
         assert_eq!(
-            map_form_error(&build_spec(&"x".repeat(8001), "", "", 60).unwrap_err()),
+            build_spec(&"x".repeat(8001), "", "", 60).unwrap_err().0,
             FormErrorField::Command
         );
         assert_eq!(
-            map_form_error(&build_spec("echo", "Z:/없는/경로/n10c", "", 60).unwrap_err()),
+            build_spec("echo", "Z:/없는/경로/n10c", "", 60)
+                .unwrap_err()
+                .0,
             FormErrorField::Cwd
         );
         assert_eq!(
-            map_form_error(&build_spec("echo", "", "11m", 60).unwrap_err()),
+            build_spec("echo", "", "11m", 60).unwrap_err().0,
             FormErrorField::Timeout
         );
         assert_eq!(
-            map_form_error(&build_spec("echo", "", "abc", 60).unwrap_err()),
+            build_spec("echo", "", "abc", 60).unwrap_err().0,
             FormErrorField::Timeout
         );
 
         let mut e_no_cmd = base(Kind::Countdown);
         e_no_cmd.timeout = "30s";
         assert_eq!(
-            map_form_error(&build_add(&e_no_cmd).unwrap_err()),
-            FormErrorField::General
+            build_add(&e_no_cmd).unwrap_err().0,
+            FormErrorField::NeedsCommand
         );
     }
 
@@ -3227,5 +3239,133 @@ mod tests {
         // Finally advancing (t1, h1_new) empties the queue.
         assert_eq!(tr.advance_if_active("t1", &h1_new), None);
         assert_eq!(tr.queue_len(), 0);
+    }
+
+    #[test]
+    fn localized_clock_outcomes_and_notices_keep_their_identity() {
+        let now = Zoned::now();
+        let mut timer = Timer {
+            title: "한국어 日本語 中文 EN".into(),
+            schedule: Schedule::Countdown { secs: 60 },
+            command: None,
+            state: seal_timer::model::TimerState::new(None),
+            created_at: now.timestamp(),
+            last_due: None,
+            retry_at: None,
+            approved_at: None,
+            notify: Default::default(),
+        };
+        for (language, _, _) in tr::LANGUAGES {
+            tr::activate(language);
+            let i = language as usize;
+            assert_eq!(
+                fmt_rem_ms(300000).2,
+                ["분 · 초", "分 · 秒", "分 · 秒", "MIN · SEC"][i]
+            );
+            assert_eq!(
+                fmt_rem_ms(300001).2,
+                ["시간 · 분", "時 · 分", "时 · 分", "HR · MIN"][i]
+            );
+            timer.last_due = Some(now.timestamp() - SignedDuration::from_secs(3661));
+            assert_eq!(
+                missed_elapsed_ko(&timer, &now),
+                [
+                    "1시간 1분 전에 놓침",
+                    "1時間1分前に未実行",
+                    "1小时1分钟前错失",
+                    "Missed 1h 1m ago"
+                ][i]
+            );
+            for (secs, expected) in [
+                (59, tr::just_missed().to_owned()),
+                (60, tr::missed_m(1)),
+                (3600, tr::missed_h(1)),
+            ] {
+                timer.last_due = Some(now.timestamp() - SignedDuration::from_secs(secs));
+                assert_eq!(missed_elapsed_ko(&timer, &now), expected);
+            }
+            for state in [
+                RowVisualState::Active,
+                RowVisualState::Running,
+                RowVisualState::Hot,
+                RowVisualState::Retrying(2),
+                RowVisualState::Failed,
+                RowVisualState::Paused,
+                RowVisualState::Awaiting,
+                RowVisualState::Suspect,
+                RowVisualState::Done,
+                RowVisualState::Missed,
+            ] {
+                let (primary, caption) = row_slab_labels(state);
+                if language == tr::UiLang::En {
+                    assert_eq!(primary, caption);
+                } else {
+                    assert_ne!(primary, caption);
+                }
+            }
+            for (outcome, code) in [
+                (Outcome::Success, "EXIT 0"),
+                (Outcome::Failed, "FAILED"),
+                (Outcome::Lost, "LOST"),
+                (Outcome::TimedOut, "TIMEOUT"),
+                (Outcome::Notified, "NOTIFY"),
+            ] {
+                timer.state.last = Some(outcome);
+                let (label, tag) = finished_outcome_pill(&timer);
+                assert_eq!(tag, code);
+                if language == tr::UiLang::En {
+                    assert_eq!(label, code);
+                } else {
+                    assert_ne!(label, code);
+                }
+            }
+            for (kind, raw, expected, severity) in [
+                (
+                    NoticeKind::Fired,
+                    scheduler::FIRED_BODY,
+                    tr::time_up(),
+                    AlertSeverity::Fired,
+                ),
+                (
+                    NoticeKind::Failed,
+                    scheduler::FAILED_BODY,
+                    tr::failure_body(),
+                    AlertSeverity::Failed,
+                ),
+                (
+                    NoticeKind::Failed,
+                    scheduler::LOST_BODY,
+                    tr::lost_body(),
+                    AlertSeverity::Lost,
+                ),
+                (
+                    NoticeKind::Missed,
+                    scheduler::MISSED_BODY,
+                    tr::missed_body(),
+                    AlertSeverity::Lost,
+                ),
+            ] {
+                let n = Notice {
+                    title: timer.title.clone(),
+                    body: raw.into(),
+                    kind,
+                    schedule_kind: None,
+                    notify_override: Default::default(),
+                };
+                assert_eq!(tr::notice_body(&n), expected);
+                assert_eq!(alert_spec(&n, false).severity, severity);
+                assert_eq!(tr::notice_body(&n) == raw, language == tr::UiLang::Ko);
+            }
+        }
+        assert_eq!(period_pair(&Schedule::Countdown { secs: 60 }).0, "1 MINUTE");
+        assert_eq!(
+            period_pair(&Schedule::Countdown { secs: 120 }).0,
+            "2 MINUTES"
+        );
+        assert_eq!(
+            period_pair(&Schedule::Interval { secs: 86400 }).0,
+            "EVERY 1 DAY"
+        );
+        tr::activate(tr::UiLang::Ko);
     }
 }

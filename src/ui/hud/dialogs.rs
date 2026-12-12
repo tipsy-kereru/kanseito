@@ -1,6 +1,7 @@
 //! N10c HUD 대화상자(UC-03/04 추가·편집 폼, UC-05 명령 승인, UC-07 삭제 확인),
 //! 앱 안 알림(UC-06 `HudNotice`), 발화·실패·결과 유실 팝업(UC-10/11/11b).
 
+use crate::ui::hud::i18n as tr;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -23,10 +24,10 @@ use seal_timer::store::{CommandSpec, Store, Timer};
 
 use super::super::model::{self, Done, Kind};
 use super::super::sound::{self, SoundCue};
-use super::fonts::{HudText, HudType};
+use super::fonts::{HudText, HudType, mixed};
 use super::logic::{
-    AlertSeverity, ApproveSnapshot, ClearDoneCounts, FormErrorField, alert_spec,
-    kind_default_summary, map_form_error,
+    AlertSeverity, ApproveSnapshot, ClearDoneCounts, FormError, FormErrorField, alert_spec,
+    kind_default_summary,
 };
 use super::parts::{
     HudButton, HudDay, HudDialogFrame, HudField, HudIcon, HudIconButton, HudOption, HudPresetChip,
@@ -36,8 +37,6 @@ use super::parts::{
 use super::picker::{DURATION_PRESETS, PickerSession};
 use super::theme::{HudTheme, dim, opacity};
 use super::views::{attached_gif_thumb, has_state_gif, visible_mono, warning_line};
-
-pub const MISSED_MSG: &str = "회차가 이미 지나 실행 없이 완료했습니다(missed)";
 
 /// 앱 안 알림(`HudNotice`, UC-06)의 표시 데이터.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,23 +76,30 @@ pub fn approve_now(store: &Store, id: &str, shown: &seal_timer::model::Hash) -> 
     match store.approve(id, shown, &Zoned::now()) {
         Ok(t) if t.state.approved.as_ref() == Some(shown) => {
             if t.schedule.one_shot() && model::done(&t, &Zoned::now()) == Done::Missed {
-                NoticeData::missed("승인됨 · 지난 회차", format!("승인됨. {MISSED_MSG}"))
+                NoticeData::missed(
+                    tr::approved_missed(),
+                    tr::approved_past(tr::missed_message()),
+                )
             } else {
                 NoticeData {
-                    title_ko: "승인됨".into(),
+                    title_ko: tr::approved().into(),
                     title_en: "APPROVED".into(),
-                    body: "승인됨: 지금부터 활성, 다음 회차에 실행됩니다".into(),
+                    body: tr::approved_hint().into(),
                     tone: NoticeTone::Success,
                 }
             }
         }
         // F12: 대화상자를 연 뒤 명령·cwd·타임아웃이 바뀌었다.
         Ok(_) => NoticeData::error(
-            "승인 실패",
+            tr::approval_failed(),
             "COMMAND CHANGED",
-            "승인 실패: 대화상자에 표시한 뒤 명령이 바뀌었습니다. 목록에서 새 내용을 확인하고 다시 승인하세요",
+            tr::approval_error(),
         ),
-        Err(e) => NoticeData::error("승인 실패", "APPROVE FAILED", format!("승인 실패: {e}")),
+        Err(e) => NoticeData::error(
+            tr::approval_failed(),
+            "APPROVE FAILED",
+            tr::approve_error(tr::diagnostic(e)),
+        ),
     }
 }
 
@@ -117,12 +123,12 @@ fn form_field_row(
                 .flex_none()
                 .when(pad_label_top, |d| d.pt(px(10.)))
                 .child(div().text_color(t.ink_soft).hud_type(HudType::Ui).child(ko))
-                .child(
+                .children(tr::secondary(|| {
                     div()
                         .text_color(t.ink_soft)
                         .hud_type(HudType::EnMicro)
-                        .child(en),
-                ),
+                        .child(en)
+                })),
         )
         .child(div().flex_1().min_w_0().child(content))
 }
@@ -132,7 +138,7 @@ fn error_caption(msg: &str, t: &HudTheme) -> Div {
         .mt(px(dim::S1))
         .text_color(t.danger)
         .hud_type(HudType::Caption)
-        .child(msg.to_string())
+        .child(mixed(msg.to_string(), HudType::Caption))
 }
 
 // ───── 추가·편집 폼 (UC-03, UC-04) ─────
@@ -194,7 +200,7 @@ pub fn plan_edit_save(
     cwd: &str,
     timeout: &str,
     new_override: NotifyOverride,
-) -> Result<EditPlan, String> {
+) -> Result<EditPlan, FormError> {
     let notify_changed = new_override != timer.notify;
     match &timer.command {
         Some(orig) => {
@@ -218,7 +224,10 @@ pub fn plan_edit_save(
             if command.trim().is_empty() && cwd.trim().is_empty() && timeout.trim().is_empty() {
                 Ok(EditPlan::NotifyOnly(new_override))
             } else if command.trim().is_empty() {
-                Err("작업 폴더·타임아웃은 명령이 있을 때만".into())
+                Err(FormError(
+                    FormErrorField::NeedsCommand,
+                    tr::needs_command().into(),
+                ))
             } else {
                 let spec =
                     model::build_spec(command, cwd, timeout, model::period(&timer.schedule))?;
@@ -282,7 +291,7 @@ pub struct HudFormView {
     notify_methods: Methods,
     /// N12C-R1-6: 알림 UI를 실제로 조작했는지. 아니면 편집 시 원본 `timer.notify`를 그대로 돌려준다.
     notify_dirty: bool,
-    error: Option<String>,
+    error: Option<FormError>,
     picker: PickerSession,
     kind_focus: [FocusHandle; 3],
     picker_btn_focus: FocusHandle,
@@ -322,14 +331,14 @@ impl HudFormView {
 
         let title = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("예: 물 마시기")
+                .placeholder(tr::title_hint())
                 .default_value(title_val)
         });
-        let when = cx.new(|cx| InputState::new(window, cx).placeholder("예: 10m, 1h30m, 30s"));
+        let when = cx.new(|cx| InputState::new(window, cx).placeholder(tr::duration_hint()));
         let cmd_placeholder = match (editing, c.is_some()) {
-            (true, true) => "명령(비울 수 없음). 예: notepad.exe 오늘할일.txt",
-            (true, false) => "비우면 알림 전용 유지. 명령을 넣으면 승인 대기로 전환",
-            (false, _) => "비우면 알림 전용. 예: notepad.exe 오늘할일.txt",
+            (true, true) => tr::command_required(),
+            (true, false) => tr::keep_notify(),
+            (false, _) => tr::command_hint(),
         };
         let command = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -339,12 +348,12 @@ impl HudFormView {
         });
         let cwd = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("비우면 데이터 폴더")
+                .placeholder(tr::cwd_hint())
                 .default_value(cwd_val)
         });
         let timeout = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("비우면 주기(최대 10m)")
+                .placeholder(tr::limit_hint())
                 .default_value(timeout_val)
         });
 
@@ -418,6 +427,33 @@ impl HudFormView {
         self.edit.as_ref().map(|(id, _)| id.as_str())
     }
 
+    pub fn relocalize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let hint = match (self.edit.is_some(), self.edit_has_command()) {
+            (true, true) => tr::command_required(),
+            (true, false) => tr::keep_notify(),
+            _ => tr::command_hint(),
+        };
+        self.command
+            .update(cx, |s, cx| s.set_placeholder(hint, window, cx));
+        for (input, hint) in [
+            (&self.title, tr::title_hint()),
+            (
+                &self.when,
+                if self.kind == Kind::Alarm {
+                    tr::alarm_hint()
+                } else {
+                    tr::duration_hint()
+                },
+            ),
+            (&self.cwd, tr::cwd_hint()),
+            (&self.timeout, tr::limit_hint()),
+        ] {
+            input.update(cx, |s, cx| s.set_placeholder(hint, window, cx));
+        }
+        self.error = None;
+        cx.notify();
+    }
+
     pub fn edit_has_command(&self) -> bool {
         self.edit
             .as_ref()
@@ -471,8 +507,8 @@ impl HudFormView {
             self.when.update(cx, |s, cx| s.set_value(val, window, cx));
             if self
                 .error
-                .as_deref()
-                .is_some_and(|e| map_form_error(e) == FormErrorField::When)
+                .as_ref()
+                .is_some_and(|e| e.0 == FormErrorField::When)
             {
                 self.error = None;
             }
@@ -560,7 +596,7 @@ impl HudFormView {
         let (cwd, timeout) = (v(&self.cwd, cx), v(&self.timeout, cx));
         let ov = self.effective_override();
         let now = Timestamp::now();
-        let r: Result<FormSubmitOutcome, String> = match &self.edit {
+        let r: Result<FormSubmitOutcome, FormError> = match &self.edit {
             // 편집: UC-21 알림 전용 변경은 Store::set_notify만 호출(승인 유지),
             // 명령 편집(및 F9 동일 명령 저장)은 Store::set_command 호출(Pending 복귀).
             Some((id, t)) => {
@@ -572,13 +608,11 @@ impl HudFormView {
                             id: id.clone(),
                             notify_only_kept_approval: notify_only_kept_approval(&saved),
                         })
-                        .map_err(|e| e.to_string()),
+                        .map_err(FormError::store),
                     EditPlan::CommandAndNotify { spec, notify } => {
-                        store
-                            .set_command(id, spec, now)
-                            .map_err(|e| e.to_string())?;
+                        store.set_command(id, spec, now).map_err(FormError::store)?;
                         if let Some(n) = notify {
-                            store.set_notify(id, n, now).map_err(|e| e.to_string())?;
+                            store.set_notify(id, n, now).map_err(FormError::store)?;
                         }
                         Ok(FormSubmitOutcome {
                             id: id.clone(),
@@ -604,9 +638,9 @@ impl HudFormView {
                 .and_then(|(title, sched, spec)| {
                     let id = store
                         .add(&title, sched, spec, now)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(FormError::store)?;
                     if !ov.is_empty() {
-                        store.set_notify(&id, ov, now).map_err(|e| e.to_string())?;
+                        store.set_notify(&id, ov, now).map_err(FormError::store)?;
                     }
                     Ok(FormSubmitOutcome {
                         id,
@@ -618,14 +652,14 @@ impl HudFormView {
         match r {
             Ok(outcome) => Some(outcome),
             Err(e) => {
-                let target = map_form_error(&e);
+                let target = e.0;
                 let focus_target = match target {
                     FormErrorField::Title => Some(self.title.read(cx).focus_handle(cx)),
                     FormErrorField::When => Some(self.when.read(cx).focus_handle(cx)),
                     FormErrorField::Command => Some(self.command.read(cx).focus_handle(cx)),
                     FormErrorField::Cwd => Some(self.cwd.read(cx).focus_handle(cx)),
                     FormErrorField::Timeout => Some(self.timeout.read(cx).focus_handle(cx)),
-                    FormErrorField::General => None,
+                    FormErrorField::NeedsCommand | FormErrorField::General => None,
                 };
                 if let Some(fh) = focus_target {
                     fh.focus(window, cx);
@@ -641,9 +675,9 @@ impl HudFormView {
 impl Render for HudFormView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = HudTheme::normal();
-        let err_str = self.error.as_deref();
-        let err_target = err_str.map(map_form_error);
-        let no_cmd_err = err_str.is_some_and(|e| e.contains("명령이 있을 때만"));
+        let err_str = self.error.as_ref().map(|e| e.1.as_str());
+        let err_target = self.error.as_ref().map(|e| e.0);
+        let no_cmd_err = err_target == Some(FormErrorField::NeedsCommand);
         let cwd_non_empty = !self.cwd.read(cx).value().trim().is_empty();
         let timeout_non_empty = !self.timeout.read(cx).value().trim().is_empty();
 
@@ -670,7 +704,7 @@ impl Render for HudFormView {
                                 .flex_none()
                                 .text_color(t.ink_soft)
                                 .hud_type(HudType::Ui)
-                                .child("타이머"),
+                                .child(tr::timer()),
                         )
                         .child(
                             div()
@@ -684,23 +718,33 @@ impl Render for HudFormView {
                                     div()
                                         .text_color(t.ink)
                                         .hud_type(HudType::Sub)
-                                        .child(tm.title.clone()),
+                                        .child(mixed(tm.title.clone(), HudType::Sub)),
                                 )
-                                .child(div().text_color(t.ink_soft).hud_type(HudType::Note).child(
-                                    format!(
-                                        "· {} · 제목·일정은 바꿀 수 없습니다(삭제 후 다시 추가)",
-                                        model::describe(&tm.schedule)
-                                    ),
-                                )),
+                                .child(
+                                    div()
+                                        .text_color(t.ink_soft)
+                                        .hud_type(HudType::Note)
+                                        .child(tr::locked_fields(model::describe(&tm.schedule))),
+                                ),
                         ),
                 );
             }
             None => {
                 let kind = self.kind;
                 let kinds = [
-                    (Kind::Countdown, "한 번", "COUNTDOWN", "form-kind-countdown"),
-                    (Kind::Interval, "반복", "INTERVAL", "form-kind-interval"),
-                    (Kind::Alarm, "알람", "ALARM", "form-kind-alarm"),
+                    (
+                        Kind::Countdown,
+                        tr::countdown(),
+                        "COUNTDOWN",
+                        "form-kind-countdown",
+                    ),
+                    (
+                        Kind::Interval,
+                        tr::interval(),
+                        "INTERVAL",
+                        "form-kind-interval",
+                    ),
+                    (Kind::Alarm, tr::alarm(), "ALARM", "form-kind-alarm"),
                 ];
                 let kind_tabs =
                     div()
@@ -724,8 +768,8 @@ impl Render for HudFormView {
                                         }
                                     }
                                     let hint = match k {
-                                        Kind::Alarm => "예: 09:30",
-                                        _ => "예: 10m, 1h30m, 30s",
+                                        Kind::Alarm => tr::alarm_hint(),
+                                        _ => tr::duration_hint(),
                                     };
                                     f.when
                                         .update(cx, |s, cx| s.set_placeholder(hint, window, cx));
@@ -741,22 +785,34 @@ impl Render for HudFormView {
                     .child(
                         HudField::new(
                             "form-title-field",
-                            Input::new(&self.title).appearance(false),
+                            Input::new(&self.title)
+                                .appearance(false)
+                                .hud_type(HudType::Ui),
                         )
                         .bad(title_bad)
                         .focused(title_focused)
                         .accessibility_id("form-title")
-                        .aria_label("제목")
+                        .aria_label(tr::title())
                         .theme(t),
                     )
                     .when(title_bad, |d| d.child(error_caption(err_str.unwrap(), &t)));
-                body = body.child(form_field_row("제목", "TITLE", true, title_box, &t));
+                body = body.child(form_field_row(tr::title(), "TITLE", true, title_box, &t));
 
                 // 시간 / 간격 / 시각 + 시계 아이콘 시간 피커 버튼(UC-18, UC-18b)
                 let (when_ko, when_en, when_hint, picker_aria) = match kind {
-                    Kind::Countdown => ("시간", "DURATION", "예: 10m, 1h30m, 30s", "시간 고르기"),
-                    Kind::Interval => ("간격", "INTERVAL", "예: 10m, 1h30m, 30s", "시간 고르기"),
-                    Kind::Alarm => ("시각", "TIME", "HH:MM, 예: 09:30", "시각 고르기"),
+                    Kind::Countdown => (
+                        tr::duration_label(),
+                        "DURATION",
+                        tr::duration_hint(),
+                        tr::pick_duration(),
+                    ),
+                    Kind::Interval => (
+                        tr::interval_label(),
+                        "INTERVAL",
+                        tr::duration_hint(),
+                        tr::pick_duration(),
+                    ),
+                    Kind::Alarm => (tr::time(), "TIME", tr::time_hint(), tr::pick_time()),
                 };
                 let when_bad = err_target == Some(FormErrorField::When);
                 let when_box = div()
@@ -770,7 +826,9 @@ impl Render for HudFormView {
                                 div().w(px(140.)).flex_none().child(
                                     HudField::new(
                                         "form-when-field",
-                                        Input::new(&self.when).appearance(false),
+                                        Input::new(&self.when)
+                                            .appearance(false)
+                                            .hud_type(HudType::Ui),
                                     )
                                     .bad(when_bad)
                                     .focused(when_focused)
@@ -818,9 +876,9 @@ impl Render for HudFormView {
                 // 알람 요일 토글
                 if kind == Kind::Alarm {
                     let day_btns = div().flex().gap(px(dim::S2)).children(
-                        model::DAY_NAMES.iter().enumerate().map(|(i, name)| {
+                        tr::day_names().into_iter().enumerate().map(|(i, name)| {
                             let aid = format!("form-day-{}", i + 1);
-                            HudDay::new(("form-day", i), *name)
+                            HudDay::new(("form-day", i), name)
                                 .on(self.days[i])
                                 .theme(t)
                                 .track_focus(&self.day_focus[i])
@@ -836,9 +894,9 @@ impl Render for HudFormView {
                             .mt(px(dim::S1))
                             .text_color(t.ink_soft)
                             .hud_type(HudType::Note)
-                            .child("비우면 다음 그 시각에 한 번"),
+                            .child(tr::days_hint()),
                     );
-                    body = body.child(form_field_row("요일", "DAYS", true, days_box, &t));
+                    body = body.child(form_field_row(tr::weekdays(), "DAYS", true, days_box, &t));
                 }
             }
         }
@@ -850,14 +908,16 @@ impl Render for HudFormView {
             .child(
                 HudField::new(
                     "form-cmd-field",
-                    Textarea::new(&self.command).appearance(false),
+                    Textarea::new(&self.command)
+                        .appearance(false)
+                        .hud_type(HudType::Code),
                 )
                 .multiline()
                 .code()
                 .bad(cmd_bad)
                 .focused(cmd_focused)
                 .accessibility_id("form-command")
-                .aria_label("명령")
+                .aria_label(tr::command())
                 .theme(t),
             )
             .when(self.edit.is_none(), |d| {
@@ -866,29 +926,34 @@ impl Render for HudFormView {
                         .mt(px(dim::S1))
                         .text_color(t.ink_soft)
                         .hud_type(HudType::Note)
-                        .child("명령을 넣으면 승인 대기로 저장되고, 이 창에서 승인한 뒤에만 실행됩니다."),
+                        .child(tr::pending_hint()),
                 )
             })
             .when(cmd_bad, |d| d.child(error_caption(err_str.unwrap(), &t)));
-        body = body.child(form_field_row("명령", "COMMAND", true, cmd_box, &t));
+        body = body.child(form_field_row(tr::command(), "COMMAND", true, cmd_box, &t));
 
         // 위치 (CWD)
         let cwd_bad = err_target == Some(FormErrorField::Cwd) || (no_cmd_err && cwd_non_empty);
         let cwd_box = div()
             .w_full()
             .child(
-                HudField::new("form-cwd-field", Input::new(&self.cwd).appearance(false))
-                    .code()
-                    .bad(cwd_bad)
-                    .focused(cwd_focused)
-                    .accessibility_id("form-cwd")
-                    .aria_label("위치")
-                    .theme(t),
+                HudField::new(
+                    "form-cwd-field",
+                    Input::new(&self.cwd)
+                        .appearance(false)
+                        .hud_type(HudType::Code),
+                )
+                .code()
+                .bad(cwd_bad)
+                .focused(cwd_focused)
+                .accessibility_id("form-cwd")
+                .aria_label(tr::cwd())
+                .theme(t),
             )
             .when(err_target == Some(FormErrorField::Cwd), |d| {
                 d.child(error_caption(err_str.unwrap(), &t))
             });
-        body = body.child(form_field_row("위치", "CWD", true, cwd_box, &t));
+        body = body.child(form_field_row(tr::cwd(), "CWD", true, cwd_box, &t));
 
         // 제한 (TIMEOUT)
         let to_bad =
@@ -898,25 +963,27 @@ impl Render for HudFormView {
             .child(
                 HudField::new(
                     "form-timeout-field",
-                    Input::new(&self.timeout).appearance(false),
+                    Input::new(&self.timeout)
+                        .appearance(false)
+                        .hud_type(HudType::Ui),
                 )
                 .bad(to_bad)
                 .focused(timeout_focused)
                 .accessibility_id("form-timeout")
-                .aria_label("제한")
+                .aria_label(tr::limit())
                 .theme(t),
             )
             .when(err_target == Some(FormErrorField::Timeout), |d| {
                 d.child(error_caption(err_str.unwrap(), &t))
             });
-        body = body.child(form_field_row("제한", "TIMEOUT", true, to_box, &t));
+        body = body.child(form_field_row(tr::limit(), "TIMEOUT", true, to_box, &t));
 
         // 알림 NOTIFY (UC-21 & UC-04 개별 알림 오버라이드)
         let sched_kind = self.active_schedule_kind();
         let base_kn = self.kind_defaults.for_kind(sched_kind);
         let default_summary = kind_default_summary(sched_kind, base_kn);
         let inherit_note = if self.edit.is_none() {
-            format!("현재 {default_summary} (timers.json에 notify 키 저장 안 함)")
+            tr::current(default_summary)
         } else {
             default_summary
         };
@@ -926,7 +993,7 @@ impl Render for HudFormView {
             .flex_wrap()
             .gap(px(dim::S2))
             .child(
-                HudOption::new("form-notify-inherit", "종류 기본값 따름")
+                HudOption::new("form-notify-inherit", tr::inherit())
                     .compact()
                     .on(!self.notify_custom)
                     .theme(t)
@@ -941,7 +1008,7 @@ impl Render for HudFormView {
                     })),
             )
             .child(
-                HudOption::new("form-notify-custom", "이 타이머만 따로 설정")
+                HudOption::new("form-notify-custom", tr::override_notify())
                     .compact()
                     .on(self.notify_custom)
                     .theme(t)
@@ -965,26 +1032,26 @@ impl Render for HudFormView {
             .gap(px(dim::S2))
             .child(notify_modes);
         if self.notify_custom {
-            let method_opts = NOTIFY_METHODS
-                .iter()
-                .enumerate()
-                .map(|(mi, (m, label, mslug))| {
-                    let m = *m;
-                    let on = self.notify_methods.contains(&m);
-                    HudOption::new(("form-notify-m", mi), *label)
-                        .compact()
-                        .on(on)
-                        .theme(t)
-                        .track_focus(&self.notify_method_focus[mi])
-                        .accessibility_id(format!("form-notify-method-{mslug}"))
-                        .on_click(cx.listener(move |f, _, _, cx| {
-                            if !f.notify_methods.remove(&m) {
-                                f.notify_methods.insert(m);
-                            }
-                            f.notify_dirty = true;
-                            cx.notify();
-                        }))
-                });
+            let method_opts =
+                notify_methods()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(mi, (m, label, mslug))| {
+                        let on = self.notify_methods.contains(&m);
+                        HudOption::new(("form-notify-m", mi), label)
+                            .compact()
+                            .on(on)
+                            .theme(t)
+                            .track_focus(&self.notify_method_focus[mi])
+                            .accessibility_id(format!("form-notify-method-{mslug}"))
+                            .on_click(cx.listener(move |f, _, _, cx| {
+                                if !f.notify_methods.remove(&m) {
+                                    f.notify_methods.insert(m);
+                                }
+                                f.notify_dirty = true;
+                                cx.notify();
+                            }))
+                    });
             let custom_panel = div()
                 .id("form-notify-custom-box")
                 .accessibility_id("form-notify-custom-box")
@@ -997,7 +1064,7 @@ impl Render for HudFormView {
                 .flex_col()
                 .gap(px(dim::S2))
                 .child(
-                    HudToggle::new("form-notify-sound", "소리 켜기")
+                    HudToggle::new("form-notify-sound", tr::sound())
                         .checked(self.notify_sound)
                         .theme(t)
                         .track_focus(&self.notify_sound_focus)
@@ -1037,7 +1104,7 @@ impl Render for HudFormView {
                                 .min_w_0()
                                 .text_color(t.ink)
                                 .hud_type(HudType::Caption)
-                                .child("알림 설정만 바꿔 저장하면 명령 승인 해시(SHA-256)는 그대로라 재승인 없이 승인이 유지됩니다."),
+                                .child(tr::keep_hash()),
                         ),
                 );
             }
@@ -1049,51 +1116,53 @@ impl Render for HudFormView {
                     .child(inherit_note),
             );
         }
-        body = body.child(form_field_row("알림", "NOTIFY", true, notify_box, &t));
+        body = body.child(form_field_row(tr::notify(), "NOTIFY", true, notify_box, &t));
 
         // UC-04 편집: 재승인 경고 상자(F9/F10/F11 + UC-21 알림 전용 변경 예외 명시).
         if let Some((_, tm)) = &self.edit {
             let main_msg = if tm.command.is_some() {
-                "명령·위치·제한을 바꿔 저장하면 승인 대기로 돌아갑니다(명령 편집 저장은 내용이 같아도 재승인 필요, 명령은 비울 수 없음). 알림 설정만 바꿀 때는 승인이 유지됩니다(UC-21)."
+                tr::command_edit_hint()
             } else {
-                "알림 설정만 바꿔 저장하면 바로 적용됩니다. 알림 전용 타이머에 명령을 붙이면 승인 대기로 바뀌고 GUI 승인 후 실행됩니다."
+                tr::notify_edit_hint()
             };
-            body =
-                body.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_stretch()
-                        .gap(px(dim::S3))
-                        .py(px(10.))
-                        .pl(px(10.))
-                        .pr(px(dim::S3))
-                        .border_2()
-                        .border_color(t.danger)
-                        .rounded(px(dim::RADIUS))
-                        .child(hazard(7.0, 14.0, t.danger).w(px(22.)).flex_none())
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(dim::S1))
-                                .child(
-                                    div()
-                                        .text_color(t.ink)
-                                        .hud_type(HudType::Ui)
-                                        .child(main_msg),
-                                )
-                                .child(div().text_color(t.ink_soft).hud_type(HudType::Note).child(
-                                    "일시정지 중이던 타이머도 승인하면 바로 활성이 됩니다.",
-                                )),
-                        ),
-                );
+            body = body.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_stretch()
+                    .gap(px(dim::S3))
+                    .py(px(10.))
+                    .pl(px(10.))
+                    .pr(px(dim::S3))
+                    .border_2()
+                    .border_color(t.danger)
+                    .rounded(px(dim::RADIUS))
+                    .child(hazard(7.0, 14.0, t.danger).w(px(22.)).flex_none())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(dim::S1))
+                            .child(
+                                div()
+                                    .text_color(t.ink)
+                                    .hud_type(HudType::Ui)
+                                    .child(main_msg),
+                            )
+                            .child(
+                                div()
+                                    .text_color(t.ink_soft)
+                                    .hud_type(HudType::Note)
+                                    .child(tr::activate_paused()),
+                            ),
+                    ),
+            );
         }
 
         // 일반/저장소 오류 문구
-        if err_target == Some(FormErrorField::General)
+        if (no_cmd_err || err_target == Some(FormErrorField::General))
             && let Some(msg) = err_str
         {
             body = body.child(error_caption(msg, &t));
@@ -1157,7 +1226,7 @@ impl HudFormView {
         let win_box = div()
             .id(SharedString::from(format!("{id_prefix}-win")))
             .accessibility_id(SharedString::from(format!("{id_prefix}-win")))
-            .aria_label(format!("{label_ko} 휠"))
+            .aria_label(tr::wheel(label_ko))
             .track_focus(focus)
             .tab_stop(true)
             .relative()
@@ -1235,7 +1304,7 @@ impl HudFormView {
             .child(mk_wb(
                 "up",
                 HudIcon::Up,
-                format!("{label_ko} 1 올리기"),
+                tr::increase(label_ko),
                 1,
                 Box::new(up_step),
             ))
@@ -1243,7 +1312,7 @@ impl HudFormView {
             .child(mk_wb(
                 "down",
                 HudIcon::Down,
-                format!("{label_ko} 1 내리기"),
+                tr::decrease(label_ko),
                 -1,
                 Box::new(dn_step),
             ))
@@ -1276,9 +1345,9 @@ impl HudFormView {
             .role(Role::Dialog)
             .accessibility_id("time-picker-popover")
             .aria_label(if is_alarm {
-                "알람 시각 고르기"
+                tr::pick_alarm()
             } else {
-                "시간 고르기"
+                tr::pick_duration()
             })
             .occlude()
             .w_full()
@@ -1329,21 +1398,21 @@ impl HudFormView {
                             div()
                                 .text_color(t.ink)
                                 .hud_type(HudType::Sub)
-                                .child("시각 고르기"),
+                                .child(tr::pick_alarm()),
                         )
-                        .child(
+                        .children(tr::secondary(|| {
                             div()
                                 .text_color(t.ink_soft)
                                 .hud_type(HudType::EnMicro)
-                                .child("TIME PICKER · ALARM"),
-                        ),
+                                .child("TIME PICKER · ALARM")
+                        })),
                 )
                 .child(
                     div()
                         .flex()
                         .gap(px(dim::S2))
                         .child(
-                            HudOption::new("picker-mode-12", "오전·오후")
+                            HudOption::new("picker-mode-12", tr::ampm())
                                 .compact()
                                 .on(!a.mode24)
                                 .theme(t)
@@ -1355,7 +1424,7 @@ impl HudFormView {
                                 })),
                         )
                         .child(
-                            HudOption::new("picker-mode-24", "24시간")
+                            HudOption::new("picker-mode-24", tr::clock24())
                                 .compact()
                                 .on(a.mode24)
                                 .theme(t)
@@ -1376,7 +1445,7 @@ impl HudFormView {
                     .gap(px(dim::S2))
                     .pb(px(dim::S5))
                     .child(
-                        HudOption::new("picker-am", "오전")
+                        HudOption::new("picker-am", tr::am())
                             .compact()
                             .on(!a.is_pm())
                             .theme(t)
@@ -1388,7 +1457,7 @@ impl HudFormView {
                             })),
                     )
                     .child(
-                        HudOption::new("picker-pm", "오후")
+                        HudOption::new("picker-pm", tr::pm())
                             .compact()
                             .on(a.is_pm())
                             .theme(t)
@@ -1403,7 +1472,7 @@ impl HudFormView {
 
             let h_wheel = self.render_wheel(
                 "picker-ah",
-                "시",
+                tr::hour_short(),
                 h_range,
                 hp,
                 hc,
@@ -1418,7 +1487,7 @@ impl HudFormView {
             );
             let m_wheel = self.render_wheel(
                 "picker-am",
-                "분",
+                tr::minute_short(),
                 "00–59",
                 mp,
                 mc,
@@ -1482,7 +1551,7 @@ impl HudFormView {
                         .items_center()
                         .gap(px(dim::S3))
                         .child(
-                            HudButton::new("picker-cancel", "취소", "ESC")
+                            HudButton::new("picker-cancel", tr::cancel(), "ESC")
                                 .small()
                                 .theme(t)
                                 .track_focus(&self.picker_cancel_focus)
@@ -1490,7 +1559,7 @@ impl HudFormView {
                                 .on_click(cx.listener(|f, _, w, cx| f.cancel_picker(w, cx))),
                         )
                         .child(
-                            HudButton::new("picker-apply", "적용", "APPLY")
+                            HudButton::new("picker-apply", tr::apply(), "APPLY")
                                 .small()
                                 .go()
                                 .theme(t)
@@ -1503,9 +1572,12 @@ impl HudFormView {
             pop = pop
                 .child(header)
                 .child(wheels)
-                .child(div().text_color(t.ink_soft).hud_type(HudType::Note).child(
-                    "휠·↑↓·▲▼·오전/오후 미리보기 · 적용/Enter 24시간 HH:MM 확정 · 취소/Esc 복원",
-                ))
+                .child(
+                    div()
+                        .text_color(t.ink_soft)
+                        .hud_type(HudType::Note)
+                        .child(tr::alarm_help()),
+                )
                 .child(footer);
         } else {
             let d = self.picker.duration;
@@ -1524,14 +1596,14 @@ impl HudFormView {
                     div()
                         .text_color(t.ink)
                         .hud_type(HudType::Sub)
-                        .child("시간 고르기"),
+                        .child(tr::pick_duration()),
                 )
-                .child(
+                .children(tr::secondary(|| {
                     div()
                         .text_color(t.ink_soft)
                         .hud_type(HudType::EnMicro)
-                        .child("TIME PICKER · DURATION"),
-                )
+                        .child("TIME PICKER · DURATION")
+                }))
                 .child(
                     div()
                         .ml_auto()
@@ -1555,23 +1627,27 @@ impl HudFormView {
                 );
 
             let presets = div().flex().flex_wrap().gap(px(dim::S2)).children(
-                DURATION_PRESETS.iter().enumerate().map(|(i, (lbl, secs))| {
-                    let secs = *secs;
-                    HudPresetChip::new(("picker-pre", i), *lbl)
-                        .on(total == secs)
-                        .theme(t)
-                        .track_focus(&self.preset_focus[i])
-                        .accessibility_id(format!("picker-preset-{secs}"))
-                        .on_click(cx.listener(move |f, _, _, cx| {
-                            f.picker.duration = super::picker::DurationDraft::from_secs(secs);
-                            cx.notify();
-                        }))
-                }),
+                DURATION_PRESETS
+                    .iter()
+                    .zip(tr::presets().split(" / "))
+                    .enumerate()
+                    .map(|(i, (secs, lbl))| {
+                        let secs = *secs;
+                        HudPresetChip::new(("picker-pre", i), lbl)
+                            .on(total == secs)
+                            .theme(t)
+                            .track_focus(&self.preset_focus[i])
+                            .accessibility_id(format!("picker-preset-{secs}"))
+                            .on_click(cx.listener(move |f, _, _, cx| {
+                                f.picker.duration = super::picker::DurationDraft::from_secs(secs);
+                                cx.notify();
+                            }))
+                    }),
             );
 
             let h_wheel = self.render_wheel(
                 "picker-dh",
-                "시",
+                tr::hour_short(),
                 "00–23",
                 hp,
                 d.hours,
@@ -1586,7 +1662,7 @@ impl HudFormView {
             );
             let m_wheel = self.render_wheel(
                 "picker-dm",
-                "분",
+                tr::minute_short(),
                 "00–59",
                 mp,
                 d.mins,
@@ -1601,7 +1677,7 @@ impl HudFormView {
             );
             let s_wheel = self.render_wheel(
                 "picker-ds",
-                "초",
+                tr::second_short(),
                 "00–59",
                 sp,
                 d.secs,
@@ -1653,10 +1729,10 @@ impl HudFormView {
                         .id("picker-zero-err")
                         .role(Role::Alert)
                         .accessibility_id("picker-zero-err")
-                        .aria_label("1초 이상 선택")
+                        .aria_label(tr::choose_seconds())
                         .text_color(t.danger)
                         .hud_type(HudType::Caption)
-                        .child("1초 이상 선택")
+                        .child(tr::choose_seconds())
                         .into_any_element()
                 })
                 .child(
@@ -1665,7 +1741,7 @@ impl HudFormView {
                         .items_center()
                         .gap(px(dim::S3))
                         .child(
-                            HudButton::new("picker-cancel", "취소", "ESC")
+                            HudButton::new("picker-cancel", tr::cancel(), "ESC")
                                 .small()
                                 .theme(t)
                                 .track_focus(&self.picker_cancel_focus)
@@ -1673,7 +1749,7 @@ impl HudFormView {
                                 .on_click(cx.listener(|f, _, w, cx| f.cancel_picker(w, cx))),
                         )
                         .child(
-                            HudButton::new("picker-apply", "적용", "APPLY")
+                            HudButton::new("picker-apply", tr::apply(), "APPLY")
                                 .small()
                                 .go()
                                 .disabled(!valid)
@@ -1688,9 +1764,12 @@ impl HudFormView {
                 .child(header)
                 .child(presets)
                 .child(wheels)
-                .child(div().text_color(t.ink_soft).hud_type(HudType::Note).child(
-                    "휠·↑↓·▲▼·프리셋 미리보기 · 적용/Enter 확정(폼 저장 아님) · 취소/Esc 복원",
-                ))
+                .child(
+                    div()
+                        .text_color(t.ink_soft)
+                        .hud_type(HudType::Note)
+                        .child(tr::duration_help()),
+                )
                 .child(footer);
         }
 
@@ -1704,6 +1783,7 @@ pub struct SettingsDialogView {
     draft: Settings,
     load_error: Option<String>,
     save_error: Option<String>,
+    language_focus: [FocusHandle; 4],
     close_focus: [FocusHandle; 2],
     reuse_focus: FocusHandle,
     auto_approval_focus: FocusHandle,
@@ -1714,12 +1794,14 @@ pub struct SettingsDialogView {
     save_focus: FocusHandle,
 }
 
-const NOTIFY_METHODS: [(NotifyMethod, &str, &str); 4] = [
-    (NotifyMethod::Banner, "상단 배너", "banner"),
-    (NotifyMethod::EdgeGlow, "테두리 빛", "edge_glow"),
-    (NotifyMethod::OsToast, "OS 알림", "os_toast"),
-    (NotifyMethod::AppPopup, "앱 팝업", "app_popup"),
-];
+fn notify_methods() -> [(NotifyMethod, &'static str, &'static str); 4] {
+    [
+        (NotifyMethod::Banner, tr::banner(), "banner"),
+        (NotifyMethod::EdgeGlow, tr::edge(), "edge_glow"),
+        (NotifyMethod::OsToast, tr::os(), "os_toast"),
+        (NotifyMethod::AppPopup, tr::popup(), "app_popup"),
+    ]
+}
 
 impl SettingsDialogView {
     pub fn new(
@@ -1743,6 +1825,7 @@ impl SettingsDialogView {
 
         SettingsDialogView {
             draft: current,
+            language_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             load_error,
             save_error: None,
             close_focus,
@@ -1765,7 +1848,8 @@ impl SettingsDialogView {
     }
 
     pub fn focus_order(&self) -> Vec<FocusHandle> {
-        let mut out = Vec::with_capacity(26);
+        let mut out = Vec::with_capacity(30);
+        out.extend(self.language_focus.iter().cloned());
         out.extend(self.close_focus.iter().cloned());
         out.push(self.reuse_focus.clone());
         out.push(self.auto_approval_focus.clone());
@@ -1788,7 +1872,7 @@ impl SettingsDialogView {
                 Some(self.draft.clone())
             }
             Err(e) => {
-                self.save_error = Some(format!("설정 저장 실패: {e}"));
+                self.save_error = Some(tr::save_error(e));
                 cx.notify();
                 None
             }
@@ -1817,19 +1901,19 @@ impl Render for SettingsDialogView {
         let t = HudTheme::normal();
         let preview = |idx: usize, ko: &str, cue: SoundCue| {
             div().flex_none().occlude().child(
-                HudButton::new(("settings-preview", idx), "미리 듣기", "TEST")
+                HudButton::new(("settings-preview", idx), tr::preview(), "TEST")
                     .small()
                     .theme(t)
                     .track_focus(&self.preview_focus[idx])
                     .accessibility_id(format!("settings-preview-{}", cue.slug()))
-                    .aria_label(format!("{ko} 알림음 미리 듣기"))
+                    .aria_label(tr::preview_sound(ko))
                     .on_click(move |_, _, _| sound::preview(cue)),
             )
         };
         let kinds = [
-            (0usize, "한 번", "COUNTDOWN", SoundCue::Countdown),
-            (1usize, "반복", "INTERVAL", SoundCue::Interval),
-            (2usize, "알람", "ALARM", SoundCue::Alarm),
+            (0usize, tr::countdown(), "COUNTDOWN", SoundCue::Countdown),
+            (1usize, tr::interval(), "INTERVAL", SoundCue::Interval),
+            (2usize, tr::alarm(), "ALARM", SoundCue::Alarm),
         ];
 
         let kind_rows = kinds.into_iter().map(|(ki, ko, en, cue)| {
@@ -1838,26 +1922,26 @@ impl Render for SettingsDialogView {
             let sound_on = kn.sound;
             let methods = kn.methods.clone();
 
-            let method_opts = NOTIFY_METHODS
-                .iter()
-                .enumerate()
-                .map(|(mi, (m, label, mslug))| {
-                    let m = *m;
-                    let on = methods.contains(&m);
-                    HudOption::new(("set-m", ki * 4 + mi), *label)
-                        .compact()
-                        .on(on)
-                        .theme(t)
-                        .track_focus(&self.method_focus[ki][mi])
-                        .accessibility_id(format!("settings-notify-{slug}-{mslug}"))
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            let set = &mut v.kind_mut(ki).methods;
-                            if !set.remove(&m) {
-                                set.insert(m);
-                            }
-                            cx.notify();
-                        }))
-                });
+            let method_opts =
+                notify_methods()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(mi, (m, label, mslug))| {
+                        let on = methods.contains(&m);
+                        HudOption::new(("set-m", ki * 4 + mi), label)
+                            .compact()
+                            .on(on)
+                            .theme(t)
+                            .track_focus(&self.method_focus[ki][mi])
+                            .accessibility_id(format!("settings-notify-{slug}-{mslug}"))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                let set = &mut v.kind_mut(ki).methods;
+                                if !set.remove(&m) {
+                                    set.insert(m);
+                                }
+                                cx.notify();
+                            }))
+                    });
 
             div()
                 .w_full()
@@ -1874,12 +1958,12 @@ impl Render for SettingsDialogView {
                         .w(px(96.))
                         .flex_none()
                         .child(div().text_color(t.ink).hud_type(HudType::Label).child(ko))
-                        .child(
+                        .children(tr::secondary(|| {
                             div()
                                 .text_color(t.ink_soft)
                                 .hud_type(HudType::EnMicro)
-                                .child(en),
-                        ),
+                                .child(en)
+                        })),
                 )
                 .child(
                     div()
@@ -1889,7 +1973,7 @@ impl Render for SettingsDialogView {
                         .flex_col()
                         .gap(px(dim::S2))
                         .child(
-                            HudToggle::new(("set-snd", ki), "소리 켜기")
+                            HudToggle::new(("set-snd", ki), tr::sound())
                                 .checked(sound_on)
                                 .theme(t)
                                 .track_focus(&self.sound_focus[ki])
@@ -1911,8 +1995,8 @@ impl Render for SettingsDialogView {
                 .child(preview(ki, ko, cue))
         });
         let other_cues = [
-            (3, "명령 실패", SoundCue::Failed),
-            (4, "승인 요청", SoundCue::Approval),
+            (3, tr::failure_sound(), SoundCue::Failed),
+            (4, tr::approval_sound(), SoundCue::Approval),
         ]
         .into_iter()
         .map(|(idx, ko, cue)| {
@@ -1961,17 +2045,58 @@ impl Render for SettingsDialogView {
                                     div()
                                         .text_color(t.ink)
                                         .hud_type(HudType::Ui)
-                                        .child("기존 설정 파일을 읽지 못해 기본값을 표시합니다. 저장하면 손상 파일은 .bad-<ms>로 백업됩니다."),
+                                        .child(tr::corrupt()),
                                 )
                                 .child(
                                     div()
                                         .text_color(t.ink_soft)
                                         .hud_type(HudType::CodeSm)
-                                        .child(err.to_string()),
+                                        .child(mixed(tr::diagnostic(err), HudType::CodeSm)),
                                 ),
                         ),
                 )
             })
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(dim::S2))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(dim::S2))
+                            .child(
+                                div()
+                                    .text_color(t.ink)
+                                    .hud_type(HudType::Sub)
+                                    .child(tr::language()),
+                            )
+                            .children(tr::secondary(|| {
+                                div()
+                                    .text_color(t.ink_soft)
+                                    .hud_type(HudType::EnMicro)
+                                    .child("LANGUAGE")
+                            })),
+                    )
+                    .children(tr::LANGUAGES.into_iter().enumerate().map(
+                        |(i, (language, code, label))| {
+                            HudOption::new(("set-lang", i), label)
+                                .language(language)
+                                .on(self.draft.language == language)
+                                .theme(t)
+                                .track_focus(&self.language_focus[i])
+                                .accessibility_id(format!("settings-lang-{code}"))
+                                .aria_label(label)
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.draft.language = language;
+                                    cx.notify();
+                                }))
+                        },
+                    )),
+            )
             // 1. 창 닫기(×) 동작
             .child(
                 div()
@@ -1991,14 +2116,14 @@ impl Render for SettingsDialogView {
                                 div()
                                     .text_color(t.ink)
                                     .hud_type(HudType::Sub)
-                                    .child("창 닫기(×) 동작"),
+                                    .child(tr::on_close()),
                             )
-                            .child(
+                            .children(tr::secondary(|| {
                                 div()
                                     .text_color(t.ink_soft)
                                     .hud_type(HudType::EnMicro)
-                                    .child("CLOSE ACTION"),
-                            ),
+                                    .child("CLOSE ACTION")
+                            })),
                     )
                     .child(
                         div()
@@ -2006,7 +2131,7 @@ impl Render for SettingsDialogView {
                             .flex_wrap()
                             .gap(px(dim::S2))
                             .child(
-                                HudOption::new("set-close-tray", "트레이로 보내기 (기본)")
+                                HudOption::new("set-close-tray", tr::hide_to_tray())
                                     .on(self.draft.close_action == CloseAction::Tray)
                                     .theme(t)
                                     .track_focus(&self.close_focus[0])
@@ -2017,7 +2142,7 @@ impl Render for SettingsDialogView {
                                     })),
                             )
                             .child(
-                                HudOption::new("set-close-quit", "앱 종료")
+                                HudOption::new("set-close-quit", tr::exit_app())
                                     .on(self.draft.close_action == CloseAction::Quit)
                                     .theme(t)
                                     .track_focus(&self.close_focus[1])
@@ -2032,7 +2157,7 @@ impl Render for SettingsDialogView {
                         div()
                             .text_color(t.ink_soft)
                             .hud_type(HudType::Note)
-                            .child("헤더 \"닫기\", Alt+F4, macOS 닫기가 모두 이 설정을 따릅니다(트레이 숨김 시 미니 바는 열리지 않음). 헤더 \"접기\"는 항상 상단 미니 바로 접고, 헤더·트레이 \"종료\"는 늘 앱 전체를 끕니다."),
+                            .child(tr::close_hint()),
                     ),
             )
             // 2. 끝난 타이머 재사용
@@ -2054,34 +2179,31 @@ impl Render for SettingsDialogView {
                                 div()
                                     .text_color(t.ink)
                                     .hud_type(HudType::Sub)
-                                    .child("끝난 타이머"),
+                                    .child(tr::reuse_finished()),
                             )
-                            .child(
+                            .children(tr::secondary(|| {
                                 div()
                                     .text_color(t.ink_soft)
                                     .hud_type(HudType::EnMicro)
-                                    .child("REUSE FINISHED"),
-                            ),
+                                    .child("REUSE FINISHED")
+                            })),
                     )
                     .child(
-                        HudToggle::new(
-                            "set-reuse",
-                            "끝난 단발 타이머·알람에 \"다시 시작\" 버튼 표시 (기본 켜짐)",
-                        )
-                        .checked(self.draft.reuse_finished)
-                        .theme(t)
-                        .track_focus(&self.reuse_focus)
-                        .accessibility_id("settings-reuse-toggle")
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.draft.reuse_finished = !v.draft.reuse_finished;
-                            cx.notify();
-                        })),
+                        HudToggle::new("set-reuse", tr::reuse_label())
+                            .checked(self.draft.reuse_finished)
+                            .theme(t)
+                            .track_focus(&self.reuse_focus)
+                            .accessibility_id("settings-reuse-toggle")
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.draft.reuse_finished = !v.draft.reuse_finished;
+                                cx.notify();
+                            })),
                     )
                     .child(
                         div()
                             .text_color(t.ink_soft)
                             .hud_type(HudType::Note)
-                            .child("끄면 완료 보드·끝난 행에서 \"다시 시작\" 버튼을 숨깁니다. 명령이 달린 타이머는 재사용 시 승인 대기로 돌아갑니다."),
+                            .child(tr::reuse_hint()),
                     ),
             )
             // 3. 외부 명령 승인 자동 팝업 (N14 · UC-24)
@@ -2103,34 +2225,31 @@ impl Render for SettingsDialogView {
                                 div()
                                     .text_color(t.ink)
                                     .hud_type(HudType::Sub)
-                                    .child("외부 명령 승인"),
+                                    .child(tr::approval_popup()),
                             )
-                            .child(
+                            .children(tr::secondary(|| {
                                 div()
                                     .text_color(t.ink_soft)
                                     .hud_type(HudType::EnMicro)
-                                    .child("AUTO APPROVAL POPUP"),
-                            ),
+                                    .child("AUTO APPROVAL POPUP")
+                            })),
                     )
                     .child(
-                        HudToggle::new(
-                            "set-auto-approval-popup",
-                            "외부 CLI·MCP 명령 등록 시 승인 팝업 자동 열기",
-                        )
-                        .checked(self.draft.auto_approval_popup)
-                        .theme(t)
-                        .track_focus(&self.auto_approval_focus)
-                        .accessibility_id("settings-auto-approval-popup")
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.draft.auto_approval_popup = !v.draft.auto_approval_popup;
-                            cx.notify();
-                        })),
+                        HudToggle::new("set-auto-approval-popup", tr::popup_label())
+                            .checked(self.draft.auto_approval_popup)
+                            .theme(t)
+                            .track_focus(&self.auto_approval_focus)
+                            .accessibility_id("settings-auto-approval-popup")
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.draft.auto_approval_popup = !v.draft.auto_approval_popup;
+                                cx.notify();
+                            })),
                     )
                     .child(
                         div()
                             .text_color(t.ink_soft)
                             .hud_type(HudType::Note)
-                            .child("끄면 자동 팝업을 띄우지 않으며, 메인 창 목록의 \"승인…\" 버튼으로 수동 승인은 계속할 수 있습니다(기본 켜짐 · UC-24)."),
+                            .child(tr::popup_hint()),
                     ),
             )
             // 4. 종류별 발화 알림
@@ -2149,17 +2268,21 @@ impl Render for SettingsDialogView {
                                 div()
                                     .text_color(t.ink)
                                     .hud_type(HudType::Sub)
-                                    .child("종류별 발화 알림"),
+                                    .child(tr::by_kind()),
                             )
-                            .child(
+                            .children(tr::secondary(|| {
                                 div()
                                     .text_color(t.ink_soft)
                                     .hud_type(HudType::EnMicro)
-                                    .child("NOTIFY BY KIND"),
-                            )
+                                    .child("NOTIFY BY KIND")
+                            }))
                             .child(div().flex_1())
-                            .child(div().text_color(t.ink_soft).hud_type(HudType::Note)
-                                .child("소리를 꺼도 미리 들을 수 있습니다.")),
+                            .child(
+                                div()
+                                    .text_color(t.ink_soft)
+                                    .hud_type(HudType::Note)
+                                    .child(tr::muted_hint()),
+                            ),
                     )
                     .child(div().flex().flex_col().gap(px(dim::S2)).children(kind_rows))
                     .child(div().w_full().flex().gap(px(dim::S2)).children(other_cues))
@@ -2168,7 +2291,7 @@ impl Render for SettingsDialogView {
                             .pt(px(dim::S1))
                             .text_color(t.ink_soft)
                             .hud_type(HudType::Note)
-                            .child("초기 기본값: 세 종류 모두 소리 켬 · OS 알림 + 앱 팝업. 실패 정지·결과 유실은 늘 앱 팝업, 놓침(missed)은 늘 OS 알림 + 완료 보드(변경 불가). Enter로 저장하지 않음(Esc = 취소)."),
+                            .child(tr::notify_hint()),
                     ),
             )
             .when_some(self.save_error.as_deref(), |d, err| {
@@ -2182,7 +2305,7 @@ impl Render for SettingsDialogView {
 pub struct ApproveState {
     pub id: String,
     pub title: String,
-    pub schedule_desc: String,
+    pub schedule: seal_timer::schedule::Schedule,
     pub spec: CommandSpec,
     pub snapshot: ApproveSnapshot,
     pub store_dir: PathBuf,
@@ -2212,7 +2335,7 @@ impl ApproveState {
         ApproveState {
             id,
             title: timer.title.clone(),
-            schedule_desc: model::describe(&timer.schedule),
+            schedule: timer.schedule.clone(),
             spec,
             snapshot,
             store_dir,
@@ -2258,22 +2381,20 @@ pub fn render_approve_dialog(
                     div()
                         .text_color(t.ink)
                         .hud_type(HudType::Sub)
-                        .child(state.title.clone()),
+                        .child(mixed(state.title.clone(), HudType::Sub)),
                 )
                 .child(
                     div()
                         .text_color(t.ink_soft)
                         .hud_type(HudType::Note)
-                        .child(format!("· {}", state.schedule_desc)),
+                        .child(format!("· {}", model::describe(&state.schedule))),
                 ),
         )
         .child(
             div()
                 .text_color(t.ink_soft)
                 .hud_type(HudType::Note)
-                .child(format!(
-                    "아래 명령을 이 내용 그대로 실행합니다. 총 {chars}자 · {lines}줄 — 스크롤해서 끝까지 확인하세요."
-                )),
+                .child(tr::command_intro(chars, lines)),
         );
 
     // N5-R1-01: 높이 상한(164px) + 상시 스크롤바 + 숨은 문자 \u{XXXX} 빨강 하이라이트.
@@ -2312,15 +2433,20 @@ pub fn render_approve_dialog(
             .min_w_0()
             .text_color(t.ink)
             .hud_type(HudType::Code)
-            .child(format!("(데이터 폴더) {}", state.store_dir.display()))
+            .child(mixed(
+                tr::data_folder(state.store_dir.display()),
+                HudType::Code,
+            ))
             .into_any_element(),
     };
 
-    let timeout_val = div().text_color(t.ink).hud_type(HudType::Ui).child(format!(
-        "{} ({}초)",
-        model::fmt_secs(spec.timeout_secs.into()).unwrap_or_default(),
-        spec.timeout_secs
-    ));
+    let timeout_val = div()
+        .text_color(t.ink)
+        .hud_type(HudType::Ui)
+        .child(tr::timeout_value(
+            model::fmt_secs(spec.timeout_secs.into()).unwrap_or_default(),
+            spec.timeout_secs,
+        ));
 
     // SHA-256 64자 전문(대화상자를 연 시점의 해시 = approve_now에 넘기는 값).
     let hash_val = div()
@@ -2338,10 +2464,7 @@ pub fn render_approve_dialog(
         .border_color(t.line)
         .text_color(t.ink_soft)
         .hud_type(HudType::Caption)
-        .child(
-            "승인하면 바로 활성이 되어 다음 회차부터 실행됩니다. 일시정지였던 타이머도 풀립니다. \
-             이 창을 연 뒤 명령이 바뀌면 승인은 실패합니다.",
-        );
+        .child(tr::approve_hint());
 
     let body = div()
         .w_full()
@@ -2350,15 +2473,21 @@ pub fn render_approve_dialog(
         .gap(px(dim::S3))
         .child(what)
         .children(model::command_warning(spec).map(|w| warning_line(w, &t)))
-        .child(form_field_row("명령", "COMMAND", false, cmd_box, &t))
-        .child(form_field_row("위치", "CWD", false, cwd_el, &t))
-        .child(form_field_row("제한", "TIMEOUT", false, timeout_val, &t))
-        .child(form_field_row("해시", "SHA-256", false, hash_val, &t))
+        .child(form_field_row(tr::command(), "COMMAND", false, cmd_box, &t))
+        .child(form_field_row(tr::cwd(), "CWD", false, cwd_el, &t))
+        .child(form_field_row(
+            tr::limit(),
+            "TIMEOUT",
+            false,
+            timeout_val,
+            &t,
+        ))
+        .child(form_field_row(tr::hash(), "SHA-256", false, hash_val, &t))
         .child(f10_warn);
 
     // N5-R1-03: 거부(삭제)와 승인은 `click_only()`로 Enter·Space 실행을 원천 차단. 첫 포커스는 닫기.
     let actions = vec![
-        HudButton::new("approve-reject", "거부(삭제)…", "REJECT")
+        HudButton::new("approve-reject", tr::reject(), "REJECT")
             .danger()
             .click_only()
             .theme(t)
@@ -2366,13 +2495,13 @@ pub fn render_approve_dialog(
             .accessibility_id("approve-reject")
             .on_click(on_reject)
             .into_any_element(),
-        HudButton::new("approve-close", "닫기", "CLOSE")
+        HudButton::new("approve-close", tr::close(), "CLOSE")
             .theme(t)
             .track_focus(&state.close_focus)
             .accessibility_id("approve-close")
             .on_click(on_close)
             .into_any_element(),
-        HudButton::new("approve-ok", "승인", "APPROVE")
+        HudButton::new("approve-ok", tr::approve(), "APPROVE")
             .go()
             .click_only()
             .theme(t)
@@ -2384,13 +2513,13 @@ pub fn render_approve_dialog(
 
     HudDialogFrame::new(
         "approve-dialog",
-        "승인요청",
+        tr::approval_required(state.id.to_ascii_uppercase()),
         format!("APPROVAL REQUIRED · {}", state.id.to_ascii_uppercase()),
         640.0,
         body,
     )
     .hazard(true)
-    .aria_label("명령 승인")
+    .aria_label(tr::approval())
     .actions(actions)
     .theme(t)
 }
@@ -2442,17 +2571,17 @@ pub fn render_delete_dialog(
     let up = state.id.to_ascii_uppercase();
     let (ko, en, aria, desc) = if state.from_approve {
         (
-            "거부·삭제",
+            tr::reject_delete(&up),
             format!("REJECT AND DELETE · {up}"),
-            "거부하고 삭제",
-            "이 명령을 승인하지 않고 타이머를 삭제합니다. 되돌릴 수 없습니다.",
+            tr::reject_label().to_owned(),
+            tr::reject_hint(),
         )
     } else {
         (
-            "삭제",
+            tr::delete_timer(&up),
             format!("DELETE TIMER · {up}"),
-            "타이머 삭제",
-            "타이머를 삭제합니다. 실행 중인 명령은 끝까지 돌고 결과는 이력에 남습니다.",
+            tr::delete_timer(&up),
+            tr::delete_hint(),
         )
     };
 
@@ -2465,18 +2594,18 @@ pub fn render_delete_dialog(
             div()
                 .text_color(t.ink)
                 .hud_type(HudType::Sub)
-                .child(state.title.clone()),
+                .child(mixed(state.title.clone(), HudType::Sub)),
         )
         .child(div().text_color(t.ink).hud_type(HudType::Body).child(desc));
 
     let actions = vec![
-        HudButton::new("delete-cancel", "취소", "CANCEL")
+        HudButton::new("delete-cancel", tr::cancel(), "CANCEL")
             .theme(t)
             .track_focus(&state.cancel_focus)
             .accessibility_id("delete-cancel")
             .on_click(on_cancel)
             .into_any_element(),
-        HudButton::new("delete-ok", "삭제", "DELETE")
+        HudButton::new("delete-ok", tr::delete(), "DELETE")
             .danger()
             .click_only()
             .theme(t)
@@ -2535,10 +2664,7 @@ pub fn render_clear_done_dialog(
 ) -> HudDialogFrame {
     let t = HudTheme::normal();
     let c = state.counts;
-    let breakdown = format!(
-        "총 {}건 삭제 대상: 완료된 명령 타이머 {}건 · 알림 전용 타이머 {}건",
-        c.total, c.command_count, c.notify_count
-    );
+    let breakdown = tr::clear_counts(c.total, c.command_count, c.notify_count);
     let body = div()
         .w_full()
         .flex()
@@ -2558,25 +2684,23 @@ pub fn render_clear_done_dialog(
             div()
                 .text_color(t.ink)
                 .hud_type(HudType::Body)
-                .child(
-                    "완료된 단발 타이머만 삭제합니다. 실행 중·승인 대기·일시정지·놓침(MISSED) 타이머는 건드리지 않으며 실행 이력 기록은 남습니다.",
-                ),
+                .child(tr::clear_hint()),
         )
         .child(
             div()
                 .text_color(t.ink_soft)
                 .hud_type(HudType::Note)
-                .child("안전 확인: Enter·Space 키로는 실행되지 않으며, 마우스 클릭으로만 확정됩니다."),
+                .child(tr::pointer_hint()),
         );
 
     let actions = vec![
-        HudButton::new("clear-done-cancel", "취소", "CANCEL")
+        HudButton::new("clear-done-cancel", tr::cancel(), "CANCEL")
             .theme(t)
             .track_focus(&state.cancel_focus)
             .accessibility_id("clear-done-cancel")
             .on_click(on_cancel)
             .into_any_element(),
-        HudButton::new("clear-done-ok", "완료 비우기", "CLEAR DONE")
+        HudButton::new("clear-done-ok", tr::clear_done(), "CLEAR DONE")
             .danger()
             .click_only()
             .theme(t)
@@ -2588,13 +2712,13 @@ pub fn render_clear_done_dialog(
 
     HudDialogFrame::new(
         "clear-done-dialog",
-        "완료 비우기",
+        tr::clear_done(),
         "CLEAR COMPLETED ONE-SHOTS",
         520.0,
         body,
     )
     .hazard(c.command_count > 0)
-    .aria_label("완료 비우기 확인")
+    .aria_label(tr::clear_confirm())
     .actions(actions)
     .theme(t)
 }
@@ -2611,7 +2735,7 @@ enum ApprovalPopupMode {
 pub struct ApprovalPopupItem {
     pub id: String,
     pub title: String,
-    pub schedule_desc: String,
+    pub schedule: seal_timer::schedule::Schedule,
     pub spec: CommandSpec,
     pub snapshot: ApproveSnapshot,
     pub store_dir: PathBuf,
@@ -2624,7 +2748,7 @@ impl ApprovalPopupItem {
         Some(ApprovalPopupItem {
             id,
             title: timer.title.clone(),
-            schedule_desc: model::describe(&timer.schedule),
+            schedule: timer.schedule.clone(),
             spec,
             snapshot,
             store_dir,
@@ -2642,11 +2766,17 @@ pub enum ApprovalPopupAction {
 pub type ApprovalActionFn =
     Rc<dyn Fn(ApprovalPopupAction, &ApprovalPopupItem, &mut Window, &mut App)>;
 
+pub enum PopupError {
+    Changed,
+    Approval(String),
+    Delete(String),
+}
+
 pub struct ApprovalPopupView {
     item: ApprovalPopupItem,
     queue_total: usize,
     mode: ApprovalPopupMode,
-    error_banner: Option<(SharedString, SharedString)>,
+    error_banner: Option<PopupError>,
     on_action: ApprovalActionFn,
     root_focus: FocusHandle,
     reject_focus: FocusHandle,
@@ -2720,14 +2850,9 @@ impl ApprovalPopupView {
         }
     }
 
-    pub fn set_error_banner(
-        &mut self,
-        heading: impl Into<SharedString>,
-        msg: impl Into<SharedString>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_error_banner(&mut self, error: PopupError, cx: &mut Context<Self>) {
         self.mode = ApprovalPopupMode::Review;
-        self.error_banner = Some((heading.into(), msg.into()));
+        self.error_banner = Some(error);
         cx.notify();
     }
 
@@ -2755,19 +2880,19 @@ impl Render for ApprovalPopupView {
         let up_id = self.item.id.to_ascii_uppercase();
         let (title_ko, title_en, aria) = match self.mode {
             ApprovalPopupMode::Review => (
-                "승인요청",
+                tr::external_approval(&up_id),
                 format!("APPROVAL REQUIRED · {up_id} · EXTERNAL"),
-                "외부 명령 승인 요청",
+                tr::external_approval(&up_id),
             ),
             ApprovalPopupMode::ConfirmReject => (
-                "거부·삭제",
+                tr::reject_delete(&up_id),
                 format!("REJECT AND DELETE · {up_id}"),
-                "거부하고 삭제",
+                tr::reject_label().to_owned(),
             ),
         };
 
         let queue_chip = (self.queue_total > 1).then(|| {
-            let label = format!("대기 중 1 / {}", self.queue_total);
+            let label = tr::queue(self.queue_total);
             div()
                 .id("popup-approve-queue")
                 .role(Role::Status)
@@ -2813,13 +2938,13 @@ impl Render for ApprovalPopupView {
                             .hud_type(HudType::Title)
                             .child(title_ko),
                     )
-                    .child(
+                    .children(tr::secondary(|| {
                         div()
                             .mt(px(3.))
                             .text_color(t.ink_soft)
                             .hud_type(HudType::En)
-                            .child(title_en),
-                    ),
+                            .child(title_en)
+                    })),
             )
             .children(queue_chip)
             .child(
@@ -2855,25 +2980,32 @@ impl Render for ApprovalPopupView {
                                 div()
                                     .text_color(t.ink)
                                     .hud_type(HudType::Sub)
-                                    .child(self.item.title.clone()),
+                                    .child(mixed(self.item.title.clone(), HudType::Sub)),
                             )
                             .child(
                                 div()
                                     .text_color(t.ink_soft)
                                     .hud_type(HudType::Note)
-                                    .child(format!("· {} · 외부 등록", self.item.schedule_desc)),
+                                    .child(tr::external(model::describe(&self.item.schedule))),
                             ),
                     )
                     .child(
                         div()
                             .text_color(t.ink_soft)
                             .hud_type(HudType::Note)
-                            .child(format!(
-                                "아래 명령을 이 내용 그대로 실행합니다. 총 {chars}자 · {lines}줄 — 스크롤해서 끝까지 확인하세요."
-                            )),
+                            .child(tr::command_intro(chars, lines)),
                     );
 
-                let err_band = self.error_banner.as_ref().map(|(heading, msg)| {
+                let err_band = self.error_banner.as_ref().map(|err| {
+                    let (heading, msg) = match err {
+                        PopupError::Changed => (tr::changed(), tr::changed_hint().to_owned()),
+                        PopupError::Approval(e) => {
+                            (tr::approval_failure(), tr::approve_error(tr::diagnostic(e)))
+                        }
+                        PopupError::Delete(e) => {
+                            (tr::delete_failure(), tr::delete_error(tr::diagnostic(e)))
+                        }
+                    };
                     div()
                         .id("popup-approve-error")
                         .role(Role::Alert)
@@ -2901,14 +3033,9 @@ impl Render for ApprovalPopupView {
                                     div()
                                         .text_color(t.danger)
                                         .hud_type(HudType::Caption)
-                                        .child(heading.clone()),
+                                        .child(heading),
                                 )
-                                .child(
-                                    div()
-                                        .text_color(t.ink)
-                                        .hud_type(HudType::Note)
-                                        .child(msg.clone()),
-                                ),
+                                .child(div().text_color(t.ink).hud_type(HudType::Note).child(msg)),
                         )
                 });
 
@@ -2948,15 +3075,21 @@ impl Render for ApprovalPopupView {
                         .min_w_0()
                         .text_color(t.ink)
                         .hud_type(HudType::Code)
-                        .child(format!("(데이터 폴더) {}", self.item.store_dir.display()))
+                        .child(mixed(
+                            tr::data_folder(self.item.store_dir.display()),
+                            HudType::Code,
+                        ))
                         .into_any_element(),
                 };
 
-                let timeout_val = div().text_color(t.ink).hud_type(HudType::Ui).child(format!(
-                    "{} ({}초)",
-                    model::fmt_secs(spec.timeout_secs.into()).unwrap_or_default(),
-                    spec.timeout_secs
-                ));
+                let timeout_val =
+                    div()
+                        .text_color(t.ink)
+                        .hud_type(HudType::Ui)
+                        .child(tr::timeout_value(
+                            model::fmt_secs(spec.timeout_secs.into()).unwrap_or_default(),
+                            spec.timeout_secs,
+                        ));
 
                 let hash_val = div()
                     .id("popup-approve-sha256")
@@ -2973,10 +3106,7 @@ impl Render for ApprovalPopupView {
                     .border_color(t.line)
                     .text_color(t.ink_soft)
                     .hud_type(HudType::Caption)
-                    .child(
-                        "승인은 명령·위치·제한시간 전체에 적용됩니다. 승인하면 바로 활성이 되어 다음 회차부터 실행됩니다(일시정지 해제). \
-                         이 창을 연 뒤 명령이 바뀌면 승인은 실패합니다.",
-                    );
+                    .child(tr::approve_all());
 
                 div()
                     .w_full()
@@ -2986,10 +3116,16 @@ impl Render for ApprovalPopupView {
                     .child(what)
                     .children(model::command_warning(spec).map(|w| warning_line(w, &t)))
                     .children(err_band)
-                    .child(form_field_row("명령", "COMMAND", false, cmd_box, &t))
-                    .child(form_field_row("위치", "CWD", false, cwd_el, &t))
-                    .child(form_field_row("제한", "TIMEOUT", false, timeout_val, &t))
-                    .child(form_field_row("해시", "SHA-256", false, hash_val, &t))
+                    .child(form_field_row(tr::command(), "COMMAND", false, cmd_box, &t))
+                    .child(form_field_row(tr::cwd(), "CWD", false, cwd_el, &t))
+                    .child(form_field_row(
+                        tr::limit(),
+                        "TIMEOUT",
+                        false,
+                        timeout_val,
+                        &t,
+                    ))
+                    .child(form_field_row(tr::hash(), "SHA-256", false, hash_val, &t))
                     .child(f10_warn)
                     .into_any_element()
             }
@@ -3039,18 +3175,20 @@ impl Render for ApprovalPopupView {
                                         div()
                                             .text_color(t.ink)
                                             .hud_type(HudType::Sub)
-                                            .child(self.item.title.clone()),
+                                            .child(mixed(self.item.title.clone(), HudType::Sub)),
                                     )
                                     .child(
-                                        div()
-                                            .text_color(t.ink_soft)
-                                            .hud_type(HudType::Note)
-                                            .child(format!("· {}", self.item.schedule_desc)),
+                                        div().text_color(t.ink_soft).hud_type(HudType::Note).child(
+                                            format!("· {}", model::describe(&self.item.schedule)),
+                                        ),
                                     ),
                             )
-                            .child(div().text_color(t.ink).hud_type(HudType::Body).child(
-                                "이 명령을 승인하지 않고 타이머를 삭제합니다. 되돌릴 수 없습니다.",
-                            ))
+                            .child(
+                                div()
+                                    .text_color(t.ink)
+                                    .hud_type(HudType::Body)
+                                    .child(tr::reject_hint()),
+                            )
                             .child(cmd_preview),
                     )
                     .into_any_element()
@@ -3080,13 +3218,13 @@ impl Render for ApprovalPopupView {
                 let on_ok = self.on_action.clone();
                 let item_ok = self.item.clone();
                 (
-                    "포인터 클릭 전용 · Enter/Space 차단",
+                    tr::click_only(),
                     vec![
                         div()
                             .flex_none()
                             .occlude()
                             .child(
-                                HudButton::new("popup-approve-reject", "거부(삭제)…", "REJECT")
+                                HudButton::new("popup-approve-reject", tr::reject(), "REJECT")
                                     .danger()
                                     .click_only()
                                     .theme(t)
@@ -3102,7 +3240,7 @@ impl Render for ApprovalPopupView {
                             .flex_none()
                             .occlude()
                             .child(
-                                HudButton::new("popup-approve-close", "닫기", "CLOSE")
+                                HudButton::new("popup-approve-close", tr::close(), "CLOSE")
                                     .theme(t)
                                     .track_focus(&self.close_focus)
                                     .accessibility_id("popup-approve-close")
@@ -3115,7 +3253,7 @@ impl Render for ApprovalPopupView {
                             .flex_none()
                             .occlude()
                             .child(
-                                HudButton::new("popup-approve-ok", "승인", "APPROVE")
+                                HudButton::new("popup-approve-ok", tr::approve(), "APPROVE")
                                     .go()
                                     .click_only()
                                     .theme(t)
@@ -3133,13 +3271,13 @@ impl Render for ApprovalPopupView {
                 let on_del = self.on_action.clone();
                 let item_del = self.item.clone();
                 (
-                    "삭제: 포인터 전용 · Enter/Space 차단",
+                    tr::delete_only(),
                     vec![
                         div()
                             .flex_none()
                             .occlude()
                             .child(
-                                HudButton::new("popup-reject-cancel", "취소", "CANCEL")
+                                HudButton::new("popup-reject-cancel", tr::cancel(), "CANCEL")
                                     .theme(t)
                                     .track_focus(&self.reject_cancel_focus)
                                     .accessibility_id("popup-reject-cancel")
@@ -3153,7 +3291,7 @@ impl Render for ApprovalPopupView {
                             .flex_none()
                             .occlude()
                             .child(
-                                HudButton::new("popup-reject-confirm", "삭제", "DELETE")
+                                HudButton::new("popup-reject-confirm", tr::delete(), "DELETE")
                                     .danger()
                                     .click_only()
                                     .theme(t)
@@ -3375,41 +3513,46 @@ impl Render for PopupView {
         };
 
         let kind_ko = match self.notice.schedule_kind {
-            Some(ScheduleKind::Countdown) => "1회 · 카운트다운",
-            Some(ScheduleKind::Interval) => "반복 타이머",
-            Some(ScheduleKind::Alarm) => "시각 알람",
-            None => "알림 이벤트",
+            Some(ScheduleKind::Countdown) => tr::one_shot(),
+            Some(ScheduleKind::Interval) => tr::interval_timer(),
+            Some(ScheduleKind::Alarm) => tr::alarm_timer(),
+            None => tr::event(),
         };
 
         // 구조화 3행 텔레메트리
         let rows: [(&'static str, &'static str, String, bool); 3] = match spec.severity {
             AlertSeverity::Fired => [
-                ("발화", "FIRED", self.seen_hms.clone(), false),
-                ("종류", "KIND", kind_ko.to_string(), false),
+                (tr::fired(), "FIRED", self.seen_hms.clone(), false),
+                (tr::kind(), "KIND", kind_ko.to_string(), false),
                 (
                     if spec.show_media {
-                        "미디어"
+                        tr::media()
                     } else {
-                        "내용"
+                        tr::detail()
                     },
                     if spec.show_media { "MEDIA" } else { "DETAIL" },
                     if spec.show_media {
                         format!("{}.gif", spec.gif_name)
                     } else {
-                        self.notice.body.clone()
+                        tr::notice_body(&self.notice).to_owned()
                     },
                     false,
                 ),
             ],
             AlertSeverity::Failed => [
-                ("시도", "TRIES", "3/3 소진 · 일시정지".into(), true),
-                ("시각", "SEEN", self.seen_hms.clone(), true),
-                ("내용", "DETAIL", self.notice.body.clone(), false),
+                (tr::tries(), "TRIES", tr::exhausted_paused().into(), true),
+                (tr::time(), "SEEN", self.seen_hms.clone(), true),
+                (
+                    tr::detail(),
+                    "DETAIL",
+                    tr::notice_body(&self.notice).to_owned(),
+                    false,
+                ),
             ],
             AlertSeverity::Lost => [
-                ("유형", "EVENT", format!("{kind_ko} · 결과 유실"), false),
-                ("확인", "SEEN", self.seen_hms.clone(), false),
-                ("안내", "HINT", "끝난 타이머·이력에서 확인".into(), false),
+                (tr::event_type(), "EVENT", tr::result_lost(kind_ko), false),
+                (tr::seen(), "SEEN", self.seen_hms.clone(), false),
+                (tr::hint(), "HINT", tr::check_history().into(), false),
             ],
         };
 
@@ -3446,12 +3589,12 @@ impl Render for PopupView {
                                             .hud_type(HudType::Caption)
                                             .child(ko),
                                     )
-                                    .child(
+                                    .children(tr::secondary(|| {
                                         div()
                                             .text_color(t.ink_soft)
                                             .hud_type(HudType::EnMicro)
-                                            .child(en),
-                                    ),
+                                            .child(en)
+                                    })),
                             )
                             .child(
                                 div()
@@ -3459,7 +3602,7 @@ impl Render for PopupView {
                                     .min_w_0()
                                     .text_color(if is_danger { t.danger } else { t.ink })
                                     .hud_type(HudType::Ui)
-                                    .child(val),
+                                    .child(mixed(val, HudType::Ui)),
                             )
                     })),
             )
@@ -3533,7 +3676,10 @@ impl Render for PopupView {
                                             .truncate()
                                             .text_color(t.ink)
                                             .hud_type(HudType::Section)
-                                            .child(self.notice.title.clone()),
+                                            .child(mixed(
+                                                self.notice.title.clone(),
+                                                HudType::Section,
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -3614,12 +3760,12 @@ impl Render for PopupView {
                                         div()
                                             .text_color(t.ink_soft)
                                             .hud_type(HudType::Caption)
-                                            .child("닫기"),
+                                            .child(tr::close()),
                                     ),
                             )
                             .child(
                                 div().flex_none().occlude().child(
-                                    HudButton::new("popup-close", "닫기", "CLOSE")
+                                    HudButton::new("popup-close", tr::close(), "CLOSE")
                                         .small()
                                         .theme(t)
                                         .track_focus(&self.close_focus)
@@ -3720,7 +3866,7 @@ mod tests {
         assert_eq!(missed.tone, NoticeTone::Missed);
         assert_eq!(missed.title_ko.as_ref(), "승인됨 · 지난 회차");
         assert_eq!(missed.title_en.as_ref(), "MISSED");
-        assert!(missed.body.contains(MISSED_MSG));
+        assert!(missed.body.contains(tr::missed_message()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
