@@ -180,3 +180,47 @@ N8 BLOCKED · N9 out of scope
 22. (N12a-core) **끝난 단발 타이머 재사용**(요구 4, `formal/FINDINGS.md` F23 — 세부 해석 (a)~(e)는 사용자 결정 대기, 모델 해석으로 구현). Lean 이벤트 `reuse`(D022: 구현 전 모델·증명): Active에서만, 결과 = `State.init command`와 같되 `running` 유지(명령 타이머 Pending·승인 해제, 알림 전용 Active, `failures`·`retryWait`·`last` 초기화). 끝남(F14 완료·F22 missed) 판정은 스케줄이라 모델 밖이며 `schedule::finished`(GUI `done`과 같은 판정)를 `Store::reuse`가 store 락 한 구간 안에서 먼저 확인한다. Rust는 `created_at`(스케줄 기준점)을 재사용 시각으로 옮기고 `last_due`·`approved_at`을 지우며, 이력은 그대로 두고 `kind = reuse` 감사 레코드(이전 기준점·마지막 회차·무효화한 승인 시각·명령 해시)를 덧붙인다. **CLI·MCP에는 노출하지 않는다(GUI 전용)**. 이유: (1) 요구가 완료 보드의 GUI 버튼이다. (2) 에이전트는 이미 `add`로 같은 설정의 새 타이머를 만들 수 있어 노출해도 능력은 늘지 않고 공격면만 는다. (3) 승인 상태를 바꾸는 진입점(`approve`, `reuse`)을 GUI에만 두어 결정 3의 CLI/MCP 보안 검토 범위를 그대로 유지한다. (4) 재사용이 명령을 다시 활성화하지 않음(Pending)은 정리 `reuse_command_pending`·`reuse_needs_new_approval`과 conformance fixture가 보장하지만, CLI/MCP 경로가 없으면 그 경로의 오용 시나리오 자체가 없다. 설정 `reuseFinished`는 GUI 버튼 표시용이고 코어는 검사하지 않는다(보안 게이트가 아님).
 23. (N12a-core) **`settings.json` 스키마**(요구 2·4·6): `SEAL_TIMER_HOME\settings.json`, 모듈 `src/settings.rs`. 필드(camelCase): `closeAction` = `"tray"`(기본) | `"quit"`, `reuseFinished`(기본 true), `notify.{countdown,interval,alarm}` = `{sound: bool, methods: ["banner"|"edge_glow"|"os_toast"|"app_popup", ...]}`(interval = 반복). 기본값은 N12 이전 동작과 같다: 모든 종류 `sound = true`(OS 토스트의 시스템 알림음, 결정 9), `methods = [os_toast, app_popup]`(앱 팝업은 지금처럼 알림 전용 발화·실패에 뜸 — 어느 알림에 어느 방식을 쓰는지는 N12c). 파일이 없거나 필드가 빠지면 serde 기본값. 알 수 없는 최상위 필드는 보존(`extra`, 다시 저장해도 유지), `notify.<종류>` 안의 알 수 없는 필드는 무시. 잘못된 값·손상 파일은 기본값 + 오류 문자열을 돌려주고 파일은 건드리지 않으며, 그 상태에서 저장하면 원본을 `settings.json.bad-<unix ms>`로 옮긴 뒤 쓴다(데이터 손실 없음). 저장은 `timers.json`과 같은 임시 파일 → fsync → rename(`store::write_atomic`). 쓰는 쪽은 단일 인스턴스 GUI뿐이라 store 락은 쓰지 않는다. CLI/MCP 노출 없음.
 24. (N12a-core) **타이머별 알림 오버라이드**(요구 6): `Timer.notify = {sound?: bool, methods?: [...]}`, `#[serde(default)]`, 비어 있으면 저장하지 않아 기존 `timers.json`을 그대로 읽고 다시 써도 형식이 같다(이전 파일 읽기 테스트). 빠진 항목은 종류 기본값을 따른다(`Settings::notify_for`). 오버라이드는 **명령 승인 해시(F15)에 들어가지 않고** 상태 전이도 아니다(`Store::set_notify`, GUI 전용): 승인은 "무엇을 실행하는가"(명령·cwd·타임아웃)에 대한 동의이고 알림 방식은 실행 내용을 바꾸지 않으므로, 소리·알림만 바꿨다고 재승인을 요구하면 승인 대화상자의 의미가 흐려진다. 로드 검증은 명령 원문에서만 해시를 다시 계산하므로 오버라이드 변경은 강등을 일으키지 않는다(테스트).
+
+## N13 EVA HUD 재디자인 · 고정 1100×720 · 접기 미니 바 (2026-12-12 추가)
+
+근거: `reports\N13\COORDINATOR-HANDOFF-N13.md`(run `run_5dbf461cdb19`, Item 150), `reports\N13\taste-analysis.md`, `reports\N13\ux-spec.md`, `taste\eva-hud\index.html`(r4, sha256 `d8ca17e16d484695c27085594b29b9b99c8923255d2f07932d485c1994188770`), `design\screens\index.html`(r9, 36개 아트보드, sha256 `3893e325c4d74da6087bf2267223d4e677dc99cb4d4af853c85ef21f7501e08c`). Lean: not applicable(표시·창 제어·미니 바 UI 변경만; `src/cli.rs`, `src/mcp.rs`, `formal/`, 상태 머신·저장소 불변식 무변경).
+
+25. (N13a-design) **디자인 기준·토큰·폰트 갱신**: N13 구현(`N13b-impl`)의 디자인 단일 원천은 `design\screens\index.html` r9(sha256 `3893e325c4d74da6087bf2267223d4e677dc99cb4d4af853c85ef21f7501e08c`) 및 `reports\N13\ux-spec.md`다.
+    - 토큰 갱신(`src/ui/hud/theme.rs`): `--taste-done` `#35ffb0 → #58fd9b`(15.28:1), `--taste-amber` `#f2b134 → #f6bb2c`(11.57:1), `--hud-done-off` `rgba(88,253,155,.12)`, `--hud-done-glow` `rgba(88,253,155,.5)`, 추가 치수·불투명도(`--hud-radius-slab: 3px`, `--hud-radius-verdict: 6px`, `--hud-bw-verdict: 3px`, `--hud-o-spine: .55`, `--hud-o-blink: .2`).
+    - 폰트 추가(`src/ui/hud/fonts.rs`, `assets/fonts/`): 경보 판정어·스탬프·해저드 중앙 판용 `Archivo Narrow 700`(`ArchivoNarrow-Bold.ttf`)을 번들 추가하고 `HudType`에 `Verdict`(40/44), `VerdictSm`(18/20), `Stamp`(16/20), `Slot`(22/24), `Slab`(15/17), `EnBold`(12/18), `EnMed`(12/15)를 추가한다.
+
+26. (N13a-design) **요구 1 — 왼쪽 타이머 목록 계기판 덱 (`uc01-main`, `uc08-states`, `uc08b-actions`, `uc15-hot`, `uc02-empty`)**:
+    - 사용자가 커스텀 GIF/미디어를 설정하지 않은 경우 빈 `"GIF FIRED"` / `"GIF idle"` 와이어프레임 상자를 모든 화면(목록 행·빈 화면·경보창·배너·재사용)에서 전면 제거한다.
+    - 미디어가 실제 첨부된 항목에만 제목 옆 소형 `[||| GIF]` 배지(`18px`)를 표시한다.
+    - `388px` 목록 열을 `2px` 연속 척추선 + `12×12` 상태 램프 + 슬롯 ID(`T1..Tn`) + 제목/메타 + 소형 12필 분절 미터(좁은 폭 폴백 시 ≤12필 또는 숨김) + 7세그먼트 잔여 시간 + 9상태 슬랩(`ACTIVE`/`RUNNING`, `HOT <1m` 빨강 솔리드+500ms 램프 점멸, `RETRY` 잉크+민트 재시도 칸, `FAILED` 빨강 외곽+12px 해저드 띠, `PAUSED` 보조 잉크 중공, `AWAITING` 앰버, `SUSPECT` 앰버+빨강 바, `DONE` 민트 솔리드, `MISSED` 앰버+빨강 해저드)으로 재구성한다.
+    - 명령 타이머의 결정 14/F16 불변식(경고 띠·명령 전문·`\u{XXXX}` 강조·상시 스크롤바·cwd·타임아웃·승인 시각/변조 의심)은 그대로 유지한다.
+    - `DetailView`(`src/ui/hud/views.rs`)의 고정 문구 `"발화 시 OS 토스트와 GIF 팝업으로 알립니다"`를 `Settings::notify_for(kind, &timer.notify)` 기반 동적 채널 요약 문구로 교체한다(테마 GIF가 있고 `app_popup`이 켜진 경우에만 `· 테마 GIF 첨부됨` 부기).
+
+27. (N13a-design) **요구 2 — 오른쪽 끝난/놓친 타이머 트리아지 보드 (`uc12-finished`, `uc12b-compact`, `uc17-reuse`)**:
+    - 50/50 분할과 떠 있는 장식 민트 날개 바를 전면 제거한다.
+    - **`missed > 0`:** 상단에 모따기 주의 카드(`2px #f6bb2c`, 좌상단 `12px` 45° 모따기, `12px` 주의 해저드 띠, 빨강 `MISSED` 스탬프, 예약 시각·원인·경과 시간, 1클릭 `다시 실행 RERUN` / `확인 DISMISS`)를 우선 배치한다. 명령 타이머의 `RERUN`은 `Store::reuse`를 호출해 반드시 `Pending`(재승인 필요, `UC-17`)으로 진입한다.
+    - **`missed == 0` 접힘 규칙:** 반쪽 빈 화면을 절대 만들지 않는다. 헤더 `놓침 0 · ALL CLEAR` 이중 테두리 민트 칩 + `28px` 1줄 확인 띠로 접고 패널 전체 높이를 `DONE` 로그에 할당한다.
+    - **`DONE` 로그:** `2px` 척추선 오른쪽에 부착형 3단 민트 쉐브론 램프(진입 시 100ms 아래→위 1회 점등), 슬롯 ID, 제목(+ 첨부 시만 `[||| GIF]`), 일정, 7세그 완료 시각(`#58fd9b`), 결과 칩(`알림 NOTIFY` / `종료 EXIT 0`), `완료 비우기` 보조 동작, 하단 선택 요약 + `다시 시작 REUSE`(설정 연동) / `이력 HISTORY` / `편집 EDIT` / `삭제 DELETE`.
+
+28. (N13a-design) **요구 3 — 프레임리스 EVA 경보 팝업 & 상단 배너 조화 (`uc10-fired`, `uc11-failed`, `uc11b-lost`, `uc19-banner`)**:
+    - 경보 팝업(`356×396`, `WindowDecorations::Client`, `canvas()` + `PathBuilder` 모따기 이중 테두리 `2px` 외곽 `14px` 모따기 + `1px` 내곽 `3px` 안쪽 `9px` 모따기, `18px` 대칭 45° 정적 해저드 띠 + 중앙 등급 판, `2px` 등급 바, 제목+슬롯, `3px` 잉크 선, 부제, `Archivo Narrow 700 40/44` 박스 판정어, 3행 텔레메트리, `Esc` 안내 + 단일 안전 `닫기 CLOSE` 버튼).
+    - 3등급 구분: `FIRED`(잉크 프레임 · `경보 ALERT` · 민트 `TIME UP` · `SCHED/FIRED/KIND`, 사용자 미디어 첨부 시에만 `TIME UP` 옆 `92×56` 썸네일 표시), `FAILED`(빨강 프레임 · 500ms 점멸 `경고 WARNING` 판 · 빨강 `EXEC FAILED` · `TRIES/EXIT/CMD`), `LOST`(주의 `#f6bb2c` 프레임 · `주의 CAUTION` · 주의 박스 안 빨강 `MISSED EVENT` · `SCHED/SEEN/HINT`).
+    - WCAG 2.3.1 안전: 영상의 5Hz 점멸 금지. 판정어는 열릴 때 `0 → 0.28 → 1`(100ms) 1회 점등 후 유지; 500ms(1Hz) 점멸은 `FAILED` 중앙 판 텍스트에만 허용(감속 모션 시 즉시 정적). 빈 곳 드래그 + `닫기` `.occlude()`, `F9`/`UC-17` 단일 닫기 안전 유지.
+    - 상단 배너(`uc19-banner`, `560×104`): 경보창과 동일한 대칭 `14px` 해저드 띠·중앙 등급 판·`2px` 바·소형 판정 칩(`TIME UP` / `EXEC FAILED` / `MISSED EVENT`) 공유, 빈 GIF 상자 제거, 8칸 1초 TTL(호버·포커스 일시정지).
+
+29. (N13a-design) **요구 4 — 고정 `1100×720` 메인 창, 2개 창 제어(`접기` · `닫기`), 항상 위 접기 미니 바 (`uc23-minibar`, `layout`, `motion`, `spec-gpui`)**:
+    - **고정 크기:** `WindowOptions { is_resizable: false, window_min_size: None, .. }`, 고정 `1100×720`. Windows는 `WS_THICKFRAME`·`WS_MAXIMIZEBOX` 제거 및 리사이즈 히트/더블클릭 최대화 제거; macOS는 `NSWindowStyleMaskResizable` 해제 및 줌 버튼 비활성.
+    - **창 제어 2개만(`접기` · `닫기`):** 최소화(`win-min`)·최대화(`win-max`) 전면 제거. 양 OS 메인 헤더에 `접기`와 `닫기`만 배치(`.occlude()` 필수).
+      - `닫기`: `settings.close_action` 준수(`CloseAction::Tray` = 미니 바 없이 트레이로 숨김; `CloseAction::Quit` = 미니 바·오버레이 포함 앱 전체 종료). HUD `닫기`, `Alt+F4`, macOS 닫기 모두 단일 경로로 통합.
+      - `접기`: 메인 창을 숨기고 상단 중앙에 항상 위 수평 미니 바(`480×48`, `WindowKind::PopUp`, `is_resizable: false`, Windows `HWND_TOPMOST` + `WS_EX_TOOLWINDOW`, macOS `NSFloatingWindowLevel` + `setHidesOnDeactivate(false)` + `setCanHide(false)`)를 연다. 몸통 드래그 + `펼치기` `.occlude()`. `펼치기` 클릭·트레이 `"열기"`·두 번째 인스턴스 깨움 시 고정 `1100×720` 메인 창을 복원하고 미니 바를 닫는다.
+    - **우선순위 선택기 & 좌→우 슬라이드(`src/ui/hud/logic.rs`):** 순수 함수 `select_minibar_target(timers, now)`가 활성·실행·재시도 중 가장 빨리 끝나는 항목(최소 `next_fire_at`, 동률 시 `id` 오름차순 결정적 타이브레이크)을 선택하고 없으면 `STANDBY`를 반환한다. 현재 표시 항목이 완료·정지·삭제로 교체되면 `overflow_hidden()` 뷰포트 안에서 좌→우 슬라이드(`outgoing 0 → +W`, `incoming -W → 0`, 약 `300ms`)를 실행한다. `cx.reduce_motion()`이면 `0ms` 즉시 교체. 애니메이션 프레임 루프는 **미니 바가 보이고 전환 중일 때만** 실행하고 완료·숨김 즉시 종료해 유휴 CPU를 0으로 유지한다.
+
+### N13b-impl 구현·검증 테스트 케이스(필수 DoD)
+- **단위 테스트(`src/ui/**`):** 9상태 매핑, 동적 알림 전용 문구(GIF 미첨부/첨부/채널 조합), `missed == 0` 접힘 판정, `select_minibar_target`(최소 남은 시간·ID 타이브레이크·`STANDBY` 폴백), `MiniBarSlide` 진행률(`0→1`·`reduce_motion` 즉시 완료·완료 후 유휴 종료), `CloseAction::Tray`/`Quit` 분기, `HudTheme` r4 토큰(`#58fd9b`/`#f6bb2c`) 검증.
+- **실행·시각 E2E(`reports\N13\b\verify-n13.ps1` + 회귀 `e2e.ps1`, 원자적 `heavy.lock`):**
+  1. 고정 `1100×720` 비리사이즈 검증(`WS_THICKFRAME`·`WS_MAXIMIZEBOX` 부재) + 헤더 2버튼(`접기`·`닫기`) + 왼쪽 9상태 계기판 덱(빈 `GIF FIRED` 상자 0건).
+  2. 오른쪽 끝난 타이머 보드 `missed == 0`(`ALL CLEAR` 접힘) 및 `missed > 0`(상단 트리아지 카드 + `RERUN`/`DISMISS`) + `UC-17` 명령 재승인 경고 확인.
+  3. 프레임리스 경보 팝업(`FIRED`·`FAILED`·`LOST`) + 드래그 + `.occlude()` `닫기` 클릭 + `Esc` + 상단 배너(`uc19-banner`) 조화 캡처.
+  4. `접기` → 메인 창 숨김 & 상단 중앙 `HWND_TOPMOST` 미니 바 표시 → 타이머 완료 시 좌→우 슬라이드 전환 확인 → `펼치기`(및 트레이 복원)로 `1100×720` 복귀 & 미니 바 종료.
+  5. `닫기` 동작(`CloseAction::Tray` 트레이 숨김·미니 바 미개방 vs `CloseAction::Quit` 프로세스 완전 종료).
+  6. 보호 경로(`AGENTS.md`, `src/cli.rs`, `src/mcp.rs`, `formal/`) 0 diff 및 macOS `#[cfg(target_os = "macos")]` 컴파일 호환 유지.
