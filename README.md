@@ -216,6 +216,7 @@ cargo test --locked
 ```
 
 - 테스트를 돌릴 때는 사용자 실제 데이터 폴더를 건드리지 않도록 항상 임시 `SEAL_TIMER_HOME`과 `SEAL_TIMER_NO_LAUNCH=1`을 함께 사용하세요.
+- 로컬 `.app` 번들 생성과 기기별 확인 절차는 [macOS 개발·실기 검증 가이드](docs/macos-dev.md)를 참고하세요.
 - 상태 머신 전이·승인 불변식을 변경할 때는 Lean 4 형식 명세([`formal/`](formal/README.md))를 먼저 확인·증명하고 `fixtures/traces.json` 적합성 테스트를 함께 통과해야 합니다.
 
 ### GitHub Actions 워크플로
