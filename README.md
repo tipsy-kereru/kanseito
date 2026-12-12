@@ -107,18 +107,18 @@ seal-timer rm t1
 | `seal-timer [--hidden]` | 데스크톱 GUI 실행 (`--hidden`이면 트레이 상주) | `-V, --version`, `-h, --help` |
 | `add --title <T> (--in\|--every\|--at ...)` | 타이머·알람 추가 | `--days`, `--cmd`, `--cwd`, `--timeout`(최대 `600s`), `--json` |
 | `list [--json]` | 전체 타이머 목록 조회 | AI/스크립트 연동 시 `--json` 권장 |
-| `show <ID> [--json]` | 특정 타이머 상세 조회 | 상태·명령·타임아웃·해시 포함 |
+| `show <ID> [--json]` | 특정 타이머 상세 조회 | 상태·명령·작업 폴더·타임아웃·승인 상태 포함 |
 | `pause <ID>` / `resume <ID>` | 일시정지 / 재개 | 재개 시 즉시 실행하지 않고 다음 회차부터 동작 |
 | `rm <ID>` | 타이머 삭제 | — |
 | `fire <ID>` | 즉시 실행(앱 없이도 CLI 단독 실행 가능) | 명령 실행 시 최대 `600s` 대기, `pending`/`paused` 거부 |
 | `runs <ID> [--limit N] [--json]` | 실행 이력 조회 | 기본 최근 20개(오래된 순 출력) |
-| `autostart <on\|off\|status>` | 로그인 시 `--hidden` 자동 시작 관리 | Windows: `HKCU\...\Run`, macOS: `LaunchAgent` |
+| `autostart <on\|off\|status [--json]>` | 로그인 시 `--hidden` 자동 시작 관리 | Windows: `HKCU\...\Run`, macOS: `LaunchAgent` |
 | `mcp` | stdio 기반 MCP 서버 실행 | AI 에이전트 하네스에서 실행 |
 
 ### 동작 세부 사항 및 종료 코드
 
 - **종료 코드 (`exit code`):** `0` 성공 · `1` 입력/인자 오류 · `2` 상태 때문에 거부(`pending`/`paused`에서 `fire` 호출 등) · `3` 내부/저장소 오류
-- **데이터 폴더:** 기본값은 `%USERPROFILE%\.seal-timer\`이며, `SEAL_TIMER_HOME` 환경 변수로 분리·변경할 수 있습니다(테스트·격리 환경 권장).
+- **데이터 폴더:** 기본값은 `%USERPROFILE%\.seal-timer\`(macOS `~/.seal-timer/`)이며, `SEAL_TIMER_HOME` 환경 변수로 분리·변경할 수 있습니다(테스트·격리 환경 권장).
 - **백그라운드 앱 자동 기동:** `add`, `pause`, `resume`, `rm` 성공 후 앱이 꺼져 있으면 `seal-timer --hidden` 실행을 시도합니다. `SEAL_TIMER_NO_LAUNCH=1`로 끌 수 있습니다. `fire`는 앱을 띄우지 않습니다.
 
 ---
