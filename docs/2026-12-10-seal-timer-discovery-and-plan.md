@@ -183,9 +183,9 @@ N8 BLOCKED · N9 out of scope
 
 ## N13 EVA HUD 재디자인 · 고정 1100×720 · 접기 미니 바 (2026-12-12 추가)
 
-근거: `reports\N13\COORDINATOR-HANDOFF-N13.md`(run `run_5dbf461cdb19`, Item 150), `reports\N13\taste-analysis.md`, `reports\N13\ux-spec.md`, `taste\eva-hud\index.html`(r4, sha256 `d8ca17e16d484695c27085594b29b9b99c8923255d2f07932d485c1994188770`), `design\screens\index.html`(r9, 36개 아트보드, sha256 `3893e325c4d74da6087bf2267223d4e677dc99cb4d4af853c85ef21f7501e08c`). Lean: not applicable(표시·창 제어·미니 바 UI 변경만; `src/cli.rs`, `src/mcp.rs`, `formal/`, 상태 머신·저장소 불변식 무변경).
+근거: `reports\N13\COORDINATOR-HANDOFF-N13.md`(run `run_5dbf461cdb19`, Item 150), `reports\N13\taste-analysis.md`, `reports\N13\ux-spec.md`, `taste\eva-hud\index.html`(r4, sha256 `d8ca17e16d484695c27085594b29b9b99c8923255d2f07932d485c1994188770`), `design\screens\index.html`(r9, 36개 아트보드, sha256 `25fc4d15b0c5afa4c64166758e99720a2591f682600c0f9610d3134aaeee650a`). Lean: not applicable(표시·창 제어·미니 바 UI 변경만; `src/cli.rs`, `src/mcp.rs`, `formal/`, 상태 머신·저장소 불변식 무변경).
 
-25. (N13a-design) **디자인 기준·토큰·폰트 갱신**: N13 구현(`N13b-impl`)의 디자인 단일 원천은 `design\screens\index.html` r9(sha256 `3893e325c4d74da6087bf2267223d4e677dc99cb4d4af853c85ef21f7501e08c`) 및 `reports\N13\ux-spec.md`다.
+25. (N13a-design) **디자인 기준·토큰·폰트 갱신**: N13 구현(`N13b-impl`)의 디자인 단일 원천은 `design\screens\index.html` r9(sha256 `25fc4d15b0c5afa4c64166758e99720a2591f682600c0f9610d3134aaeee650a`) 및 `reports\N13\ux-spec.md`다.
     - 토큰 갱신(`src/ui/hud/theme.rs`): `--taste-done` `#35ffb0 → #58fd9b`(15.28:1), `--taste-amber` `#f2b134 → #f6bb2c`(11.57:1), `--hud-done-off` `rgba(88,253,155,.12)`, `--hud-done-glow` `rgba(88,253,155,.5)`, 추가 치수·불투명도(`--hud-radius-slab: 3px`, `--hud-radius-verdict: 6px`, `--hud-bw-verdict: 3px`, `--hud-o-spine: .55`, `--hud-o-blink: .2`).
     - 폰트 추가(`src/ui/hud/fonts.rs`, `assets/fonts/`): 경보 판정어·스탬프·해저드 중앙 판용 `Archivo Narrow 700`(`ArchivoNarrow-Bold.ttf`)을 번들 추가하고 `HudType`에 `Verdict`(40/44), `VerdictSm`(18/20), `Stamp`(16/20), `Slot`(22/24), `Slab`(15/17), `EnBold`(12/18), `EnMed`(12/15)를 추가한다.
 
@@ -200,7 +200,11 @@ N8 BLOCKED · N9 out of scope
     - 50/50 분할과 떠 있는 장식 민트 날개 바를 전면 제거한다.
     - **`missed > 0`:** 상단에 모따기 주의 카드(`2px #f6bb2c`, 좌상단 `12px` 45° 모따기, `12px` 주의 해저드 띠, 빨강 `MISSED` 스탬프, 예약 시각·원인·경과 시간, 1클릭 `다시 실행 RERUN` / `확인 DISMISS`)를 우선 배치한다. 명령 타이머의 `RERUN`은 `Store::reuse`를 호출해 반드시 `Pending`(재승인 필요, `UC-17`)으로 진입한다.
     - **`missed == 0` 접힘 규칙:** 반쪽 빈 화면을 절대 만들지 않는다. 헤더 `놓침 0 · ALL CLEAR` 이중 테두리 민트 칩 + `28px` 1줄 확인 띠로 접고 패널 전체 높이를 `DONE` 로그에 할당한다.
-    - **`DONE` 로그:** `2px` 척추선 오른쪽에 부착형 3단 민트 쉐브론 램프(진입 시 100ms 아래→위 1회 점등), 슬롯 ID, 제목(+ 첨부 시만 `[||| GIF]`), 일정, 7세그 완료 시각(`#58fd9b`), 결과 칩(`알림 NOTIFY` / `종료 EXIT 0`), `완료 비우기` 보조 동작, 하단 선택 요약 + `다시 시작 REUSE`(설정 연동) / `이력 HISTORY` / `편집 EDIT` / `삭제 DELETE`.
+    - **`DONE` 로그:** `2px` 척추선 오른쪽에 부착형 3단 민트 쉐브론 램프(진입 시 100ms 아래→위 1회 점등), 슬롯 ID, 제목(+ 첨부 시만 `[||| GIF]`), 일정, 7세그 완료 시각(`#58fd9b`), 결과 칩(`알림 NOTIFY` / `종료 EXIT 0`), `완료 비우기 CLEAR DONE` 보조 동작, 하단 선택 요약 + `다시 시작 REUSE` / `이력 HISTORY` / `편집 EDIT` / `삭제 DELETE`. 완료·놓침 **명령** 타이머가 선택된 경우 하단 동작 바로 위에 빨강 해저드 `UC-17` 재승인 경고 띠(`재사용하면 기존 승인이 풀려 승인 대기로 돌아갑니다`)를 반드시 표시한다.
+    - **단일 민트 바·`reuse_finished`·`완료 비우기` 안전 규약:**
+      - `settings.reuse_finished == false`이면 모든 `Store::reuse` UI 진입점 — 하단 `다시 시작 REUSE`와 `MISSED` 카드 `다시 실행 RERUN` **둘 다** 숨긴다.
+      - 단일 민트 바(`한 화면에 민트 바는 하나`): `missed > 0`(`uc12-finished` State A, `uc12b-compact`)일 때는 주 민트 바를 `MISSED` 트리아지 `다시 실행 RERUN`에만 두고 하단 `다시 시작 REUSE`는 중립 테두리를 사용한다(`missed == 0` State B에서만 하단 `다시 시작 REUSE`에 단일 민트 바).
+      - `완료 비우기 CLEAR DONE`은 항상 `HudDialogFrame` 포인터 전용 확인 대화상자(`N5-R1-03`, `Enter`/`Space` 차단)를 거쳐 삭제될 완료 단발 타이머 개수(명령 타이머 vs 알림 전용 구분 표시)를 확인한 뒤에만 삭제하며, 완료된 명령 타이머를 확인 없이 단클릭으로 삭제하지 않는다.
 
 28. (N13a-design) **요구 3 — 프레임리스 EVA 경보 팝업 & 상단 배너 조화 (`uc10-fired`, `uc11-failed`, `uc11b-lost`, `uc19-banner`)**:
     - 경보 팝업(`356×396`, `WindowDecorations::Client`, `canvas()` + `PathBuilder` 모따기 이중 테두리 `2px` 외곽 `14px` 모따기 + `1px` 내곽 `3px` 안쪽 `9px` 모따기, `18px` 대칭 45° 정적 해저드 띠 + 중앙 등급 판, `2px` 등급 바, 제목+슬롯, `3px` 잉크 선, 부제, `Archivo Narrow 700 40/44` 박스 판정어, 3행 텔레메트리, `Esc` 안내 + 단일 안전 `닫기 CLOSE` 버튼).
