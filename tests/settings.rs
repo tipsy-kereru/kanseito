@@ -33,6 +33,7 @@ fn missing_file_gives_current_behavior_defaults() {
     assert_eq!(s, Settings::default());
     assert_eq!(s.close_action, CloseAction::Tray);
     assert!(s.reuse_finished);
+    assert!(s.auto_approval_popup, "N14: 외부 명령 승인 팝업 기본 켜짐");
     let base = KindNotify {
         sound: true,
         methods: [NotifyMethod::OsToast, NotifyMethod::AppPopup].into(),
@@ -56,6 +57,7 @@ fn partial_file_fills_missing_fields_with_defaults() {
     assert_eq!(error, None);
     assert_eq!(s.close_action, CloseAction::Quit);
     assert!(s.reuse_finished, "빠진 필드 = 기본값");
+    assert!(s.auto_approval_popup, "빠진 autoApprovalPopup = 기본 true");
     assert!(!s.notify.alarm.sound);
     assert_eq!(s.notify.alarm.methods, KindNotify::default().methods);
     assert!(s.notify.interval.sound);
@@ -127,6 +129,8 @@ fn invalid_values_are_errors_not_silent_defaults() {
     for text in [
         r#"{"closeAction": "minimize"}"#,
         r#"{"reuseFinished": "yes"}"#,
+        r#"{"autoApprovalPopup": "yes"}"#,
+        r#"{"auto_approval_popup": 1}"#,
         r#"{"notify": {"alarm": {"methods": ["siren"]}}}"#,
         r#"[]"#,
     ] {
@@ -183,6 +187,83 @@ fn save_creates_missing_directory_automatically() {
     let loaded = settings::load(&nested);
     assert_eq!(loaded.error, None);
     assert_eq!(loaded.settings, s);
+}
+
+// ---- N14: 외부 명령 승인 팝업 토글(`autoApprovalPopup`) ----
+
+#[test]
+fn auto_approval_popup_serializes_camel_case_and_defaults_true() {
+    let d = dir();
+    let s = Settings::default();
+    assert!(s.auto_approval_popup);
+    settings::save(d.path(), &s).unwrap();
+    let raw: Value = serde_json::from_slice(&fs::read(settings::path(d.path())).unwrap()).unwrap();
+    assert_eq!(raw["autoApprovalPopup"], json!(true), "정규 키는 camelCase");
+    assert!(
+        raw.get("auto_approval_popup").is_none(),
+        "snake_case로 쓰지 않음"
+    );
+
+    // 다른 필드만 있는 이전 파일은 기본 true.
+    let d2 = dir();
+    fs::write(settings::path(d2.path()), r#"{"closeAction": "tray"}"#).unwrap();
+    let l = settings::load(d2.path());
+    assert_eq!(l.error, None);
+    assert!(l.settings.auto_approval_popup);
+}
+
+#[test]
+fn auto_approval_popup_loads_canonical_and_snake_case_alias() {
+    for text in [
+        r#"{"autoApprovalPopup": false}"#,
+        r#"{"auto_approval_popup": false}"#,
+    ] {
+        let d = dir();
+        fs::write(settings::path(d.path()), text).unwrap();
+        let l = settings::load(d.path());
+        assert_eq!(l.error, None, "{text}");
+        assert!(!l.settings.auto_approval_popup, "{text}");
+        assert!(
+            l.settings.extra.is_empty(),
+            "별칭 키는 미지 필드(extra)로 새지 않음: {text}"
+        );
+        // 다시 저장하면 정규 camelCase 키 하나만 남는다.
+        settings::save(d.path(), &l.settings).unwrap();
+        let raw: Value =
+            serde_json::from_slice(&fs::read(settings::path(d.path())).unwrap()).unwrap();
+        assert_eq!(raw["autoApprovalPopup"], json!(false), "{text}");
+        assert!(raw.get("auto_approval_popup").is_none(), "{text}");
+    }
+}
+
+#[test]
+fn auto_approval_popup_atomic_roundtrip_preserves_unknown_fields() {
+    let d = dir();
+    fs::write(
+        settings::path(d.path()),
+        r#"{"closeAction": "quit", "futureThing": {"k": [3]}, "autoApprovalPopup": true}"#,
+    )
+    .unwrap();
+    let mut s = settings::load(d.path()).settings;
+    assert!(s.auto_approval_popup);
+    s.auto_approval_popup = false;
+    settings::save(d.path(), &s).unwrap();
+    assert_eq!(
+        files(d.path()),
+        vec!["settings.json".to_string()],
+        "임시 파일 없음(원자적 저장)"
+    );
+    let raw: Value = serde_json::from_slice(&fs::read(settings::path(d.path())).unwrap()).unwrap();
+    assert_eq!(raw["autoApprovalPopup"], json!(false));
+    assert_eq!(
+        raw["futureThing"],
+        json!({"k": [3]}),
+        "최상위 미지 필드 보존"
+    );
+    assert_eq!(raw["closeAction"], json!("quit"));
+    let back = settings::load(d.path()).settings;
+    assert_eq!(back, s);
+    assert!(!back.auto_approval_popup);
 }
 
 // ---- 타이머별 오버라이드 + 이전 timers.json 호환 ----

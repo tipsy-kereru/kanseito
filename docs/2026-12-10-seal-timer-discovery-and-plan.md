@@ -228,3 +228,49 @@ N8 BLOCKED · N9 out of scope
   4. `접기` → 메인 창 숨김 & 상단 중앙 `HWND_TOPMOST` 미니 바 표시 → 타이머 완료 시 좌→우 슬라이드 전환 확인 → `펼치기`(및 트레이 복원)로 `1100×720` 복귀 & 미니 바 종료.
   5. `닫기` 동작(`CloseAction::Tray` 트레이 숨김·미니 바 미개방 vs `CloseAction::Quit` 프로세스 완전 종료).
   6. 보호 경로(`AGENTS.md`, `src/cli.rs`, `src/mcp.rs`, `formal/`) 0 diff 및 macOS `#[cfg(target_os = "macos")]` 컴파일 호환 유지.
+
+## N14 외부 CLI·MCP 명령 타이머 자동 독립 승인 팝업 — Option A (2026-12-12 추가)
+
+근거: `reports\N14\COORDINATOR-HANDOFF-N14.md`(run `run_5dbf461cdb19`, Item 151), `reports\N14\ux-spec.md`, `design\screens\index.html`(r10, 37개 아트보드, sha256 `684ea212e0f1842f17adeffb00a7056c7addd9c9fa03fe4cc6df87fef7d16a59`), 슈퍼바이저 `settings.json` 키 확정(`msg_e93fe79d2d88` / `msg_a5306331e492`). Lean: not applicable(표시·설정·GUI 팝업 오케스트레이션 변경만; 상태 머신·저장소 불변식·`formal/` 무변경).
+
+30. (N14a-design) **설정 스키마 및 `UC-16` 설정 토글 (`src/settings.rs`, `SettingsDialogView`)**:
+    - `Settings`에 `pub auto_approval_popup: bool` 필드를 추가한다(기본값 `true`, `#[serde(default = "default_true", alias = "auto_approval_popup")]`).
+    - `Settings` 구조체의 `rename_all = "camelCase"` 규약(`closeAction`, `reuseFinished`)과 일관되게 `settings.json` 직렬화 정식 키는 **`autoApprovalPopup`**(camelCase)이며, 역직렬화 시 `alias = "auto_approval_popup"`(snake_case)도 수용하고 알 수 없는 최상위 필드(`extra`)를 보존한다. 원자적 저장(`settings::save`)과 손상 파일 `.bad-<ms>` 백업을 유지하며 CLI·MCP에 노출하지 않는다.
+    - `UC-16` 설정 대화상자(`끝난 타이머`와 `종류별 발화 알림` 사이)에 `외부 명령 승인` (`AUTO APPROVAL POPUP`) 섹션과 토글 `"외부 CLI·MCP 명령 등록 시 승인 팝업 자동 열기"`(기본 ON, `accessibility_id("settings-auto-approval-popup")`)를 추가하고, 꺼도 메인 창 목록에서 수동 승인이 계속 가능함을 안내한다(`Enter`로 저장 불가 유지).
+
+31. (N14a-design) **외부 승인 대기 감지·15초 콜드 스타트 신선도·유휴 폴링 0 불변식 (`src/ui/hud/logic.rs`, `src/ui/window.rs`)**:
+    - 순수·단위 테스트 가능한 큐/중복 제거 상태 머신(`PendingPopupTracker`): `(timer_id, approval_hash)` 키 집합 `seen_pending: HashSet<(String, String)>`과 결정적 `(created_at, id)` 오름차순 FIFO 큐 `pending_queue: VecDeque<(String, String)>`를 관리한다.
+    - **GUI 내부 억제:** 메인 창 내부 추가(`HudFormView`)·편집(`Store::set_command`)·재사용(`Store::reuse`)·수동 승인 대화상자 열기는 즉시 `(id, approval_hash)`를 `seen_pending`에 등록해 중복 독립 팝업을 차단한다.
+    - **유휴 폴링 0 불변식:** 메인 창이 트레이 숨김 또는 미니 바 접힘(`live == false`) 상태일 때는 기존 2초 `timers_file_sig` 메타데이터 `stat` 루프(`background_spawn`)를 그대로 재사용하며 파일 시그니처가 변하지 않으면 **`cx.notify()`를 0회** 유지한다. 변경 감지 시에만 `timers.json`을 읽어 트레이·미니 바·승인 큐를 갱신한다. `live == true`에서는 `Main` 스냅샷 리로드·설정 변경·시작 시점에 동일하게 동기화한다.
+    - **해시 변경 재트리거 & 정리:** `Phase::Pending`이 아니게 되거나 해시가 바뀐 항목은 `seen_pending`·`pending_queue`에서 정리한다. 보류(닫기)된 타이머라도 외부에서 `cmd`/`cwd`/`timeout`이 변경되면 새 `approval_hash`가 미확인 상태가 되어 재진입한다(`Timer.notify` 변경은 F15에 따라 해시 무변경).
+    - **15초 콜드 스타트 신선도 창(`startup_now`):** 앱 시작 시(CLI `add --cmd` / MCP `timer_add`가 `--hidden` 자동 실행한 경우 포함) `startup_now - created_at > 15s`인 기존 `Pending` 타이머는 팝업 없이 `seen_pending`에 무음 시드해 부팅/재시작 스팸을 방지하고, `startup_now - created_at <= 15s`(작은 음수 시계 오차 보수적 허용)인 신선한 `Pending` 타이머는 `auto_approval_popup == true`일 때 즉시 큐에 넣어 팝업을 연다.
+
+32. (N14a-design) **독립 프레임리스 비활성화 승인 팝업 (`UC-24`, `ApprovalPopupView`)**:
+    - **크기·배치·미니 바 공존:** 고정 `640×640` 논리 px(`WindowKind::PopUp`, `WindowDecorations::Client`, `is_resizable: false`, `focus: false`). 주 모니터 작업 영역 수평 중앙·`y = 76`(상단 미니 바 `480×48` `y = 12..60` 아래 `16px` 간격)에 배치해 `Main`(`1100×720`)을 강제로 열지 않고 미니 바와 나란히 공존한다.
+    - **비활성화 최상위 플랫폼 계약:** Windows는 `WS_THICKFRAME | WS_MAXIMIZEBOX` 제거 + `HWND_TOPMOST | SWP_NOACTIVATE` + `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`(포커스 탈취 0, `GetForegroundWindow()` 유지); macOS는 `NSFloatingWindowLevel` + `NSWindowCollectionBehaviorCanJoinAllSpaces` + `setHidesOnDeactivate(false)` + `setCanHide(false)` + `orderFrontRegardless()`(`focus: false`).
+    - **신뢰·클릭재킹 방지 계약:** `ApproveState`(`UC-05`) 전문 검사 계약을 100% 유지한다(스크롤 가능한 명령 전문 `164px` + 숨은/bidi 문자 `\u{XXXX}` 빨강 강조 및 경고 띠 + `cwd` + `timeout` + 단일 스냅샷 64자 `SHA-256` + F10/F12 경고 문구 + 총 대기 건수 > 1일 때 `"대기 중 1 / N"` 앰버 칩). **`승인 APPROVE`·`거부(삭제)… REJECT`·2단계 `삭제 DELETE`는 반드시 `.click_only()`(포인터 클릭 전용, `Enter`/`Space` 원천 차단)**이며, 드래그 영역(`WindowControlArea::Drag`) 위의 모든 버튼·스크롤 영역은 `.occlude()`를 적용한다.
+    - **단일 창 큐·동작·교차 동기화:**
+      - 동시에 열리는 독립 `ApprovalPopupView`는 **항상 1개**다. 추가 외부 명령이 도착하면 큐 뒤에 붙이고 `"대기 중 1 / N"`만 갱신한다.
+      - `승인 APPROVE`(포인터 클릭): `Store::approve(id, snapshot.hash, &now)` 호출. 디스크 해시 불일치(F12) 시 승인하지 않고 팝업 내 빨강 `COMMAND CHANGED` 오류를 표시한다. 성공 시 트레이·`Main`·미니 바를 즉시 갱신하고 다음 유효 `Pending` 항목으로 진행하거나 창을 닫는다.
+      - `거부(삭제)… REJECT`(포인터 클릭): 단클릭 삭제 금지. 동일 팝업 내부를 `UC-07` 2단계 `거부·삭제` 확인 화면(`취소 CANCEL` + 포인터 전용 `.click_only()` `삭제 DELETE`)으로 전환해 확인 후에만 `Store::remove`를 실행하고 큐를 진행한다.
+      - `닫기 CLOSE` / `Esc`(포커스 시): `Phase::Pending` 유지(보류), `(id, hash)`를 세션 `seen_pending`에 유지해 해시 변경 전까지 재표시하지 않으며 다음 큐 항목으로 진행하거나 닫는다.
+      - **교차 뷰 동기화 & 앱 종료:** 팝업 표시 중 `Main`에서 동일 타이머를 승인·편집·삭제하면 팝업 컨트롤러가 즉시 동기화해 다음 항목으로 넘기거나 창을 닫는다. `CloseAction::Quit`·헤더/트레이 `종료` 시 열린 `ApprovalPopupView`를 함께 정리한다.
+
+33. (N14a-design) **보호 경로 0 diff 계약**:
+    - 기존 CLI/MCP 쓰기 경로가 이미 `Phase::Pending` 저장과 `--hidden` 자동 실행을 수행하므로 **`AGENTS.md`, `src/cli.rs`, `src/mcp.rs`, `src/instance.rs`, `formal/`**은 N14 전체에서 **0바이트 diff**를 유지한다.
+
+### N14b-impl 구현·검증 테스트 매트릭스(필수 DoD)
+- **단위 테스트(`src/settings.rs`, `tests/settings.rs`, `src/ui/hud/logic.rs`, `src/ui/hud/dialogs.rs`):**
+  1. `Settings::auto_approval_popup`: 누락 시 기본값 `true`, camelCase `"autoApprovalPopup"` 직렬화, snake_case `"auto_approval_popup"` 별칭 역직렬화, 원자적 저장 왕복, 미지 최상위 필드(`extra`) 보존.
+  2. `PendingPopupTracker` 콜드 스타트 15초 경계: `age <= 15s`(및 소폭 음수 시계 오차) 큐 적재 vs `age > 15s` 무음 시드.
+  3. GUI 내부 억제(`mark_seen`): GUI 추가·편집·재사용·수동 승인 시 중복 독립 팝업 미생성.
+  4. 해시 변경 재트리거 & 정리: `cmd`/`cwd`/`timeout` 변경 시 구 `(id, old_hash)` 제거 + 신 `(id, new_hash)` 재적재, 비-`Pending` 항목 정리.
+  5. 결정적 `(created_at, id)` FIFO 순서, 승인·거부·닫기(보류) 시 큐 진행 및 세션 재표시 방지, `auto_approval_popup = false` 억제, `Main` 교차 동기화.
+- **실행·시각 Windows GPUI E2E(`reports\N14\verify-n14.ps1` + 회귀 `e2e.ps1`, 격리 `%TEMP%` `SEAL_TIMER_HOME`, 원자적 `heavy.lock`, live `PID 24528` 무접촉):**
+  1. **숨김/트레이 + 외부 등록 비활성화 팝업:** 트레이 상주 상태에서 외부 `seal-timer add --cmd` → 포그라운드 테스트 창의 `GetForegroundWindow()` 불변 상태에서 독립 승인 팝업 표시 → `n14-01-auto-approve-hidden.png`.
+  2. **키보드 차단 + 포인터 승인:** `Enter`·`Space` 전송 시 `Phase::Pending` 유지 검증 → 실제 Win32 포인터 클릭으로 `승인 APPROVE` 실행 → `Phase::Active` 전환(`list --json`) 및 트레이 갱신 확인.
+  3. **2건 연속 큐 & 보류 진행:** 외부 `add --cmd` 2건 연속 등록 → 단일 팝업 `"대기 중 1 / 2"` 표시(`n14-02-approve-queue.png`) → `닫기 CLOSE` 시 1번 `Pending` 유지·재팝업 없음 + 즉시 2번 표시 확인.
+  4. **미니 바 + 독립 팝업 공존:** `접기`로 미니 바 표시 중 외부 `add --cmd` → `Main` 강제 열림 없이 미니 바 아래(`y = 76`)에 독립 팝업 공존 → `n14-03-minibar-plus-approve.png`.
+  5. **콜드 스타트 자동 실행 E2E:** 앱 미실행·격리 `SEAL_TIMER_HOME`(`SEAL_TIMER_NO_LAUNCH` 미설정)에서 외부 `seal-timer add --cmd` → `--hidden` 자동 실행 후 15초 신선도 창으로 독립 승인 팝업 자동 표시 확인 후 격리 테스트 프로세스만 종료.
+  6. **설정 토글 OFF 억제:** `UC-16` 설정 모달의 `auto_approval_popup` 토글 확인(`n14-04-settings-toggle.png`) → OFF 저장 후 추가 외부 `add --cmd` 시 자동 팝업 미표시 검증.
+  7. **정적/컴파일 게이트:** `cargo fmt --check`(0), `cargo clippy --locked --all-targets -- -D warnings`(0), `cargo test --locked`(0), `cargo build --release --locked`(0), macOS `#[cfg(target_os = "macos")]` 컴파일 호환, 보호 경로(`AGENTS.md`, `src/cli.rs`, `src/mcp.rs`, `src/instance.rs`, `formal/`) 0 diff.

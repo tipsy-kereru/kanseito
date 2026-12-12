@@ -1,8 +1,9 @@
 //! HUD 표시 규칙(순수 함수). 시안 `window.fmtRem`·`segH`·`meterBand`·`chevronOnce`·`mainSetup`과 같은 값을 낸다.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
-use jiff::{Timestamp, Zoned};
+use jiff::{SignedDuration, Timestamp, Zoned};
 use seal_timer::model::{Hash, MAX_RETRIES, Outcome, PauseReason, Phase};
 use seal_timer::schedule::{Schedule, ScheduleKind, next_due};
 use seal_timer::scheduler::{self, Notice, NoticeKind};
@@ -668,6 +669,12 @@ pub const MINIBAR_H: f32 = 48.0;
 pub const MINIBAR_TOP_OFFSET: f32 = 12.0;
 pub const MINIBAR_SLIDE_MS: u64 = 300;
 pub const MINIBAR_TICK_MS: u64 = 16;
+
+/// N14 Option A 독립 승인 팝업(`UC-24`) 치수·배치 및 콜드 스타트 신선도 상수.
+pub const COLD_START_FRESHNESS_SECS: i64 = 15;
+pub const APPROVAL_POPUP_W: f32 = 640.0;
+pub const APPROVAL_POPUP_H: f32 = 640.0;
+pub const APPROVAL_POPUP_TOP_OFFSET: f32 = 76.0;
 
 /// UC-19 배너 스택 슬롯 표. 각 슬롯은 `(열린 순서 시퀀스, 창 핸들)`을 담는다.
 /// 빈 슬롯(또는 이미 닫힌 창의 슬롯)을 먼저 쓰고, 만석이면 시퀀스가 가장 작은(가장 오래된)
@@ -1362,6 +1369,197 @@ pub fn resolve_close_action(action: CloseAction) -> CloseOutcome {
             close_minibar: true,
             quit_app: true,
         },
+    }
+}
+
+// ───── N14 Option A: 외부 CLI/MCP 명령 타이머 자동 승인 팝업 큐·중복 방지 상태 머신 ─────
+
+/// `Phase::Pending` 명령 타이머의 승인 해시(64자 hex)를 돌려준다(`ApproveSnapshot`/`Store::approve`와 동일 원천).
+pub fn pending_approval_hash(timer: &Timer) -> Option<String> {
+    if timer.state.phase != Phase::Pending {
+        return None;
+    }
+    timer.command.as_ref().map(|spec| spec.hash().0)
+}
+
+/// N14 독립 승인 팝업 큐·중복 방지·교차 동기화 상태 머신(순수 로직).
+/// - 키: `(timer_id, approval_hash_hex)` — 명령·cwd·제한시간 해시가 바뀌면 새 키로 재진입한다.
+/// - `seen_pending`: 이번 세션에서 이미 확인·보류·내부 GUI 생성/편집/재사용한 키 집합.
+/// - `pending_queue`: 아직 화면에 올리지 않은 FIFO 대기열(`(created_at, id)` 오름차순).
+/// - `active`: 현재 단일 독립 승인 팝업에 표시 중인 항목.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingPopupTracker {
+    seen_pending: HashSet<(String, String)>,
+    pending_queue: VecDeque<(String, String)>,
+    active: Option<(String, String)>,
+}
+
+impl PendingPopupTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn active_item(&self) -> Option<&(String, String)> {
+        self.active.as_ref()
+    }
+
+    /// 현재 표시 중인 항목을 포함한 전체 잔여 건수(`1 / N`의 `N`).
+    pub fn queue_len(&self) -> usize {
+        usize::from(self.active.is_some()) + self.pending_queue.len()
+    }
+
+    fn promote_if_idle(&mut self) {
+        if self.active.is_none() {
+            self.active = self.pending_queue.pop_front();
+        }
+    }
+
+    fn current_pending_map(timers: &Timers) -> HashMap<&str, (&Timer, String)> {
+        timers
+            .iter()
+            .filter_map(|(id, t)| pending_approval_hash(t).map(|h| (id.as_str(), (t, h))))
+            .collect()
+    }
+
+    fn prune_against(&mut self, current: &HashMap<&str, (&Timer, String)>) {
+        let is_valid = |item: &(String, String)| {
+            current
+                .get(item.0.as_str())
+                .is_some_and(|(_, h)| h == &item.1)
+        };
+        self.seen_pending.retain(&is_valid);
+        self.pending_queue.retain(&is_valid);
+        if let Some(act) = &self.active
+            && !is_valid(act)
+        {
+            self.active = None;
+        }
+    }
+
+    fn enqueue_unique(&mut self, key: (String, String)) {
+        if self.active.as_ref() == Some(&key) || self.pending_queue.contains(&key) {
+            return;
+        }
+        self.pending_queue.push_back(key);
+    }
+
+    /// 앱 시작 시(`--hidden` 콜드 스타트 포함) 기존 `Phase::Pending` 명령 타이머를 시드한다.
+    /// - 생성 후 `<= 15초`(작은 음수 시계 오차 포함): `seen_pending`에 등록 + `auto_approval_popup == true`면 큐 적재.
+    /// - 생성 후 `> 15초`: `seen_pending`에 무음 시드만 하고 팝업은 띄우지 않는다(재시작 스팸 방지).
+    pub fn seed_on_startup(
+        &mut self,
+        timers: &Timers,
+        startup_now: Timestamp,
+        auto_approval_popup: bool,
+    ) -> Option<(String, String)> {
+        let mut pending: Vec<(Timestamp, &str, String)> = timers
+            .iter()
+            .filter_map(|(id, t)| pending_approval_hash(t).map(|h| (t.created_at, id.as_str(), h)))
+            .collect();
+        pending.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+
+        let max_fresh = SignedDuration::from_secs(COLD_START_FRESHNESS_SECS);
+        for (created_at, id, hash) in pending {
+            let key = (id.to_string(), hash);
+            self.seen_pending.insert(key.clone());
+            let age = startup_now.duration_since(created_at);
+            if auto_approval_popup && age <= max_fresh {
+                self.enqueue_unique(key);
+            }
+        }
+        self.promote_if_idle();
+        self.active.clone()
+    }
+
+    /// 내부 GUI 동작(추가·편집·재사용·수동 승인 모달 열기)으로 생성/확인한 키를 기록해 중복 팝업을 막는다.
+    /// 현재 독립 팝업의 활성 항목(`active`) 또는 대기열(`pending_queue`)이 바뀌었으면 `true`를 돌려줘
+    /// 호출자가 팝업 항목 전환이나 `"대기 중 1 / N"` 배지 갱신을 즉시 동기화할 수 있게 한다.
+    pub fn mark_seen(&mut self, id: &str, hash: &str) -> bool {
+        let key = (id.to_string(), hash.to_string());
+        self.seen_pending.insert(key.clone());
+        let before_q = self.pending_queue.len();
+        self.pending_queue.retain(|item| item != &key);
+        let mut changed = self.pending_queue.len() != before_q;
+        if self.active.as_ref() == Some(&key) {
+            self.active = None;
+            self.promote_if_idle();
+            changed = true;
+        }
+        changed
+    }
+
+    /// 최신 `timers.json` 스냅샷과 동기화한다:
+    /// 1. 더 이상 `Pending`이 아니거나 해시가 바뀐 오래된 `(id, hash)`를 `seen_pending`/`pending_queue`/`active`에서 정리한다.
+    /// 2. 아직 보지 못한 `Pending` 명령 타이머를 `(created_at, id)` 오름차순으로 기록하고 `auto_approval_popup == true`면 큐에 넣는다.
+    pub fn sync_timers(
+        &mut self,
+        timers: &Timers,
+        auto_approval_popup: bool,
+    ) -> Option<(String, String)> {
+        let current = Self::current_pending_map(timers);
+        self.prune_against(&current);
+
+        let mut unseen: Vec<(Timestamp, &str, String)> = current
+            .iter()
+            .filter_map(|(id, (t, hash))| {
+                let key = ((*id).to_string(), hash.clone());
+                if self.seen_pending.contains(&key) {
+                    None
+                } else {
+                    Some((t.created_at, *id, hash.clone()))
+                }
+            })
+            .collect();
+        unseen.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+
+        for (_, id, hash) in unseen {
+            let key = (id.to_string(), hash);
+            self.seen_pending.insert(key.clone());
+            if auto_approval_popup {
+                self.enqueue_unique(key);
+            }
+        }
+        self.promote_if_idle();
+        self.active.clone()
+    }
+
+    /// 교차 동기화: 새 항목을 적재하지 않고, 무효화된 `seen_pending`/`pending_queue`/`active`만 정리해
+    /// 현재 표시 항목이 `Main`이나 외부에서 승인·편집·삭제됐으면 다음 유효 대기 항목으로 넘기거나 `None`을 돌려준다.
+    pub fn reconcile(&mut self, timers: &Timers) -> Option<(String, String)> {
+        let current = Self::current_pending_map(timers);
+        self.prune_against(&current);
+        self.promote_if_idle();
+        self.active.clone()
+    }
+
+    /// 팝업 내 사용자 동작(승인·거부 삭제·닫기 보류) 직후, 현재 `active`가 실제로 화면에
+    /// 표시된 `(id, hash)`와 일치할 때만 다음 대기 항목으로 넘긴다.
+    /// F12 변조 배너 표시 중 `sync_timers`가 이미 새 `(id, H_new)`나 다음 대기 항목으로
+    /// `active`를 교체해 둔 경우에는 미표시 `active`를 그대로 보존해 돌려준다.
+    /// 보류(`닫기`) 시 `(id, hash)`는 `seen_pending`에 남아 세션 중 다시 뜨지 않는다.
+    pub fn advance_if_active(&mut self, id: &str, hash: &str) -> Option<(String, String)> {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|(cur_id, cur_hash)| cur_id == id && cur_hash == hash)
+        {
+            self.active = self.pending_queue.pop_front();
+        }
+        self.active.clone()
+    }
+
+    /// 설정 `auto_approval_popup` 토글 변경 반영:
+    /// - OFF: 미표시 대기열을 비우고 현재 `Pending` 해시를 모두 `seen_pending`에 시드한다(열려 있는 팝업은 닫을 수 있게 유지).
+    /// - ON: 전환 직전 이미 있던 `Pending` 해시를 `seen_pending`에 시드해 이후 새로 들어오는 외부 항목만 띄운다.
+    pub fn set_auto_approval_popup(&mut self, enabled: bool, timers: &Timers) {
+        let current = Self::current_pending_map(timers);
+        self.prune_against(&current);
+        for (id, (_, hash)) in &current {
+            self.seen_pending.insert(((*id).to_string(), hash.clone()));
+        }
+        if !enabled {
+            self.pending_queue.clear();
+        }
     }
 }
 
@@ -2509,5 +2707,426 @@ mod tests {
         sort_finished_recent_first(&mut tied);
         let tied_ids: Vec<&str> = tied.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(tied_ids, vec!["t10", "t9", "t2", "t1", "zeta", "alpha"]);
+    }
+
+    // ---- N14 Option A: PendingPopupTracker 단위 테스트 ----
+
+    fn mk_pending_cmd_timer(created_at: Timestamp, cmd: &str, phase: Phase) -> Timer {
+        use seal_timer::model::TimerState;
+        let spec = CommandSpec {
+            command: cmd.into(),
+            cwd: None,
+            timeout_secs: 60,
+        };
+        let mut st = TimerState::new(Some(spec.hash()));
+        st.phase = phase;
+        if phase != Phase::Pending {
+            st.approved = st.command.clone();
+        }
+        Timer {
+            title: format!("cmd:{cmd}"),
+            schedule: Schedule::Interval { secs: 600 },
+            state: st,
+            command: Some(spec),
+            created_at,
+            last_due: None,
+            retry_at: None,
+            approved_at: if phase != Phase::Pending {
+                Some(created_at)
+            } else {
+                None
+            },
+            notify: Default::default(),
+        }
+    }
+
+    #[test]
+    fn tracker_cold_start_15s_freshness_boundary_and_toggle_off() {
+        let now = Timestamp::now();
+        let mut timers = Timers::new();
+        // age = 0s (fresh)
+        timers.insert(
+            "t_zero".into(),
+            mk_pending_cmd_timer(now, "echo 0", Phase::Pending),
+        );
+        // age = 15s (exact boundary -> fresh)
+        timers.insert(
+            "t_exact15".into(),
+            mk_pending_cmd_timer(
+                now - SignedDuration::from_secs(15),
+                "echo 15",
+                Phase::Pending,
+            ),
+        );
+        // age = -5s (small negative clock skew -> fresh)
+        timers.insert(
+            "t_skew".into(),
+            mk_pending_cmd_timer(
+                now + SignedDuration::from_secs(5),
+                "echo skew",
+                Phase::Pending,
+            ),
+        );
+        // age = 16s (stale -> silently seeded)
+        timers.insert(
+            "t_stale16".into(),
+            mk_pending_cmd_timer(
+                now - SignedDuration::from_secs(16),
+                "echo 16",
+                Phase::Pending,
+            ),
+        );
+        // age = 3600s (stale -> silently seeded)
+        timers.insert(
+            "t_old".into(),
+            mk_pending_cmd_timer(
+                now - SignedDuration::from_secs(3600),
+                "echo old",
+                Phase::Pending,
+            ),
+        );
+        // already active -> ignored
+        timers.insert(
+            "t_active".into(),
+            mk_pending_cmd_timer(now, "echo active", Phase::Active),
+        );
+
+        let mut tr = PendingPopupTracker::new();
+        let first = tr.seed_on_startup(&timers, now, true).unwrap();
+        // Deterministic (created_at, id) ascending: t_exact15 (-15s) -> t_zero (0s) -> t_skew (+5s).
+        assert_eq!(first.0, "t_exact15");
+        assert_eq!(tr.queue_len(), 3);
+
+        let second = tr.advance_if_active(&first.0, &first.1).unwrap();
+        assert_eq!(second.0, "t_zero");
+        assert_eq!(tr.queue_len(), 2);
+
+        let third = tr.advance_if_active(&second.0, &second.1).unwrap();
+        assert_eq!(third.0, "t_skew");
+        assert_eq!(tr.queue_len(), 1);
+
+        assert_eq!(tr.advance_if_active(&third.0, &third.1), None);
+        assert_eq!(tr.queue_len(), 0);
+
+        // Subsequent sync_timers does NOT re-pop stale or already-seen items.
+        assert_eq!(tr.sync_timers(&timers, true), None);
+
+        // With auto_approval_popup = false, even fresh items are seeded silently without enqueueing.
+        let mut tr_off = PendingPopupTracker::new();
+        assert_eq!(tr_off.seed_on_startup(&timers, now, false), None);
+        assert_eq!(tr_off.queue_len(), 0);
+        // Toggling on later still does not pop already-seeded startup items.
+        assert_eq!(tr_off.sync_timers(&timers, true), None);
+    }
+
+    #[test]
+    fn tracker_gui_mark_seen_suppresses_duplicate_and_drops_queued() {
+        let now = Timestamp::now();
+        let mut timers = Timers::new();
+        let t1 = mk_pending_cmd_timer(now, "echo gui-new", Phase::Pending);
+        let h1 = pending_approval_hash(&t1).unwrap();
+        timers.insert("t1".into(), t1);
+
+        let mut tr = PendingPopupTracker::new();
+        // GUI creates/edits/reuses t1 -> mark_seen before reload/sync_timers.
+        assert!(!tr.mark_seen("t1", &h1));
+        assert_eq!(tr.sync_timers(&timers, true), None);
+        assert_eq!(tr.queue_len(), 0);
+
+        // External t2 and t3 arrive -> t2 active, t3 queued.
+        let t2 = mk_pending_cmd_timer(
+            now + SignedDuration::from_secs(1),
+            "echo ext2",
+            Phase::Pending,
+        );
+        let h2 = pending_approval_hash(&t2).unwrap();
+        let t3 = mk_pending_cmd_timer(
+            now + SignedDuration::from_secs(2),
+            "echo ext3",
+            Phase::Pending,
+        );
+        let h3 = pending_approval_hash(&t3).unwrap();
+        timers.insert("t2".into(), t2);
+        timers.insert("t3".into(), t3);
+        assert_eq!(tr.sync_timers(&timers, true).unwrap().0, "t2");
+        assert_eq!(tr.queue_len(), 2);
+
+        // User opens manual Approve modal in Main for queued t3 -> removed from queue and signals badge refresh.
+        assert!(tr.mark_seen("t3", &h3));
+        assert_eq!(tr.queue_len(), 1);
+        assert_eq!(tr.active_item().unwrap().0, "t2");
+        // Calling mark_seen again on already-removed t3 reports no further queue change.
+        assert!(!tr.mark_seen("t3", &h3));
+
+        // User opens manual Approve modal in Main for active t2 -> active cleared.
+        assert!(tr.mark_seen("t2", &h2));
+        assert_eq!(tr.active_item(), None);
+        assert_eq!(tr.queue_len(), 0);
+    }
+
+    #[test]
+    fn tracker_hash_mutation_reenqueues_and_prunes_stale_entries() {
+        let now = Timestamp::now();
+        let mut timers = Timers::new();
+        let t1_v1 = mk_pending_cmd_timer(now, "echo v1", Phase::Pending);
+        let h_v1 = pending_approval_hash(&t1_v1).unwrap();
+        timers.insert("t1".into(), t1_v1);
+
+        let mut tr = PendingPopupTracker::new();
+        assert_eq!(
+            tr.sync_timers(&timers, true),
+            Some(("t1".into(), h_v1.clone()))
+        );
+        // User defers t1_v1 (닫기 CLOSE): stays Pending, remains in seen_pending.
+        assert_eq!(tr.advance_if_active("t1", &h_v1), None);
+        assert_eq!(tr.sync_timers(&timers, true), None);
+
+        // External actor mutates command -> new hash -> stale (t1, h_v1) pruned, (t1, h_v2) enqueued!
+        let t1_v2 = mk_pending_cmd_timer(now, "echo v2-changed", Phase::Pending);
+        let h_v2 = pending_approval_hash(&t1_v2).unwrap();
+        assert_ne!(h_v1, h_v2);
+        timers.insert("t1".into(), t1_v2);
+        assert_eq!(
+            tr.sync_timers(&timers, true),
+            Some(("t1".into(), h_v2.clone()))
+        );
+        assert_eq!(tr.queue_len(), 1);
+
+        // Timer transitions to Active -> pruned cleanly.
+        timers.insert(
+            "t1".into(),
+            mk_pending_cmd_timer(now, "echo v2-changed", Phase::Active),
+        );
+        assert_eq!(tr.sync_timers(&timers, true), None);
+        assert_eq!(tr.queue_len(), 0);
+    }
+
+    #[test]
+    fn tracker_deterministic_fifo_ordering_and_multi_item_queue_advance() {
+        let now = Timestamp::now();
+        let mut timers = Timers::new();
+        // Same created_at tie -> id ascending ("t1" before "t2"), and earlier created_at ("t3") first.
+        timers.insert(
+            "t2".into(),
+            mk_pending_cmd_timer(now + SignedDuration::from_secs(5), "echo b", Phase::Pending),
+        );
+        timers.insert(
+            "t1".into(),
+            mk_pending_cmd_timer(now + SignedDuration::from_secs(5), "echo a", Phase::Pending),
+        );
+        timers.insert(
+            "t3".into(),
+            mk_pending_cmd_timer(
+                now + SignedDuration::from_secs(1),
+                "echo first",
+                Phase::Pending,
+            ),
+        );
+
+        let mut tr = PendingPopupTracker::new();
+        let first = tr.sync_timers(&timers, true).unwrap();
+        assert_eq!(first.0, "t3");
+        assert_eq!(tr.queue_len(), 3);
+
+        // Defer/approve/reject advances strictly in (created_at, id) FIFO order.
+        let second = tr.advance_if_active(&first.0, &first.1).unwrap();
+        assert_eq!(second.0, "t1");
+        assert_eq!(tr.queue_len(), 2);
+
+        let third = tr.advance_if_active(&second.0, &second.1).unwrap();
+        assert_eq!(third.0, "t2");
+        assert_eq!(tr.queue_len(), 1);
+
+        assert_eq!(tr.advance_if_active(&third.0, &third.1), None);
+        assert_eq!(tr.queue_len(), 0);
+    }
+
+    #[test]
+    fn tracker_settings_toggle_off_clears_queue_and_toggle_on_does_not_ambush() {
+        let now = Timestamp::now();
+        let mut timers = Timers::new();
+        timers.insert(
+            "t1".into(),
+            mk_pending_cmd_timer(now, "echo 1", Phase::Pending),
+        );
+        timers.insert(
+            "t2".into(),
+            mk_pending_cmd_timer(now + SignedDuration::from_secs(1), "echo 2", Phase::Pending),
+        );
+
+        let mut tr = PendingPopupTracker::new();
+        assert_eq!(tr.sync_timers(&timers, true).unwrap().0, "t1");
+        assert_eq!(tr.queue_len(), 2);
+
+        // Toggle OFF: unshown queue cleared, active stays dismissible, new external t3 suppressed.
+        tr.set_auto_approval_popup(false, &timers);
+        assert_eq!(tr.active_item().unwrap().0, "t1");
+        assert_eq!(tr.queue_len(), 1);
+
+        timers.insert(
+            "t3".into(),
+            mk_pending_cmd_timer(now + SignedDuration::from_secs(2), "echo 3", Phase::Pending),
+        );
+        assert_eq!(tr.sync_timers(&timers, false).unwrap().0, "t1");
+        assert_eq!(tr.queue_len(), 1);
+
+        // Dismiss active t1 -> queue empty.
+        let active_t1 = tr.active_item().cloned().unwrap();
+        assert_eq!(tr.advance_if_active(&active_t1.0, &active_t1.1), None);
+
+        // Toggle ON: existing pending timers (t1, t2, t3) are seeded silently (no ambush!).
+        tr.set_auto_approval_popup(true, &timers);
+        assert_eq!(tr.sync_timers(&timers, true), None);
+        assert_eq!(tr.queue_len(), 0);
+
+        // Only a subsequent new external timer (t4) pops up.
+        timers.insert(
+            "t4".into(),
+            mk_pending_cmd_timer(now + SignedDuration::from_secs(3), "echo 4", Phase::Pending),
+        );
+        assert_eq!(tr.sync_timers(&timers, true).unwrap().0, "t4");
+        assert_eq!(tr.queue_len(), 1);
+    }
+
+    #[test]
+    fn tracker_cross_view_reconcile_advances_or_closes_on_external_action() {
+        let now = Timestamp::now();
+        let mut timers = Timers::new();
+        timers.insert(
+            "t1".into(),
+            mk_pending_cmd_timer(now, "echo 1", Phase::Pending),
+        );
+        timers.insert(
+            "t2".into(),
+            mk_pending_cmd_timer(now + SignedDuration::from_secs(1), "echo 2", Phase::Pending),
+        );
+        timers.insert(
+            "t3".into(),
+            mk_pending_cmd_timer(now + SignedDuration::from_secs(2), "echo 3", Phase::Pending),
+        );
+
+        let mut tr = PendingPopupTracker::new();
+        assert_eq!(tr.sync_timers(&timers, true).unwrap().0, "t1");
+        assert_eq!(tr.queue_len(), 3);
+
+        // 1) Active t1 approved in Main -> reconcile immediately advances to t2.
+        timers.insert(
+            "t1".into(),
+            mk_pending_cmd_timer(now, "echo 1", Phase::Active),
+        );
+        assert_eq!(tr.reconcile(&timers).unwrap().0, "t2");
+        assert_eq!(tr.queue_len(), 2);
+
+        // 2) Active t2 edited in Main (hash mutated) -> reconcile advances to t3.
+        timers.insert(
+            "t2".into(),
+            mk_pending_cmd_timer(
+                now + SignedDuration::from_secs(1),
+                "echo 2-edited",
+                Phase::Pending,
+            ),
+        );
+        assert_eq!(tr.reconcile(&timers).unwrap().0, "t3");
+        assert_eq!(tr.queue_len(), 1);
+
+        // 3) Active t3 deleted in Main -> reconcile closes (None).
+        timers.remove("t3");
+        assert_eq!(tr.reconcile(&timers), None);
+        assert_eq!(tr.queue_len(), 0);
+    }
+
+    #[test]
+    fn tracker_advance_if_active_preserves_f12_mutated_sole_item() {
+        let now = Timestamp::now();
+        let mut timers = Timers::new();
+        let t1_v1 = mk_pending_cmd_timer(now, "echo original", Phase::Pending);
+        let h1 = pending_approval_hash(&t1_v1).unwrap();
+        timers.insert("t1".into(), t1_v1);
+
+        let mut tr = PendingPopupTracker::new();
+        assert_eq!(
+            tr.sync_timers(&timers, true),
+            Some(("t1".into(), h1.clone()))
+        );
+        assert_eq!(tr.queue_len(), 1);
+
+        // External mutation changes t1 to h1_new while popup displays (t1, h1) + F12 error banner.
+        let t1_v2 = mk_pending_cmd_timer(now, "echo tampered", Phase::Pending);
+        let h1_new = pending_approval_hash(&t1_v2).unwrap();
+        assert_ne!(h1, h1_new);
+        timers.insert("t1".into(), t1_v2);
+
+        // sync_timers prunes stale (t1, h1) and promotes unshown (t1, h1_new) into active.
+        assert_eq!(
+            tr.sync_timers(&timers, true),
+            Some(("t1".into(), h1_new.clone()))
+        );
+        assert_eq!(tr.queue_len(), 1);
+
+        // Dismissing displayed (t1, h1) MUST preserve unshown (t1, h1_new) instead of dropping it.
+        assert_eq!(
+            tr.advance_if_active("t1", &h1),
+            Some(("t1".into(), h1_new.clone()))
+        );
+        assert_eq!(tr.active_item(), Some(&("t1".into(), h1_new.clone())));
+        assert_eq!(tr.queue_len(), 1);
+
+        // Once the user reviews and dismisses/approves (t1, h1_new), advance_if_active clears it.
+        assert_eq!(tr.advance_if_active("t1", &h1_new), None);
+        assert_eq!(tr.queue_len(), 0);
+    }
+
+    #[test]
+    fn tracker_advance_if_active_preserves_multi_item_queue_after_f12_mutation() {
+        let now = Timestamp::now();
+        let mut timers = Timers::new();
+        let t1_v1 = mk_pending_cmd_timer(now, "echo first-v1", Phase::Pending);
+        let h1 = pending_approval_hash(&t1_v1).unwrap();
+        let t2 = mk_pending_cmd_timer(
+            now + SignedDuration::from_secs(1),
+            "echo second",
+            Phase::Pending,
+        );
+        let h2 = pending_approval_hash(&t2).unwrap();
+        timers.insert("t1".into(), t1_v1);
+        timers.insert("t2".into(), t2);
+
+        let mut tr = PendingPopupTracker::new();
+        assert_eq!(
+            tr.sync_timers(&timers, true),
+            Some(("t1".into(), h1.clone()))
+        );
+        assert_eq!(tr.queue_len(), 2);
+
+        // External mutation changes t1 to h1_new while popup displays (t1, h1) + F12 error banner.
+        let t1_v2 = mk_pending_cmd_timer(now, "echo first-v2", Phase::Pending);
+        let h1_new = pending_approval_hash(&t1_v2).unwrap();
+        assert_ne!(h1, h1_new);
+        timers.insert("t1".into(), t1_v2);
+
+        // sync_timers prunes (t1, h1), promotes queued (t2, h2), and queues (t1, h1_new) behind it.
+        assert_eq!(
+            tr.sync_timers(&timers, true),
+            Some(("t2".into(), h2.clone()))
+        );
+        assert_eq!(tr.queue_len(), 2);
+
+        // Dismissing displayed (t1, h1) MUST preserve (t2, h2) at head and (t1, h1_new) behind it.
+        assert_eq!(
+            tr.advance_if_active("t1", &h1),
+            Some(("t2".into(), h2.clone()))
+        );
+        assert_eq!(tr.queue_len(), 2);
+
+        // Normal dismissal/approval of (t2, h2) then advances to (t1, h1_new).
+        assert_eq!(
+            tr.advance_if_active("t2", &h2),
+            Some(("t1".into(), h1_new.clone()))
+        );
+        assert_eq!(tr.queue_len(), 1);
+
+        // Finally advancing (t1, h1_new) empties the queue.
+        assert_eq!(tr.advance_if_active("t1", &h1_new), None);
+        assert_eq!(tr.queue_len(), 0);
     }
 }
