@@ -111,7 +111,7 @@ N2의 `transition()`은 Lean `step`과 1:1이다. 이름은 아래 표를 따르
 | 로드 검증 | `valid_iff_inv`, `inv_normalize`, `normalize_of_inv`, `load_normalizes`, `demote_needs_approval` |
 | 재사용(N12, F23) | `reuse_only_when_active`, `reuse_keeps_command_running`, `reuse_command_pending`, `reuse_notify_active`, `no_spawn_without_approve`, `reuse_needs_new_approval`(명령 타이머 재사용 후 `approve` 없는 어떤 이벤트 열도 프로세스를 늘리지 않음) |
 
-비공허성: `Theorems.lean`의 `example`이 성공 경로, 30/60/120초 재시도(유실 포함) 후 `paused(failed)`, 알림 전용 fire, 동시 fire의 `skippedOverlap`, 실행 중 편집 후 재승인, 이전 해시 승인 무시, 변조 상태의 강등을 `decide`로 보인다. 가드 하나씩을 깨뜨린 mutant 8개가 모두 증명을 실패시켰다. 기록: `D:\agent-workspace\workspaces\seal-timer\reports\N1a\r1fix\mutants.md`. N12 재사용: `example`이 알림 전용 재사용 후 재발화, 명령 타이머 재사용 후 재승인 전 `fire` 무효·재승인 후 실행, 실행·재시도 대기·일시정지 중 거부, 고아 프로세스 유지를 보이고, `reuse`의 가드 하나씩을 깨뜨린 mutant 4개가 모두 증명을 실패시켰다(`reports\N12\a-core\mutants.md`).
+비공허성: `Theorems.lean`의 `example`이 성공 경로, 30/60/120초 재시도(유실 포함) 후 `paused(failed)`, 알림 전용 fire, 동시 fire의 `skippedOverlap`, 실행 중 편집 후 재승인, 이전 해시 승인 무시, 변조 상태의 강등을 `decide`로 보인다. 가드 하나씩을 깨뜨린 mutant 8개가 모두 증명을 실패시켰다. 기록: `reports\N1a\r1fix\mutants.md`. N12 재사용: `example`이 알림 전용 재사용 후 재발화, 명령 타이머 재사용 후 재승인 전 `fire` 무효·재승인 후 실행, 실행·재시도 대기·일시정지 중 거부, 고아 프로세스 유지를 보이고, `reuse`의 가드 하나씩을 깨뜨린 mutant 4개가 모두 증명을 실패시켰다(`reports\N12\a-core\mutants.md`).
 
 I1은 이중 가드다. `approve`가 현재 해시만 받고 `editCommand`가 승인을 지우므로 도달 가능한 상태에서는 `fire`의 해시 비교 없이도 `i1_armed_approved`가 성립한다. `fire`의 해시 비교를 지운 mutant는 전이 수준 정리 `i1_spawn_needs_approval`과 시나리오 `i1-tampered-store-fire-refused`로 잡히고, `approve`의 해시 비교를 지운 mutant는 도달 가능 정리 `i1_armed_approved`(귀납 불변식)로 잡힌다.
 

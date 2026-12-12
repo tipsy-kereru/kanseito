@@ -1,104 +1,75 @@
 # seal-timer
 
-로컬 환경에서 동작하는 개인용 데스크톱 타이머 · 알람 · 조건부 명령 실행기입니다.
-EVA HUD 스타일의 **데스크톱 GUI 앱(Windows · macOS)** 과 **CLI**, **AI 에이전트용 stdio MCP 서버**를 하나의 단일 바이너리(`seal-timer`)로 제공합니다.
+Windows와 macOS에서 쓰는 개인용 타이머·알람입니다. 실행 파일 하나로 데스크톱 앱, CLI, AI 에이전트용 stdio MCP 서버를 사용합니다. 현재 버전은 **v0.2.0**입니다([Cargo.toml](Cargo.toml) `0.2.0`).
 
-> **핵심 보안 원칙 — 승인은 GUI에서만:** CLI나 AI 에이전트(MCP)로 명령(`--cmd`)이 포함된 타이머를 만들면 즉시 실행되지 않고 **`승인 대기(pending)`** 상태로 멈춥니다. 반드시 사용자가 GUI에서 명령 전문(숨은 유니코드 강조 포함)·작업 폴더·타임아웃·SHA-256 해시를 눈으로 확인하고 승인해야 실행됩니다.
+> 알림만 등록하면 바로 활성화됩니다. 명령을 넣으면 **승인 대기(`pending`)** 상태가 됩니다. 승인 창은 자동으로 열릴 수 있지만, 명령은 사용자가 GUI에서 직접 승인해야 실행됩니다.
 
----
+## 데스크톱 앱
 
-## 주요 기능
+- **EVA HUD:** 고정 `1100×720` 창 왼쪽에서 카운트다운·반복 타이머·시각 알람의 남은 시간과 상태를 확인합니다. 헤더의 창 제어 버튼은 `접기`와 `닫기` 두 개입니다.
+- **접기 / 펼치기:** `접기`를 누르면 화면 상단에 항상 위로 표시되는 가로형 미니 바(`480×48`)가 열립니다. 다음 타이머의 남은 시간을 보다가 `펼치기`로 돌아오세요. `닫기`는 기본적으로 트레이로 숨기며, 설정에서 앱 종료로 바꿀 수 있습니다.
+- **완료·놓침 보드:** 오른쪽에 놓친 항목을 먼저 보여 줍니다. 놓침이 없으면 `ALL CLEAR` 한 줄로 접혀 완료 이력이 넓어집니다. 항목에서 한 번의 클릭으로 `다시 시작` · `이력` · `편집` · `삭제`를 선택할 수 있습니다. 명령이 있는 단발 타이머를 다시 시작하면 재승인이 필요합니다.
+- **알림:** EVA 경보 창, 상단 배너, 화면 테두리 효과, OS 알림과 소리를 종류별로 설정하거나 개별 타이머에서 바꿀 수 있습니다. 실패 정지·결과 유실은 OS 알림과 앱 팝업으로, 놓침은 OS 알림과 보드로 알립니다.
+- **알림음 미리 듣기:** `Countdown`(카운트다운), `Interval`(반복), `Alarm`(알람), `Failed`(명령 실패), `Approval`(승인 요청) 다섯 가지 EVA/MAGI 알림음을 순수 Rust DSP로 합성합니다(44.1 kHz, 16비트 모노 PCM WAV). 소리를 꺼 둬도 설정의 `미리 듣기 TEST` 버튼으로 들어 볼 수 있습니다.
+- **언어:** 설정에서 `한국어`(기본) · `日本語` · `中文` · `EN` 중 하나를 골라 저장하면 재시작 없이 설정, 메인 HUD, 미니 바, 승인 팝업, 트레이와 알림에 반영됩니다. EVA 스타일의 한자·명조 제목과 본문에 OFL CJK 서브셋 글꼴을 내장해 시스템 글꼴 의존성을 줄였습니다. [글꼴 목록](assets/fonts/MANIFEST.txt)과 라이선스는 Windows 압축 폴더의 `licenses/`, macOS 앱의 `Contents/Resources/licenses/`에 있습니다.
 
-- **3가지 스케줄 방식:** 1회 카운트다운(`--in 5m`), 반복 간격(`--every 30m`), 로컬 시각 알람(`--at 09:00` / `--days mon,tue,wed,thu,fri`)
-- **EVA HUD 데스크톱 앱 (`1100×720` 고정 창):**
-  - **좌측 계기판 목록:** 실행·임박(`<= 1m`)·재시도·실패 정지·일시정지·승인 대기·변조 의심·완료·놓침 상태를 한눈에 구분
-  - **우측 완료 · 놓침 보드:** 놓친 알람 우선 복구 카드(`놓침 0`일 때는 `ALL CLEAR`로 압축), 최근 완료 이력 및 1클릭 `다시 시작` · `이력` · `편집` · `삭제`
-  - **최상단 미니 바 (`접기`):** 메인 창을 숨기고 데스크톱 최상단에 가로 미니 바를 띄워 가장 빨리 끝날 타이머·알람을 우선 표시하며, 종료 시 다음 항목으로 좌→우 슬라이드 전환
-  - **트레이 연동 (`닫기`):** 설정에 따라 닫기 시 시스템 트레이로 최소화하거나 앱 전체 종료
-  - **종류별 알림:** 경보/경고/주의 발화 팝업, 상단 HUD 배너, 화면 테두리 글로우, 종류별 사운드 및 타이머별 알림 오버라이드
-- **CLI & MCP 통합:** 터미널 스크립트 및 Claude Code · OpenAI Codex CLI 등 AI 에이전트 하네스에서 타이머 생성·조회·제어·이력 확인
+## v0.2.0 다운로드 및 설치
 
----
+[GitHub Releases에서 v0.2.0](https://github.com/tipsy-kereru/seal-timer/releases/tag/v0.2.0)이 공개되면 아래 두 파일을 **같은 빈 폴더**에 받으세요. GitHub CLI(`gh`)를 쓴다면 해당 폴더에서 플랫폼별 첫 명령으로 내려받을 수 있습니다. 브라우저로 받았다면 `gh` 줄은 건너뛰세요.
 
-## 릴리즈 및 배포 정보 (`v0.1.0`)
+| 플랫폼 | 압축 파일 | SHA-256 검증 파일 |
+|---|---|---|
+| Windows x86_64 | `seal-timer-windows-x86_64.zip` | `seal-timer-windows-x86_64.zip.sha256` |
+| macOS arm64 (Apple Silicon) | `seal-timer-macos-arm64.zip` | `seal-timer-macos-arm64.zip.sha256` |
 
-- **현재 버전 / 태그:** `v0.1.0` ([`Cargo.toml`](Cargo.toml) 기준 `0.1.0`)
-- **저장소:** [tipsy-kereru/seal-timer](https://github.com/tipsy-kereru/seal-timer)
-- **배포 방식:** 현재 별도 GitHub Release 페이지(`gh release`)는 생성하지 않고, `.github/workflows/build.yml`이 `main` 브랜치 또는 `v*` 태그 push 시 **GitHub Actions 아티팩트**를 자동 빌드해 업로드합니다(보관 기간 **30일**).
-
-| 플랫폼 | 타깃 / 러너 | 검사 항목 | 아티팩트 파일 (`.sha256` 포함) |
-|---|---|---|---|
-| **Windows** | `x86_64-pc-windows-msvc` (`windows-latest`) | `fmt --check` · `clippy -D warnings` · `test` · `build --release` | `seal-timer-windows-x86_64.zip` |
-| **macOS** | `aarch64-apple-darwin` (`macos-15`) | `clippy -D warnings` · `test` · `build --release` · `.app` ad-hoc 서명 | `seal-timer-macos-arm64.zip` (`Seal Timer.app`) |
-
-> **macOS 안내:** `Seal Timer.app`은 Apple Developer ID 공증 없이 **ad-hoc 서명(`codesign --sign -`)** 으로 패키징됩니다. 또한 CI에서 macOS 컴파일·`clippy`·`cargo test`·번들링까지는 통과를 검증했으나, **실제 macOS GUI 런타임(창 숨김·복원, 미니 바, 알림, LaunchAgent)은 실기 미검증 상태**입니다.
-
----
-
-## 설치 방법
-
-### 1. Windows (`x86_64`) — 권장
-
-GitHub CLI(`gh`)가 로그인되어 있다면 최근 성공한 워크플로에서 바로 받아 무결성 검증 후 설치할 수 있습니다. (웹 브라우저에서 **GitHub Actions → `build` 최신 성공 실행 → Artifacts**로 직접 다운로드해도 됩니다.)
+### Windows (PowerShell)
 
 ```powershell
-# 1) 최근 성공한 CI 실행 ID 확인
-gh run list -R tipsy-kereru/seal-timer --status success --limit 5
-
-# 2) 임시 폴더에 Windows 아티팩트 다운로드 (<RUN_ID> 교체)
-$tmp = Join-Path $env:TEMP 'seal-timer-install'
-New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-gh run download <RUN_ID> -R tipsy-kereru/seal-timer -n seal-timer-windows-x86_64 -D $tmp
-
-# 3) SHA-256 무결성 검증
-Get-FileHash -Algorithm SHA256 (Join-Path $tmp 'seal-timer-windows-x86_64.zip')
-Get-Content (Join-Path $tmp 'seal-timer-windows-x86_64.zip.sha256')
-
-# 4) 압축 해제 후 PATH에 있는 폴더(예: %USERPROFILE%\.cargo\bin)로 복사
-Expand-Archive -Path (Join-Path $tmp 'seal-timer-windows-x86_64.zip') -DestinationPath $tmp -Force
-Copy-Item (Join-Path $tmp 'seal-timer-windows-x86_64\seal-timer.exe') "$env:USERPROFILE\.cargo\bin\seal-timer.exe" -Force
-
-# 5) 동작 및 로그인 자동 시작 확인
-seal-timer --version
-seal-timer autostart on
+gh release download v0.2.0 -R tipsy-kereru/seal-timer -p 'seal-timer-windows-x86_64.zip*'
+$zip = 'seal-timer-windows-x86_64.zip'
+$expected = (Get-Content "$zip.sha256" -Raw -ErrorAction Stop).Split(' ')[0]
+if ((Get-FileHash $zip -Algorithm SHA256 -ErrorAction Stop).Hash -eq $expected) {
+    Expand-Archive $zip -DestinationPath . -ErrorAction Stop
+    .\seal-timer-windows-x86_64\seal-timer.exe --version
+} else {
+    throw 'SHA-256 불일치: 설치를 중단합니다.'
+}
 ```
 
-- 실행 파일 위치를 옮겼다면 `seal-timer autostart status` 확인 후 `seal-timer autostart on`을 다시 실행하세요.
+압축을 푼 `seal-timer-windows-x86_64` 폴더를 원하는 위치에 두고 `seal-timer.exe`를 실행하세요. CLI를 어디서나 쓰려면 이 폴더를 `PATH`에 추가하세요.
 
-### 2. macOS (`Apple Silicon arm64`)
+### macOS (터미널)
 
 ```bash
-# 1) 아티팩트 다운로드 (<RUN_ID> 교체)
-mkdir -p /tmp/seal-timer-install
-gh run download <RUN_ID> -R tipsy-kereru/seal-timer -n seal-timer-macos-arm64 -D /tmp/seal-timer-install
-
-# 2) SHA-256 검증
-(cd /tmp/seal-timer-install && shasum -a 256 -c seal-timer-macos-arm64.zip.sha256)
-
-# 3) 압축 해제 후 /Applications 배치
-ditto -x -k /tmp/seal-timer-install/seal-timer-macos-arm64.zip /tmp/seal-timer-install/out
-cp -R "/tmp/seal-timer-install/out/Seal Timer.app" /Applications/
+gh release download v0.2.0 -R tipsy-kereru/seal-timer -p 'seal-timer-macos-arm64.zip*'
+shasum -a 256 -c seal-timer-macos-arm64.zip.sha256 &&
+  ditto -x -k seal-timer-macos-arm64.zip .
 ```
 
-- **Gatekeeper 처음 열기:** ad-hoc 서명 앱이므로 첫 실행 시 경고가 뜹니다. Finder에서 **Control-클릭(우클릭) → 열기 → 열기** 또는 실행 시도 후 **시스템 설정 → 개인정보 보호 및 보안 → "그래도 열기"** 를 선택하세요. 출처를 직접 확인한 뒤 터미널에서 `xattr -dr com.apple.quarantine "/Applications/Seal Timer.app"`로 격리 속성을 해제할 수도 있습니다.
-- **macOS CLI 실행 경로:**
-  ```bash
-  "/Applications/Seal Timer.app/Contents/MacOS/seal-timer" list
-  "/Applications/Seal Timer.app/Contents/MacOS/seal-timer" autostart on
-  ```
-- ad-hoc 서명은 새 빌드로 교체할 때마다 서명 해시가 바뀌므로 macOS 알림 권한을 다시 물을 수 있습니다.
-
-### 3. 소스에서 직접 빌드
-
-- **필수 도구:** Rust `1.100.0` (`.github/workflows/build.yml` 기준), C/빌드 툴체인(Windows: MSVC Build Tools, macOS: Xcode + Metal toolchain)
+검증 결과가 `OK`이면 Finder에서 `Seal Timer.app`을 응용 프로그램 폴더로 옮겨 여세요. CLI는 다음과 같이 실행합니다.
 
 ```bash
-git clone https://github.com/tipsy-kereru/seal-timer.git
+"/Applications/Seal Timer.app/Contents/MacOS/seal-timer" --version
+```
+
+앱은 **ad-hoc 서명**이며 Apple Developer ID로 서명하거나 공증하지 않았습니다. 다운로드 격리(Quarantine)로 Gatekeeper가 실행을 막으면 출처와 해시를 확인한 뒤 **시스템 설정 → 개인정보 보호 및 보안 → 그래도 열기**를 선택하세요. **macOS 실기에서 GUI, 미니 바, 알림, 로그인 자동 시작은 아직 검증하지 않았습니다.**
+
+### v0.1.0에서 업데이트
+
+1. 트레이 메뉴에서 **종료**를 선택하고 실행 중인 CLI와 MCP 서버도 종료합니다. 창만 닫으면 앱이 계속 실행될 수 있습니다.
+2. 위 절차로 새 압축 파일을 검증하고 풉니다. Windows는 기존 위치의 실행 파일과 동봉 문서·라이선스를, macOS는 `.app` 전체를 교체합니다.
+3. 같은 사용자로 다시 실행하면 `%USERPROFILE%\.seal-timer`(macOS `~/.seal-timer`)의 타이머·이력·설정이 자동으로 유지됩니다. `SEAL_TIMER_HOME`을 지정했다면 기존 값을 유지하세요.
+4. `seal-timer --version`으로 `0.2.0`을 확인합니다. 실행 파일을 옮겼다면 MCP 등록 경로를 수정하고, 로그인 자동 시작을 사용 중이라면 새 경로에서 `seal-timer autostart on`을 다시 실행하세요.
+
+### 소스에서 설치
+
+CI 기준 Rust `1.100.0`과 Windows MSVC Build Tools 또는 macOS Xcode 및 Metal 도구가 필요합니다. v0.2.0 태그가 공개된 뒤 다음과 같이 설치합니다.
+
+```bash
+git clone --branch v0.2.0 https://github.com/tipsy-kereru/seal-timer.git
 cd seal-timer
 cargo install --path . --locked
 ```
-
----
 
 ## CLI 사용법
 
@@ -148,13 +119,13 @@ seal-timer rm t1
 
 - **종료 코드 (`exit code`):** `0` 성공 · `1` 입력/인자 오류 · `2` 상태 때문에 거부(`pending`/`paused`에서 `fire` 호출 등) · `3` 내부/저장소 오류
 - **데이터 폴더:** 기본값은 `%USERPROFILE%\.seal-timer\`이며, `SEAL_TIMER_HOME` 환경 변수로 분리·변경할 수 있습니다(테스트·격리 환경 권장).
-- **백그라운드 앱 자동 기동:** 쓰기 명령(`add`, `pause`, `resume`, `rm`, `fire`) 실행 시 앱이 떠 있지 않으면 자동으로 `seal-timer --hidden`을 백그라운드에 띄웁니다(`SEAL_TIMER_NO_LAUNCH=1` 설정 시 비활성화).
+- **백그라운드 앱 자동 기동:** `add`, `pause`, `resume`, `rm` 성공 후 앱이 꺼져 있으면 `seal-timer --hidden` 실행을 시도합니다. `SEAL_TIMER_NO_LAUNCH=1`로 끌 수 있습니다. `fire`는 앱을 띄우지 않습니다.
 
 ---
 
 ## MCP 서버 & AI 에이전트 하네스 연동
 
-`seal-timer mcp`는 **stdio MCP 서버**로 동작합니다(`stdout`은 MCP 프로토콜 전용, 진단은 `stderr`). CLI와 동일한 파일 락(`SEAL_TIMER_HOME`)을 사용하며 앱이 꺼져 있으면 쓰기 도구 실행 후 `--hidden` 백그라운드를 자동 실행합니다.
+`seal-timer mcp`는 **stdio MCP 서버**로 동작합니다(`stdout`은 MCP 프로토콜 전용, 진단은 `stderr`). CLI와 같은 데이터 폴더와 파일 잠금을 사용합니다. 추가·일시정지·재개·삭제 후의 앱 자동 기동 규칙도 CLI와 같습니다.
 
 ### 제공 MCP 도구 (총 8종)
 
@@ -178,8 +149,8 @@ seal-timer rm t1
 #### 1) Claude Code
 
 ```bash
-# Windows 예시 (설치 경로에 맞게 지정)
-claude mcp add seal-timer -- "%USERPROFILE%\.cargo\bin\seal-timer.exe" mcp
+# Windows 예시 (설치 폴더를 PATH에 추가한 경우)
+claude mcp add seal-timer -- seal-timer.exe mcp
 
 # macOS 예시
 claude mcp add seal-timer -- "/Applications/Seal Timer.app/Contents/MacOS/seal-timer" mcp
@@ -224,21 +195,15 @@ macOS 예시:
 }
 ```
 
-### AI 에이전트 실전 워크플로 팁
+## 외부 명령 승인과 보안
 
-- **알림 · 리마인더 (`cmd` 없음):** 에이전트가 `timer_add(title="PR 체크 확인", in="15m")`를 호출하는 즉시 활성화되어 지정 시각에 데스크톱 팝업·사운드·배너로 알려 줍니다.
-- **자동 명령 타이머 (`cmd` 포함):** 에이전트가 `timer_add(title="테스트 재실행", every="30m", cmd="cargo test", cwd="...")`로 등록하면 타이머는 `pending` 상태로 들어갑니다. 사용자가 `seal-timer` GUI 목록에서 명령을 검토하고 승인 버튼을 눌러야 실제 실행이 시작됩니다.
+CLI의 `--cmd` 또는 MCP `timer_add`의 `cmd`로 등록한 새 명령 타이머를 감지하면 GUI가 독립 승인 팝업을 엽니다. **설정 → 외부 명령 승인 → 외부 CLI·MCP 명령 등록 시 승인 팝업 자동 열기**는 기본 켜짐입니다(`settings.json`의 `autoApprovalPopup: true`, Rust 필드 `auto_approval_popup`). 앱을 시작할 때는 등록 후 15초 이내인 대기 항목만 자동으로 띄웁니다. 팝업을 끄거나 닫아도 대기 상태는 유지되며 메인 목록의 `승인…`에서 검토할 수 있습니다.
 
----
+1. **원문 확인:** 명령 전문을 끝까지 스크롤하고 작업 폴더(`cwd`)와 타임아웃을 확인하세요. 고정폭 표시(`visible_mono`)는 명령과 경로에 숨은 문자나 글자 순서를 바꾸는 제어 문자가 있으면 빨간 밑줄로 강조합니다. 유니코드 코드 포인트(`⟦U+XXXX⟧`)는 화면에 `\u{XXXX}` 형식으로 나타납니다. 예를 들어 제로 폭 공백은 `\u{200B}`입니다.
+2. **승인 또는 거부:** 명령·작업 폴더·타임아웃의 SHA-256 해시 64자를 16자씩 네 묶음으로 표시합니다. 승인과 거부·삭제는 포인터 클릭으로만 확정할 수 있습니다. `Enter`나 `Space`로는 승인되지 않습니다. CLI와 MCP에는 승인·명령 편집 기능이 없습니다.
+3. **무결성 재확인:** 승인 시 표시한 해시와 현재 값을 다시 비교합니다. 창을 연 뒤 내용이 바뀌었다면 `COMMAND CHANGED (F12)`로 승인을 거부합니다. 승인 후에도 저장된 명령 원문에서 해시를 다시 계산하며, 승인과 일치하지 않으면 실행하지 않고 재승인을 요구합니다.
 
-## 보안 모델 (승인은 GUI에서만)
-
-- **CLI · MCP 신뢰 경계:** CLI와 MCP에는 고의로 **승인 도구(`approve`)나 명령 수정 도구를 두지 않았습니다.** AI 에이전트가 프롬프트 인젝션이나 오작동으로 위험한 셸 명령을 등록하더라도 GUI 승인 없이는 단 한 번도 실행되지 않습니다.
-- **해시 고정 및 자동 강등:** 승인 시 사용자가 GUI 화면에서 확인한 `(명령어, cwd, timeout)`의 SHA-256 해시를 저장합니다. 명령 텍스트·작업 폴더·타임아웃이 바뀌거나 완료된 명령 타이머를 `다시 시작(reuse)`하면 즉시 `pending` 상태로 돌아가 재승인을 요구합니다.
-- **숨은 문자 가시화:** Zero-width space나 양방향(bidi) 제어 문자 등 보이지 않는 문자가 명령에 섞여 있으면 승인 창에서 `⟦U+XXXX⟧` 형태로 강조해 드러냅니다.
-- **권한 범위 안내 (F16):** 이 통제는 공식 CLI/MCP 경로와 GUI 승인 사이의 경계를 보호합니다. 동일한 OS 사용자 권한으로 동작하는 악성 프로세스가 데이터 폴더(`timers.json`)를 직접 변조하는 것까지 OS 수준에서 차단하지는 않으며, 대신 GUI가 승인된 모든 명령의 전문·경로·해시 변조 의심(`SUSPECT`) 상태를 투명하게 표시합니다.
-
----
+이 보호는 공식 CLI·MCP를 통한 요청에 적용됩니다. 같은 OS 사용자 권한으로 `timers.json`의 명령과 승인 해시를 함께 조작하는 프로세스까지 차단하지는 못합니다. 출처를 모르는 명령은 승인하지 마세요.
 
 ## 개발 · 테스트 · CI
 
@@ -255,4 +220,4 @@ cargo test --locked
 
 ### GitHub Actions 워크플로
 
-[`.github/workflows/build.yml`](.github/workflows/build.yml)은 최소 권한(`contents: read`, 시크릿 미사용)으로 동작하며 `RUST_TOOLCHAIN`(`1.100.0`)을 고정해 Windows `x86_64`와 macOS `arm64` 패키지를 빌드합니다.
+[빌드 워크플로](.github/workflows/build.yml)는 Rust `1.100.0`으로 Windows x86_64와 macOS arm64를 검사·빌드합니다. ZIP과 SHA-256 파일을 Actions 아티팩트로 30일간 보관하며, 태그나 GitHub Release를 자동 생성하지 않습니다.
