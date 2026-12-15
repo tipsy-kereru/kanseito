@@ -7,9 +7,9 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Background, Canvas, ClickEvent, Div, ElementId, FocusHandle, Hsla,
-    KeyboardButton, MouseButton, PathBuilder, Pixels, Point, Role, SharedString, Window, canvas,
-    div, linear_color_stop, linear_gradient, point, px, relative,
+    Animation, AnimationExt, AnyElement, App, Background, Canvas, ClickEvent, Div, ElementId,
+    FocusHandle, Hsla, KeyboardButton, MouseButton, PathBuilder, Pixels, Point, Role, SharedString,
+    Window, canvas, div, linear_color_stop, linear_gradient, point, px, relative,
 };
 use gpui_component::scroll::ScrollableElement;
 
@@ -352,6 +352,11 @@ impl RenderOnce for HudButton {
             .child(label)
             .children(en)
             .children(bar_color.map(|c| bar(c, 6.0, bottom, h)));
+        let base = match self.kind {
+            BtnKind::Go => base.bg(t.done_off),
+            BtnKind::Danger => base.bg(t.danger.opacity(0.08)),
+            BtnKind::Plain => base,
+        };
         ia.apply(base, border, ink, t, 3.0, window)
     }
 }
@@ -495,7 +500,24 @@ impl RenderOnce for HudTab {
                 ia.aria_label = Some(ko_aria);
             }
         }
-        ia.apply(base, border, t.ink, t, 3.0, window)
+        // 상세 상태는 읽기 전용이다. 폼의 종류 탭만 버튼 테두리를 쓴다.
+        if ia.role.is_none() && ia.force == Force::None {
+            return base
+                .relative()
+                .when(self.on, |d| d.bg(t.ink.opacity(0.14)))
+                .border_b_2()
+                .border_color(if self.on { t.ink } else { t.line_sub })
+                .into_any_element();
+        }
+        ia.apply(
+            base.when(self.on, |d| d.bg(t.press)),
+            border,
+            t.ink,
+            t,
+            3.0,
+            window,
+        )
+        .into_any_element()
     }
 }
 
@@ -761,7 +783,7 @@ impl RenderOnce for HudMeter {
             .gap(px(self.gap))
             .h(px(self.height))
             .children((0..n).map(|i| {
-                let on = self.done_all || (i < lit && !(self.head_off && i + 1 == lit));
+                let on = self.done_all || i < lit;
                 let color = if self.done_all {
                     t.done
                 } else if self.hot {
@@ -771,7 +793,7 @@ impl RenderOnce for HudMeter {
                 };
                 let op = if !on {
                     opacity::OFF
-                } else if self.dimmed {
+                } else if self.dimmed || (self.head_off && i + 1 == lit) {
                     opacity::DISABLED
                 } else {
                     1.0
@@ -808,6 +830,75 @@ fn paint_polys(
     if any && let Ok(path) = b.build() {
         window.paint_path(path, color);
     }
+}
+
+/// 진입 시 한 바퀴만 점등한다. GPUI의 일회성 애니메이션은 감속 모드에서 바로 끝난다.
+pub fn standby_dial(t: HudTheme, live: bool) -> impl IntoElement {
+    let face = div().absolute().inset_0().size_full();
+    if !live {
+        return face.child(dial_marks(t, 1.)).into_any_element();
+    }
+    face.with_animation(
+        "standby-sweep",
+        Animation::new(std::time::Duration::from_millis(720)).with_max_fps(30.),
+        move |d, phase| d.child(dial_marks(t, phase)),
+    )
+    .into_any_element()
+}
+
+fn dial_marks(t: HudTheme, phase: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let center = bounds.center();
+            let tick = |i: f32, r: f32| {
+                let (x, y) = (i * std::f32::consts::TAU / 60.).sin_cos();
+                (x * r, -y * r)
+            };
+            let mut fine = Vec::new();
+            let mut bold = Vec::new();
+            let mut lead = Vec::new();
+            for i in 0..60 {
+                let k = i as f32;
+                let (edge, width) = if i % 5 == 0 {
+                    (134., 0.16)
+                } else {
+                    (124., 0.065)
+                };
+                let group = if k >= phase * 60. {
+                    &mut fine
+                } else if k >= phase * 60. - 4. && phase < 1. {
+                    &mut lead
+                } else {
+                    &mut bold
+                };
+                group.push(vec![
+                    tick(k - width, 116.),
+                    tick(k - width, edge),
+                    tick(k + width, edge),
+                    tick(k + width, 116.),
+                ]);
+                let end = k + if i % 5 == 4 { 0.62 } else { 1. };
+                let inner = if i % 15 < 5 { 99. } else { 104. };
+                group.push(vec![
+                    tick(k, inner),
+                    tick(k, 106.),
+                    tick(end, 106.),
+                    tick(end, inner),
+                ]);
+                fine.push(vec![
+                    tick(k, 91.),
+                    tick(k, 92.),
+                    tick(k + 1., 92.),
+                    tick(k + 1., 91.),
+                ]);
+            }
+            paint_polys(window, center, &fine, t.line_sub);
+            paint_polys(window, center, &bold, t.ink);
+            paint_polys(window, center, &lead, t.done);
+        },
+    )
+    .size_full()
 }
 
 /// 7세그 숫자(글꼴이 아니라 도형). 크기는 내용에 맞춰 정해진다(폭 = 글자 수에 비례, 높이 `h`).
@@ -1188,13 +1279,15 @@ impl RenderOnce for HudToggle {
         let t = self.theme;
         let ink = t.ink_base;
         let focused = self.ia.focused(window);
-        let sw_border = if self.checked || self.ia.force == Force::Hover {
+        let sw_border = if self.checked {
+            t.done
+        } else if self.ia.force == Force::Hover {
             ink
         } else {
             t.ink_soft
         };
         let knob_left = if self.checked { 23.0 } else { 3.0 };
-        let knob_color = if self.checked { ink } else { t.ink_soft };
+        let knob_color = if self.checked { t.done } else { t.ink_soft };
         let sw = div()
             .relative()
             .w(px(44.))
@@ -1202,6 +1295,7 @@ impl RenderOnce for HudToggle {
             .flex_none()
             .border_2()
             .border_color(sw_border)
+            .when(self.checked, |d| d.bg(t.done_off))
             .rounded(px(dim::RADIUS))
             .when(self.ia.force == Force::Active, |d| d.bg(t.press))
             .when(focused, |d| d.child(ring(t.done, dim::BW, 3.0)))
@@ -1229,7 +1323,14 @@ impl RenderOnce for HudToggle {
             let fh = f.clone().tab_stop(self.ia.tab_stop);
             d = d.track_focus(&fh).tab_stop(self.ia.tab_stop);
         }
-        let mut s = d.id(self.ia.id).role(Role::Switch);
+        let mut s = d
+            .id(self.ia.id)
+            .role(Role::Switch)
+            .aria_toggled(if self.checked {
+                gpui::Toggled::True
+            } else {
+                gpui::Toggled::False
+            });
         if let Some(aid) = self.ia.accessibility_id {
             s = s.accessibility_id(aid);
         }

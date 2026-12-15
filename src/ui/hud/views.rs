@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, FocusHandle, HighlightStyle, Hsla, KeyDownEvent,
-    ObjectFit, Render, Role, SharedString, Task, UnderlineStyle, Window, div, img, px, relative,
+    Animation, AnimationExt, AnyElement, App, ClickEvent, Context, Div, FocusHandle,
+    HighlightStyle, Hsla, KeyDownEvent, ObjectFit, Render, Role, SharedString, Task,
+    UnderlineStyle, Window, div, img, px, relative,
 };
 use gpui_component::scroll::ScrollableElement;
 use jiff::Zoned;
@@ -31,8 +32,7 @@ use super::logic::{
 };
 use super::parts::{
     HudButton, HudChip, HudMeter, HudTab, Mark, chamfer_panel, chamfer_single_frame,
-    done_chevron_lamp, hazard, hot_band, media_badge, rail, rem_seg, retry_stripes_inline, seg7,
-    tab_head,
+    done_chevron_lamp, hazard, media_badge, rail, rem_seg, retry_stripes_inline, seg7, tab_head,
 };
 use super::theme::{HudTheme, dim, opacity};
 
@@ -131,7 +131,9 @@ fn render_state_slab(state: RowVisualState, t: &HudTheme) -> Div {
         Hsla,
         Option<AnyElement>,
     ) = match state {
-        RowVisualState::Active | RowVisualState::Running => (t.ink, None, t.ink, t.ink_soft, None),
+        RowVisualState::Active | RowVisualState::Running => {
+            (t.done, Some(t.done_off), t.done, t.done, None)
+        }
         RowVisualState::Hot => (t.danger, Some(t.danger), t.ground, t.ground, None),
         RowVisualState::Retrying(_) => (
             t.ink,
@@ -1149,6 +1151,7 @@ impl Render for RowView {
             .pr(px(10.))
             .border_b_1()
             .border_color(if self.selected { t.ground } else { t.line })
+            .when(self.selected, |d| d.bg(t.ink.opacity(0.10)))
             .cursor_pointer()
             .hover(move |s| s.border_color(hover_line))
             .active(move |s| s.bg(press))
@@ -1302,7 +1305,7 @@ pub struct DetailView {
     detail_width: f32,
     display: Option<TimerDisplay>,
     last_rem_ms: Option<u64>,
-    last_lit: Option<usize>,
+    last_meter: Option<DetailMeter>,
     blank_5m: bool,
     head_off: bool,
     blink_at: Instant,
@@ -1317,14 +1320,33 @@ pub struct DetailView {
     on_hot: HotFn,
 }
 
-fn detail_meter_lit(detail_width: f32, timer: &Timer, disp: &TimerDisplay, now: &Zoned) -> usize {
+// 감속 모드에서는 칸 수가 그대로여도 경과율이 바뀌면 다시 그린다.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DetailMeter {
+    n: usize,
+    lit: usize,
+    period: u64,
+    progress: Option<u64>,
+}
+
+fn detail_meter(detail_width: f32, timer: &Timer, disp: &TimerDisplay, now: &Zoned) -> DetailMeter {
     let n = meter_count((detail_width - 342.0).max(160.0)).max(20);
     let period = period_secs(timer, now);
-    match disp.secs_to_fire {
+    let lit = match disp.secs_to_fire {
         Some(s) => meter_lit(n, s, period),
         None if timer.state.phase == Phase::Running => n,
         None if disp.done != Done::No => n,
         None => 0,
+    };
+    let progress = disp
+        .secs_to_fire
+        .and(disp.rem_ms)
+        .map(|ms| elapsed_percent(ms, period));
+    DetailMeter {
+        n,
+        lit,
+        period,
+        progress,
     }
 }
 
@@ -1347,7 +1369,7 @@ impl DetailView {
             detail_width: 664.0,
             display: None,
             last_rem_ms: None,
-            last_lit: None,
+            last_meter: None,
             blank_5m: false,
             head_off: false,
             blink_at: Instant::now(),
@@ -1395,7 +1417,7 @@ impl DetailView {
                 self.timer = None;
                 self.display = None;
                 self.last_rem_ms = None;
-                self.last_lit = None;
+                self.last_meter = None;
                 self.hot = false;
                 self.flash_on = true;
                 self.head_off = false;
@@ -1414,17 +1436,17 @@ impl DetailView {
             if !same_id {
                 self.display = None;
                 self.last_rem_ms = None;
-                self.last_lit = None;
+                self.last_meter = None;
             }
             return;
         }
         let now = Zoned::now();
         let disp = timer_display(&id, &timer, &now);
-        let lit = detail_meter_lit(self.detail_width, &timer, &disp, &now);
+        let meter = detail_meter(self.detail_width, &timer, &disp, &now);
         let timer_same = same_id && self.timer.as_ref().is_some_and(|(_, t)| *t == timer);
         if timer_same
             && self.display.as_ref().is_some_and(|d| d.visually_eq(&disp))
-            && self.last_lit == Some(lit)
+            && self.last_meter == Some(meter)
         {
             self.last_rem_ms = disp.rem_ms;
             return;
@@ -1433,7 +1455,7 @@ impl DetailView {
         let crossed_5m = same_id && self.live && crossed_five_min(self.last_rem_ms, disp.rem_ms);
         self.timer = Some((id.clone(), timer));
         self.last_rem_ms = disp.rem_ms;
-        self.last_lit = Some(lit);
+        self.last_meter = Some(meter);
         self.display = Some(disp.clone());
 
         if !same_id {
@@ -1492,9 +1514,9 @@ impl DetailView {
         if let Some((id, timer)) = self.timer.clone() {
             let now = Zoned::now();
             let disp = timer_display(&id, &timer, &now);
-            let lit = detail_meter_lit(self.detail_width, &timer, &disp, &now);
+            let meter = detail_meter(self.detail_width, &timer, &disp, &now);
             self.last_rem_ms = disp.rem_ms;
-            self.last_lit = Some(lit);
+            self.last_meter = Some(meter);
             // 숨김 중 이미 1분 이하가 됐으면 지난 깜빡임을 재생하지 않고 바로 최종 상태(Motion 보드).
             if self.hot != disp.hot {
                 self.hot = disp.hot;
@@ -1643,7 +1665,7 @@ impl DetailView {
                     }
                     let now = Zoned::now();
                     let next_disp = timer_display(&id, &timer, &now);
-                    let next_lit = detail_meter_lit(d.detail_width, &timer, &next_disp, &now);
+                    let next_meter = detail_meter(d.detail_width, &timer, &next_disp, &now);
                     let crossed = crossed_five_min(d.last_rem_ms, next_disp.rem_ms);
                     let was_hot = d.hot;
                     let ms_changed = next_disp.wants_ms(cx.reduce_motion())
@@ -1652,10 +1674,10 @@ impl DetailView {
                         .display
                         .as_ref()
                         .is_some_and(|cur| cur.visually_eq(&next_disp))
-                        || d.last_lit != Some(next_lit)
+                        || d.last_meter != Some(next_meter)
                         || ms_changed;
                     d.last_rem_ms = next_disp.rem_ms;
-                    d.last_lit = Some(next_lit);
+                    d.last_meter = Some(next_meter);
                     d.display = Some(next_disp.clone());
                     if vis_changed {
                         changed = true;
@@ -1694,6 +1716,17 @@ impl DetailView {
     }
 }
 
+// 기울어진 띠 한 주기의 가로 길이는 24√2 px이다.
+fn hazard_offset(ms: u64) -> f32 {
+    (ms % 1600) as f32 / 1600. * 24. * std::f32::consts::SQRT_2
+}
+
+// 초 단위 막대의 최소 한 칸과 무관하게 발화 전에는 100%를 표시하지 않는다.
+fn elapsed_percent(rem_ms: u64, period_secs: u64) -> u64 {
+    let total = (u128::from(period_secs) * 1000).max(1);
+    (100 * total.saturating_sub(u128::from(rem_ms)) / total) as u64
+}
+
 impl Render for DetailView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some((id, timer)) = &self.timer else {
@@ -1713,14 +1746,12 @@ impl Render for DetailView {
         let show_ms = disp.wants_ms(reduce);
 
         // 진행 막대(창 폭에 맞춰 칸 수 계산: 기본 664px에서 정확히 46칸)와 주기 단위 눈금(0 · 50% · DUE 80% · 100%).
-        let n = meter_count((self.detail_width - 342.0).max(160.0)).max(20);
-        let period = period_secs(timer, &now);
-        let lit = match disp.secs_to_fire {
-            Some(s) => meter_lit(n, s, period),
-            None if timer.state.phase == Phase::Running => n,
-            None if disp.done != Done::No => n,
-            None => 0,
-        };
+        let DetailMeter {
+            n,
+            lit,
+            period,
+            progress,
+        } = detail_meter(self.detail_width, timer, &disp, &now);
         let ticks = scale_ticks(period);
         let rem_str = disp.rem.as_deref().unwrap_or("--:--");
         let sh = seg_h(rem_str);
@@ -1934,11 +1965,53 @@ impl Render for DetailView {
                 seg7(rem_str, sh, t.ink).into_any_element()
             };
 
-        let bg_band: AnyElement = if vis_hot {
-            hot_band(&t).into_any_element()
+        // 임박 경고 띠는 이미 표시 중인 밀리초로만 이동한다. 별도 틱은 만들지 않는다.
+        let bg_band = if vis_hot {
+            let dx = if show_ms && self.live {
+                hazard_offset(disp.rem_ms.unwrap_or_default())
+            } else {
+                0.
+            };
+            div().size_full().overflow_hidden().relative().child(
+                hazard(12., 24., t.danger)
+                    .absolute()
+                    .left(px(-dx))
+                    .right(px(-34.))
+                    .top_0()
+                    .bottom_0(),
+            )
         } else {
-            rail(&t).into_any_element()
+            rail(&t).relative().child(
+                hazard(4., 10., t.ground.opacity(0.45))
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+            )
         };
+
+        let mut meter = div().relative().overflow_hidden().child(
+            HudMeter::new(n, lit)
+                .height(76.)
+                .hot(vis_hot)
+                .head_off(self.head_off)
+                .theme(t),
+        );
+        if self.live && !reduce && progress.is_some() {
+            // 선택이 바뀔 때 한 번만 훑고, 진행률과 잔여 숫자는 첫 프레임부터 그대로 보인다.
+            meter = meter.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(3.))
+                    .bg(t.amber)
+                    .with_animation(
+                        SharedString::from(format!("acquire-{id}")),
+                        Animation::new(Duration::from_millis(420)).with_max_fps(30.),
+                        |d, phase| d.left(relative(phase)).opacity(1. - phase * phase),
+                    ),
+            );
+        }
 
         // 눈금 0 · 50% · DUE(80%) · 100%
         let scale_bar = div()
@@ -2048,6 +2121,12 @@ impl Render for DetailView {
                             .child(if vis_hot { tr::hot() } else { tr::progress() }),
                     ),
             )
+            .when_some(progress, |d, pct| d.child(
+                div().absolute().right_0().top_0().h(px(32.)).px(px(14.))
+                    .flex().items_center().gap(px(dim::S2)).bg(t.ground)
+                    .child(div().hud_type(HudType::EnMed).text_color(t.ink_soft).child("ELAPSED"))
+                    .child(div().hud_type(HudType::Brand).text_color(t.ink).child(format!("{pct:02}%")))
+            ))
             // 모따기 패널
             .child(
                 div()
@@ -2105,13 +2184,7 @@ impl Render for DetailView {
                                                             .pt(px(dim::S3))
                                                             .px(px(dim::S3))
                                                             .pb(px(10.))
-                                                            .child(
-                                                                HudMeter::new(n, lit)
-                                                                    .height(76.0)
-                                                                    .hot(vis_hot)
-                                                                    .head_off(self.head_off)
-                                                                    .theme(t),
-                                                            )
+                                                            .child(meter)
                                                             .child(scale_bar)
                                                             .child(
                                                                 div()
@@ -2228,11 +2301,11 @@ impl Render for DetailView {
                                                                                         t.ink,
                                                                                     )
                                                                                     .hud_type(
-                                                                                        HudType::Title,
+                                                                                        HudType::Section,
                                                                                     )
-                                                                                    .overflow_hidden(
-                                                                                    )
-                                                                                    .child(mixed(timer.title.clone(), HudType::Title)),
+                                                                                    .line_clamp(2)
+                                                                                    .text_ellipsis()
+                                                                                    .child(mixed(timer.title.clone(), HudType::Section)),
                                                                             )
                                                                             .child(
                                                                                 div()
@@ -2297,7 +2370,7 @@ impl Render for DetailView {
                                                                                     .child(p_en)))
                                                                             .when(tr::lang()!=tr::UiLang::En || matches!(timer.schedule,seal_timer::schedule::Schedule::Alarm{..}), |d|d.child(seg7(&p_val,24.0,t.ink))),
                                                                     )
-                                                                    .child(
+                                                                    .children(timer.command.is_some().then(||
                                                                         div()
                                                                             .flex()
                                                                             .items_center()
@@ -2329,8 +2402,8 @@ impl Render for DetailView {
                                                                                     .to_string(),
                                                                                 24.0,
                                                                                 t.ink,
-                                                                            )),
-                                                                    ),
+                                                                            ))
+                                                                    )),
                                                             ),
                                                     ),
                                             )
@@ -3474,6 +3547,16 @@ pub enum NavKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telemetry_tracks_actual_time_and_wraps_at_one_stripe() {
+        assert_eq!(elapsed_percent(61_000, 60), 0);
+        assert_eq!(elapsed_percent(30_000, 60), 50);
+        assert_eq!(elapsed_percent(1, 60), 99);
+        assert_eq!(elapsed_percent(0, 60), 100);
+        assert_eq!(hazard_offset(0), hazard_offset(1600));
+        assert!((hazard_offset(800) - 12. * std::f32::consts::SQRT_2).abs() < 0.01);
+    }
 
     #[test]
     fn step_selection_moves_and_clamps() {

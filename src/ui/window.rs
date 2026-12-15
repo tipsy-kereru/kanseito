@@ -50,15 +50,15 @@ use super::hud::logic::{
 };
 use super::hud::overlays::{BannerView, EdgeGlowView, MiniBarView};
 use super::hud::parts::{
-    HudButton, HudDialogFrame, HudIcon, HudIconButton, HudMeter, HudNotice, HudWinCtrlButton,
-    NoticeTone, hazard, seg7,
+    HudButton, HudDialogFrame, HudIcon, HudIconButton, HudNotice, HudWinCtrlButton, NoticeTone,
+    hazard, seg7, standby_dial,
 };
-use super::hud::theme::{HudTheme, dim, opacity};
+use super::hud::theme::{HudTheme, dim};
 use super::hud::views::{
     ActionFn, DetailView, FinishedView, HotFn, MainAction, NavKey, RowView, key_nav,
     render_history, step_selection,
 };
-use super::model::{self, Done};
+use super::model::{self, Done, Kind};
 use super::sound::{self, SoundCue};
 use super::tray::{TrayCmd, TrayController, compute_tray_state};
 
@@ -666,7 +666,7 @@ pub struct Main {
     root_focus: FocusHandle,
     add_focus: FocusHandle,
     settings_focus: FocusHandle,
-    empty_add_focus: FocusHandle,
+    empty_add_focus: [FocusHandle; 3],
     quit_focus: FocusHandle,
     win_collapse_focus: FocusHandle,
     win_close_focus: FocusHandle,
@@ -771,7 +771,7 @@ impl Main {
             root_focus,
             add_focus: cx.focus_handle().tab_stop(true),
             settings_focus: cx.focus_handle().tab_stop(true),
-            empty_add_focus: cx.focus_handle().tab_stop(true),
+            empty_add_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             quit_focus: cx.focus_handle().tab_stop(true),
             win_collapse_focus: cx.focus_handle().tab_stop(true),
             win_close_focus: cx.focus_handle().tab_stop(true),
@@ -1220,7 +1220,7 @@ impl Main {
             MainAction::Approve(id) => self.open_approve(id, window, cx),
             MainAction::Edit(id) => {
                 if let Some(t) = self.timers.get(&id).cloned() {
-                    self.open_form(Some((id, t)), window, cx);
+                    self.open_form(Some((id, t)), Kind::Interval, window, cx);
                 }
             }
             MainAction::ToggleHistory(id) => {
@@ -1580,6 +1580,7 @@ impl Main {
     fn open_form(
         &mut self,
         edit: Option<(String, Timer)>,
+        kind: Kind,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1592,7 +1593,7 @@ impl Main {
             *self.shared_settings.borrow_mut() = loaded.settings;
         }
         let kind_defaults = self.settings.notify.clone();
-        let form = cx.new(|cx| HudFormView::new(edit, kind_defaults, window, cx));
+        let form = cx.new(|cx| HudFormView::new(edit, kind, kind_defaults, window, cx));
         self.modals.push(Modal::Form(form));
         debug_notify::inc_main();
         cx.notify();
@@ -2051,6 +2052,9 @@ impl Main {
                     .items_center()
                     .gap(px(10.))
                     .window_control_area(WindowControlArea::Drag)
+                    .when(!self.compact, |d| {
+                        d.child(hazard(6., 10., border).w(px(34.)).h(px(22.)))
+                    })
                     .child(
                         div()
                             .text_color(t.ink)
@@ -2081,7 +2085,9 @@ impl Main {
                         .track_focus(&self.add_focus)
                         .tab_stop(true)
                         .accessibility_id("add")
-                        .on_click(cx.listener(|m, _, w, cx| m.open_form(None, w, cx))),
+                        .on_click(
+                            cx.listener(|m, _, w, cx| m.open_form(None, Kind::Interval, w, cx)),
+                        ),
                 ),
             )
             .child(div().flex_none().occlude().child(settings_btn))
@@ -2156,7 +2162,34 @@ impl Main {
     }
 
     fn render_empty(&self, t: &HudTheme, cx: &mut Context<Self>) -> Div {
-        // N13 요구 1(uc02-empty): 빈 "GIF idle" 상자 제거 → 조용한 STANDBY · 0 SLOTS 텔레메트리 블록.
+        let choices = [
+            (Kind::Countdown, tr::countdown(), "COUNTDOWN", "add-empty"),
+            (Kind::Interval, tr::interval(), "INTERVAL", "add-interval"),
+            (Kind::Alarm, tr::alarm(), "ALARM", "add-alarm"),
+        ];
+        let dial = div()
+            .relative()
+            .size(px(280.))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .child(standby_dial(*t, self.live))
+            .child(
+                div()
+                    .text_color(t.ink_soft)
+                    .hud_type(HudType::EnMed)
+                    .child("T-MINUS"),
+            )
+            .child(seg7("00:00", 42., t.ink))
+            .child(
+                div()
+                    .text_color(t.done)
+                    .hud_type(HudType::En)
+                    .child("STANDBY"),
+            );
         div()
             .flex_1()
             .min_h_0()
@@ -2167,115 +2200,92 @@ impl Main {
             .p(px(dim::S4))
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(540.))
                     .flex()
                     .flex_col()
-                    .items_start()
-                    .gap(px(16.))
+                    .w_full()
+                    .max_w(px(840.))
+                    .gap(px(dim::S4))
                     .child(
                         div()
-                            .w_full()
-                            .border_2()
-                            .border_color(t.ink)
-                            .rounded(px(dim::RADIUS))
-                            .py(px(dim::S3))
-                            .px(px(dim::S4))
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .gap(px(dim::S4))
+                            .gap(px(dim::S3))
                             .child(
                                 div()
+                                    .bg(t.ink)
+                                    .text_color(t.ground)
+                                    .px(px(10.))
+                                    .hud_type(HudType::EnLg)
+                                    .child("SEAL  /  TIMER"),
+                            )
+                            .child(div().flex_1().h(px(2.)).bg(t.ink))
+                            .child(hazard(6., 11., t.ink).w(px(116.)).h(px(18.))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(44.))
+                            .py(px(dim::S4))
+                            .when(!self.compact, |d| d.child(dial))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
+                                    .gap(px(dim::S4))
                                     .child(
                                         div()
                                             .text_color(t.ink)
                                             .hud_type(HudType::Hero)
                                             .child(tr::empty()),
                                     )
-                                    .children(tr::secondary(|| {
-                                        div()
-                                            .mt(px(dim::S1))
-                                            .text_color(t.ink_soft)
-                                            .hud_type(HudType::EnLg)
-                                            .child("STANDBY · 0 SLOTS")
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .flex_col()
-                                    .items_end()
-                                    .gap(px(6.))
                                     .child(
                                         div()
-                                            .opacity(opacity::DIM)
-                                            .child(seg7("00:00", 28.0, t.ink_soft)),
+                                            .text_color(t.ink_soft)
+                                            .hud_type(HudType::Ui)
+                                            .child(tr::empty_hint()),
                                     )
-                                    .child(HudMeter::new(12, 0).height(12.0).theme(*t)),
+                                    .child(div().flex().flex_wrap().gap(px(dim::S3)).children(
+                                        choices.into_iter().enumerate().map(
+                                            |(i, (kind, label, en, id))| {
+                                                let button = HudButton::new(id, label, en)
+                                                    .theme(*t)
+                                                    .track_focus(&self.empty_add_focus[i])
+                                                    .tab_stop(true)
+                                                    .accessibility_id(id)
+                                                    .on_click(cx.listener(move |m, _, w, cx| {
+                                                        m.open_form(None, kind, w, cx)
+                                                    }));
+                                                if i == 0 { button.go() } else { button }
+                                            },
+                                        ),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(dim::S3))
+                                            .border_t_1()
+                                            .border_color(t.line)
+                                            .pt(px(dim::S3))
+                                            .child(
+                                                div()
+                                                    .text_color(t.ink)
+                                                    .hud_type(HudType::EnMed)
+                                                    .child("CLI"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(t.ink_soft)
+                                                    .hud_type(HudType::Code)
+                                                    .child(mixed(tr::example_cli(), HudType::Code)),
+                                            ),
+                                    ),
                             ),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .border_1()
-                            .border_color(t.ink_soft)
-                            .rounded(px(dim::RADIUS))
-                            .px(px(dim::S3))
-                            .py(px(dim::S3))
-                            .flex()
-                            .items_start()
-                            .gap(px(dim::S3))
-                            .child(
-                                div()
-                                    .mt(px(4.))
-                                    .size(px(10.))
-                                    .flex_none()
-                                    .border_2()
-                                    .border_color(t.ink_soft),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_color(t.ink_soft)
-                                    .hud_type(HudType::Note)
-                                    .child(tr::empty_hint()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .border_1()
-                            .border_color(t.ink_soft)
-                            .rounded(px(dim::RADIUS))
-                            .px(px(dim::S3))
-                            .py(px(dim::S2))
-                            .child(
-                                div()
-                                    .text_color(t.ink_soft)
-                                    .hud_type(HudType::EnMicro)
-                                    .child("CLI"),
-                            )
-                            .child(
-                                div()
-                                    .text_color(t.ink)
-                                    .hud_type(HudType::Code)
-                                    .child(mixed(tr::example_cli(), HudType::Code)),
-                            ),
-                    )
-                    .child(
-                        HudButton::new("empty-add", tr::add(), "ADD TIMER")
-                            .go()
-                            .theme(*t)
-                            .track_focus(&self.empty_add_focus)
-                            .tab_stop(true)
-                            .accessibility_id("add-empty")
-                            .on_click(cx.listener(|m, _, w, cx| m.open_form(None, w, cx))),
-                    ),
+                    .child(div().w_full().h(px(2.)).bg(t.line_sub)),
             )
     }
 
@@ -2998,6 +3008,30 @@ pub fn run(
 ) {
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
+        // GPUI의 기본값은 false다. 시작할 때 OS 접근성 설정을 모든 창에 한 번 적용한다.
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+            };
+            let mut animate = windows::core::BOOL::default();
+            // SAFETY: GET 동작은 호출 동안 유효한 BOOL 한 개에만 기록한다.
+            let read = unsafe {
+                SystemParametersInfoW(
+                    SPI_GETCLIENTAREAANIMATION,
+                    0,
+                    Some(std::ptr::from_mut(&mut animate).cast()),
+                    Default::default(),
+                )
+            };
+            if read.is_ok() {
+                cx.set_reduce_motion(!animate.as_bool());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        cx.set_reduce_motion(
+            objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion(),
+        );
         cx.bind_keys([
             KeyBinding::new("tab", ModalTab, Some(MODAL_CONTEXT)),
             KeyBinding::new("shift-tab", ModalTabPrev, Some(MODAL_CONTEXT)),

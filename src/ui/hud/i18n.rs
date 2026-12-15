@@ -197,17 +197,18 @@ catalog! {
     duration_label: ["시간", "時間", "时长", "DURATION"];
     interval_label: ["간격", "間隔", "间隔", "INTERVAL"];
     time: ["시각", "時刻", "时刻", "TIME"];
-    duration_hint: ["예: 10m, 1h30m, 30s", "例：10m, 1h30m, 30s", "例如：10m, 1h30m, 30s", "Example: 10m, 1h30m, 30s"];
+    duration_example: ["예: 10m", "例：10m", "例如：10m", "e.g. 10m"];
+    duration_hint: ["1h30m = 1시간 30분 · 30s = 30초", "1h30m = 1時間30分 · 30s = 30秒", "1h30m = 1小时30分 · 30s = 30秒", "1h30m = 1 hour 30 min · 30s = 30 sec"];
     alarm_hint: ["예: 09:30", "例：09:30", "例如：09:30", "Example: 09:30"];
-    time_hint: ["HH:MM, 예: 09:30", "HH:MM、例：09:30", "HH:MM，例如：09:30", "HH:MM, e.g. 09:30"];
+    time_hint: ["24시간 기준 (HH:MM)", "24時間制 (HH:MM)", "24小时制 (HH:MM)", "24-hour time (HH:MM)"];
     weekdays: ["요일", "曜日", "星期", "DAYS"];
     days_hint: ["비우면 다음 그 시각에 한 번", "未選択なら次の指定時刻に1回", "留空则在下个指定时刻触发一次", "Leave blank to fire once at the next occurrence"];
     command: ["명령", "命令", "命令", "COMMAND"];
     cwd: ["위치", "作業先", "目录", "CWD"];
     limit: ["제한", "制限", "时限", "TIMEOUT"];
-    command_required: ["명령(비울 수 없음). 예: notepad.exe 오늘할일.txt", "命令（必須）。例：notepad.exe 予定.txt", "命令（必填）。例如：notepad.exe 待办.txt", "Command required. Example: notepad.exe tasks.txt"];
-    keep_notify: ["비우면 알림 전용 유지. 명령을 넣으면 승인 대기로 전환", "空欄なら通知専用。入力すると承認待ち", "留空保持仅通知。输入命令后转为待批", "Leave blank for notify only. A command requires approval."];
-    command_hint: ["비우면 알림 전용. 예: notepad.exe 오늘할일.txt", "空欄なら通知専用。例：notepad.exe 予定.txt", "留空则仅通知。例如：notepad.exe 待办.txt", "Blank for notify only. Example: notepad.exe tasks.txt"];
+    command_required: ["명령(비울 수 없음). 예: notepad.exe 오늘할일.txt", "命令（必須）。例：notepad.exe 予定.txt", "命令（必填）。例如：notepad.exe 待办.txt", "Required. e.g. notepad.exe tasks.txt"];
+    keep_notify: ["비우면 알림 전용 유지. 명령을 넣으면 승인 대기로 전환", "空欄なら通知専用。入力すると承認待ち", "留空保持仅通知。输入命令后转为待批", "Blank for notify only. Commands need approval."];
+    command_hint: ["비우면 알림 전용. 예: notepad.exe 오늘할일.txt", "空欄なら通知専用。例：notepad.exe 予定.txt", "留空则仅通知。例如：notepad.exe 待办.txt", "Blank for notify only. e.g. notepad.exe"];
     cwd_hint: ["비우면 데이터 폴더", "空欄ならデータフォルダー", "留空使用数据目录", "Blank for data folder"];
     limit_hint: ["비우면 주기(최대 10m)", "空欄なら周期（最大10m）", "留空使用周期（最长 10m）", "Blank for period (max 10m)"];
 
@@ -215,11 +216,11 @@ catalog! {
     timeout_desc(dur): ["타임아웃: {dur}", "制限時間：{dur}", "超时：{dur}", "Timeout: {dur}"];
     timeout_value(dur,n): ["{dur} ({n}초)", "{dur}（{n}秒）", "{dur}（{n}秒）", "{dur} ({n}s)"];
     pending_hint: ["명령을 넣으면 승인 대기로 저장되고, 이 창에서 승인한 뒤에만 실행됩니다.", "命令を入力すると承認待ちで保存され、この画面で承認後にのみ実行されます。", "输入命令后将保存为待批，仅在本窗口批准后执行。", "Commands are saved as pending and run only after approval here."];
-    command_edit_hint: ["명령·위치·제한을 바꿔 저장하면 승인 대기로 돌아갑니다(명령 편집 저장은 내용이 같아도 재승인 필요, 명령은 비울 수 없음). 알림 설정만 바꿀 때는 승인이 유지됩니다(UC-21).", "命令・作業先・制限の変更は承認待ちに戻ります。命令は必須で同内容でも再承認が必要です。通知のみなら承認維持（UC-21）。", "更改命令、目录或时限后转为待批。命令不能为空，即使内容相同也需重新审批。仅改通知则保留批准（UC-21）。", "Command, folder or timeout edits require fresh approval, even if unchanged. Command cannot be empty. Notification-only changes keep approval (UC-21)."];
+    command_edit_hint: ["명령·위치·제한을 바꿔 저장하면 승인 대기로 돌아갑니다(명령 편집 저장은 내용이 같아도 재승인 필요, 명령은 비울 수 없음). 알림 설정만 바꿀 때는 승인이 유지됩니다.", "命令・作業先・制限の変更は承認待ちに戻ります。命令は必須で同内容でも再承認が必要です。通知のみなら承認維持。", "更改命令、目录或时限后转为待批。命令不能为空，即使内容相同也需重新审批。仅改通知则保留批准。", "Command, folder or timeout edits require fresh approval, even if unchanged. Command cannot be empty. Notification-only changes keep approval."];
     notify_edit_hint: ["알림 설정만 바꿔 저장하면 바로 적용됩니다. 알림 전용 타이머에 명령을 붙이면 승인 대기로 바뀌고 GUI 승인 후 실행됩니다.", "通知のみの変更は即時反映。命令を追加すると承認待ちになり、GUI承認後に実行されます。", "仅改通知立即生效。添加命令后转为待批，须经 GUI 批准才会执行。", "Notification changes apply immediately. Adding a command requires GUI approval before it can run."];
     activate_paused: ["일시정지 중이던 타이머도 승인하면 바로 활성이 됩니다.", "停止中でも承認すると直ちに作動します。", "暂停中的计时器获批后立即恢复运行。", "Approval also activates paused timers immediately."];
     notify: ["알림", "通知", "通知", "NOTIFY"];
-    current(summary): ["현재 {summary} (timers.json에 notify 키 저장 안 함)", "現在 {summary}（timers.jsonにnotifyキーを保存しません）", "当前 {summary}（timers.json 不保存 notify 键）", "Current: {summary} (no notify key in timers.json)"];
+    current(summary): ["현재 {summary}", "現在 {summary}", "当前 {summary}", "Current {summary}"];
     inherit: ["종류 기본값 따름", "種別の初期値を使用", "使用类型默认值", "Use type defaults"];
     override_notify: ["이 타이머만 따로 설정", "この計時器のみ設定", "仅设定此计时器", "Override for this timer"];
     keep_hash: ["알림 설정만 바꿔 저장하면 명령 승인 해시(SHA-256)는 그대로라 재승인 없이 승인이 유지됩니다.", "通知だけの変更は命令ハッシュ（SHA-256）に影響せず、再承認不要です。", "仅改通知不影响命令批准哈希（SHA-256），无需重新审批。", "Notification-only changes keep the command hash (SHA-256) and approval."];
@@ -253,7 +254,7 @@ catalog! {
     reuse_hint: ["끄면 완료 보드·끝난 행에서 \"다시 시작\" 버튼을 숨깁니다. 명령이 달린 타이머는 재사용 시 승인 대기로 돌아갑니다.", "オフで完了欄・終了行の「再始動」を非表示。命令付きは再始動時に承認待ちに戻ります。", "关闭后在完成面板和已结束行隐藏“重启”。重启含命令的计时器后转为待批。", "Off hides Reuse on the board and finished rows. Reused commands require fresh approval."];
     approval_popup: ["외부 명령 승인", "外部命令承認", "外部命令审批", "APPROVAL POPUP"];
     popup_label: ["외부 CLI·MCP 명령 등록 시 승인 팝업 자동 열기", "外部CLI・MCPの命令登録時に承認画面を自動表示", "外部 CLI、MCP 登记命令时自动打开审批窗口", "Open approval popup for external CLI/MCP commands"];
-    popup_hint: ["끄면 자동 팝업을 띄우지 않으며, 메인 창 목록의 \"승인…\" 버튼으로 수동 승인은 계속할 수 있습니다(기본 켜짐 · UC-24).", "オフでも一覧の「承認…」から手動承認できます（既定オン · UC-24）。", "关闭后仍可通过主窗口列表的“批准…”手动审批（默认开启 · UC-24）。", "Off skips the popup. Review from the main list still works (on by default · UC-24)."];
+    popup_hint: ["꺼도 목록에서 \"승인…\"을 눌러 명령을 검토할 수 있습니다(기본 켜짐).", "オフでも一覧の「承認…」から手動承認できます（既定オン）。", "关闭后仍可通过主窗口列表的“批准…”手动审批（默认开启）。", "Off skips the popup. Review from the main list still works (on by default)."];
     by_kind: ["종류별 발화 알림", "種別発動通知", "按类型触发通知", "NOTIFY BY TYPE"];
     banner: ["상단 배너", "上部バナー", "顶部横幅", "Top banner"];
     edge: ["테두리 빛", "外縁発光", "边缘发光", "Edge glow"];
@@ -444,7 +445,7 @@ catalog! {
     off: ["꺼짐", "消灯", "灭", "OFF"];
     hot_test: ["hot 판정", "切迫判定", "临近判定", "HOT TEST"];
 
-    empty_hint: ["위 \"추가…\"로 카운트다운·반복·알람을 만들거나, 에이전트·터미널에서 CLI로 만드세요. 명령이 달린 타이머는 이 창에서 승인해야 실행됩니다. 알림 전용 타이머는 설정된 채널(OS 알림·앱 팝업·배너·테두리 빛)로 바로 발화합니다.", "上の「追加…」またはCLIで計時器を登録します。命令はこの画面で承認するまで実行されません。通知専用の場合は設定した方法で通知します。", "通过上方的“新增…”或 CLI 登记计时器。命令须在本窗口批准后才能执行。仅通知的计时器按设定方式通知。", "Use Add or the CLI to create a countdown, interval or alarm. Commands require approval here. Notify-only timers use the configured channels."];
+    empty_hint: ["종류를 선택해 타이머를 추가하세요. 명령은 승인 후에만 실행됩니다.", "種類を選んで登録します。命令は承認後にのみ実行されます。", "选择类型以新增计时器。命令仅在批准后执行。", "Choose a timer type. Commands only run after approval."];
     approve_hint: ["승인하면 바로 활성이 되어 다음 회차부터 실행됩니다. 일시정지였던 타이머도 풀립니다. 이 창을 연 뒤 명령이 바뀌면 승인은 실패합니다.", "承認すると停止を解除し、次回から実行します。この画面を開いた後に命令が変わると承認は失敗します。", "批准后将恢复运行，从下次开始执行。打开窗口后若命令有变，批准将失败。", "Approval activates the timer, even if paused. It runs at the next slot. A command change after opening blocks approval."];
     approve_all: ["승인은 명령·위치·제한시간 전체에 적용됩니다. 승인하면 바로 활성이 되어 다음 회차부터 실행됩니다(일시정지 해제). 이 창을 연 뒤 명령이 바뀌면 승인은 실패합니다.", "承認の対象は命令・場所・制限時間です。停止を解除し、次回から実行します。この画面を開いた後に命令が変わると承認は失敗します。", "批准涵盖命令、目录和超时。批准后恢复运行，从下次开始执行。打开窗口后若命令有变，批准将失败。", "Approval covers command, folder and timeout. It activates the timer, even if paused, for the next slot. A command change after opening blocks approval."];
     #[cfg(any(windows, target_os = "macos", test))]
@@ -713,6 +714,9 @@ pub const CAPTIONS: &[&str] = &[
     "RIFF",
     "RUNNING",
     "SAVE",
+    "ELAPSED",
+    "SEAL  /  TIMER",
+    "T-MINUS",
     "SEAL-TIMER",
     "SEAL-TIMER 0 · 5 · 10 · DUE",
     "SEC",

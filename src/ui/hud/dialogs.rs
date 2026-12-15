@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    Render, Role, ScrollDelta, ScrollEvent, SharedString, Subscription, Task, Window,
-    WindowControlArea, div, px,
+    Animation, AnimationExt, AnyElement, App, Context, Div, Entity, FocusHandle, Focusable,
+    KeyDownEvent, MouseButton, Render, Role, ScrollDelta, ScrollEvent, SharedString, Subscription,
+    Task, Window, WindowControlArea, div, px, relative,
 };
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
@@ -268,6 +268,14 @@ fn notify_only_kept_approval(saved: &Timer) -> bool {
     saved.command.is_some() && saved.state.approved.is_some()
 }
 
+fn when_placeholder(kind: Kind) -> &'static str {
+    if kind == Kind::Alarm {
+        tr::alarm_hint()
+    } else {
+        tr::duration_example()
+    }
+}
+
 fn kind_to_schedule_kind(kind: Kind) -> ScheduleKind {
     match kind {
         Kind::Countdown => ScheduleKind::Countdown,
@@ -313,6 +321,7 @@ pub struct HudFormView {
 impl HudFormView {
     pub fn new(
         edit: Option<(String, Timer)>,
+        kind: Kind,
         kind_defaults: KindDefaults,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -324,7 +333,7 @@ impl HudFormView {
         let cmd_val = c.map_or(String::new(), |c| c.command.clone());
         let cwd_val = c.and_then(|c| c.cwd.clone()).unwrap_or_default();
         let timeout_val = c.map_or(String::new(), |c| format!("{}s", c.timeout_secs));
-        let sched_kind = t.map_or(ScheduleKind::Interval, |tm| tm.schedule.kind());
+        let sched_kind = t.map_or(kind_to_schedule_kind(kind), |tm| tm.schedule.kind());
         let orig_notify = t.map(|tm| tm.notify.clone()).unwrap_or_default();
         let notify_custom = !orig_notify.is_empty();
         let resolved_notify = orig_notify.resolve(kind_defaults.for_kind(sched_kind));
@@ -334,7 +343,7 @@ impl HudFormView {
                 .placeholder(tr::title_hint())
                 .default_value(title_val)
         });
-        let when = cx.new(|cx| InputState::new(window, cx).placeholder(tr::duration_hint()));
+        let when = cx.new(|cx| InputState::new(window, cx).placeholder(when_placeholder(kind)));
         let cmd_placeholder = match (editing, c.is_some()) {
             (true, true) => tr::command_required(),
             (true, false) => tr::keep_notify(),
@@ -397,7 +406,7 @@ impl HudFormView {
             command,
             cwd,
             timeout,
-            kind: Kind::Interval,
+            kind,
             days: [false; 7],
             notify_custom,
             notify_sound: resolved_notify.sound,
@@ -437,14 +446,7 @@ impl HudFormView {
             .update(cx, |s, cx| s.set_placeholder(hint, window, cx));
         for (input, hint) in [
             (&self.title, tr::title_hint()),
-            (
-                &self.when,
-                if self.kind == Kind::Alarm {
-                    tr::alarm_hint()
-                } else {
-                    tr::duration_hint()
-                },
-            ),
+            (&self.when, when_placeholder(self.kind)),
             (&self.cwd, tr::cwd_hint()),
             (&self.timeout, tr::limit_hint()),
         ] {
@@ -767,10 +769,7 @@ impl Render for HudFormView {
                                             f.notify_methods = kn.methods.clone();
                                         }
                                     }
-                                    let hint = match k {
-                                        Kind::Alarm => tr::alarm_hint(),
-                                        _ => tr::duration_hint(),
-                                    };
+                                    let hint = when_placeholder(k);
                                     f.when
                                         .update(cx, |s, cx| s.set_placeholder(hint, window, cx));
                                     cx.notify();
@@ -1790,6 +1789,7 @@ pub struct SettingsDialogView {
     sound_focus: [FocusHandle; 3],
     method_focus: [[FocusHandle; 4]; 3],
     preview_focus: [FocusHandle; 5],
+    last_preview: Option<(SoundCue, usize)>,
     cancel_focus: FocusHandle,
     save_focus: FocusHandle,
 }
@@ -1834,6 +1834,7 @@ impl SettingsDialogView {
             sound_focus,
             method_focus,
             preview_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            last_preview: None,
             cancel_focus,
             save_focus,
         }
@@ -1896,19 +1897,55 @@ impl SettingsDialogView {
     }
 }
 
+// 미리 듣기와 경보에 같은 길이의 신호를 그린다. 출력 장치의 재생 여부와는 무관하다.
+fn cue_sweep(cue: SoundCue, serial: usize, color: gpui::Hsla) -> impl IntoElement {
+    div()
+        .absolute()
+        .inset_0()
+        .overflow_hidden()
+        .child(div().h_full().bg(color).with_animation(
+            ("cue-sweep", serial),
+            Animation::new(Duration::from_millis(cue.duration_ms().into())).with_max_fps(30.),
+            |d, phase| d.w(relative(phase)).opacity(1. - phase.powi(4)),
+        ))
+}
+
 impl Render for SettingsDialogView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = HudTheme::normal();
         let preview = |idx: usize, ko: &str, cue: SoundCue| {
-            div().flex_none().occlude().child(
-                HudButton::new(("settings-preview", idx), tr::preview(), "TEST")
-                    .small()
-                    .theme(t)
-                    .track_focus(&self.preview_focus[idx])
-                    .accessibility_id(format!("settings-preview-{}", cue.slug()))
-                    .aria_label(tr::preview_sound(ko))
-                    .on_click(move |_, _, _| sound::preview(cue)),
-            )
+            div()
+                .flex_none()
+                .occlude()
+                .relative()
+                .child(
+                    HudButton::new(("settings-preview", idx), tr::preview(), "TEST")
+                        .small()
+                        .theme(t)
+                        .track_focus(&self.preview_focus[idx])
+                        .accessibility_id(format!("settings-preview-{}", cue.slug()))
+                        .aria_label(tr::preview_sound(ko))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            sound::preview(cue);
+                            let serial = v.last_preview.map_or(0, |(_, n)| n.wrapping_add(1));
+                            v.last_preview = Some((cue, serial));
+                            cx.notify();
+                        })),
+                )
+                .when_some(
+                    self.last_preview.filter(|(c, _)| *c == cue),
+                    |d, (_, serial)| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left(px(6.))
+                                .right(px(6.))
+                                .bottom(px(4.))
+                                .h(px(3.))
+                                .child(cue_sweep(cue, serial, t.done)),
+                        )
+                    },
+                )
         };
         let kinds = [
             (0usize, tr::countdown(), "COUNTDOWN", SoundCue::Countdown),
@@ -3485,6 +3522,10 @@ impl Render for PopupView {
             AlertSeverity::Lost => (t.amber, t.amber, t.danger),
         };
 
+        let cue = match spec.severity {
+            AlertSeverity::Fired => self.notice.schedule_kind.map(SoundCue::from),
+            AlertSeverity::Failed | AlertSeverity::Lost => Some(SoundCue::Failed),
+        };
         let verdict_op = match self.verdict_step {
             0 => 0.0,
             1 => opacity::DIM,
@@ -3695,7 +3736,16 @@ impl Render for PopupView {
                                             .child(slot_tag),
                                     ),
                             )
-                            .child(div().w_full().h(px(3.)).bg(t.ink)),
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .h(px(3.))
+                                    .bg(t.ink)
+                                    .when_some(cue, |d, cue| {
+                                        d.child(cue_sweep(cue, 0, verdict_text))
+                                    }),
+                            ),
                     )
                     // 3. 부제(트리거 원인)
                     .child(

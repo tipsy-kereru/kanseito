@@ -1,5 +1,4 @@
-//! HUD 토큰. 값은 디자인 기준 `design/screens/index.html` `:root`와 Spec·토큰 아트보드 그대로다
-//! (r9 · N13, sha256 앞 16자 `25FC4D15B0C5AFA4`). 화면 코드는 리터럴 대신 이 값만 쓴다.
+//! HUD 토큰. N13 치수·상태 규칙, N17의 고대비 잉크와 진행 계기 색상.
 
 use gpui::{Hsla, rgb};
 
@@ -94,34 +93,34 @@ fn ca(hex: u32, a: f32) -> Hsla {
 impl HudTheme {
     pub fn normal() -> Self {
         HudTheme {
-            ground: c(0x080705),
-            ink: c(0xe8652a),
-            ink_soft: c(0xc95c38),
-            danger: c(0xeb3e44),
+            ground: c(0x0b0909),
+            ink: c(0xff722a),
+            ink_soft: c(0xf18a57),
+            danger: c(0xff4950),
             done: c(0x58fd9b),
             amber: c(0xf6bb2c),
             board: c(0x000000),
-            ink_base: c(0xe8652a),
-            meter_calm: c(0x3c6e62),
-            meter_mid: c(0x2b2f86),
-            meter_near: c(0x4a1a5e),
+            ink_base: c(0xff722a),
+            meter_calm: c(0x58e8ad),
+            meter_mid: c(0xf6bb2c),
+            meter_near: c(0xff7736),
             rail: [
-                c(0xe8401e),
-                c(0xd59729),
-                c(0x6c893b),
-                c(0x28734b),
-                c(0x454e5e),
+                c(0xff6722),
+                c(0xf28526),
+                c(0xe76023),
+                c(0xad381e),
+                c(0x732322),
             ],
-            line: ca(0xe8652a, 0.22),
-            line_sub: ca(0xc95c38, 0.8),
-            press: ca(0xe8652a, 0.08),
-            scrim: ca(0x080705, 0.72),
+            line: ca(0xff722a, 0.22),
+            line_sub: ca(0xf18a57, 0.8),
+            press: ca(0xff722a, 0.08),
+            scrim: ca(0x0b0909, 0.72),
             done_off: ca(0x58fd9b, 0.12),
             done_glow: ca(0x58fd9b, 0.5),
         }
     }
 
-    /// 1분 이하(UC-15). ink만 `#eb3e44`. ink_soft·ink_base(동작 버튼)는 그대로.
+    /// 1분 이하(UC-15). ink만 `#ff4950`. ink_soft·ink_base(동작 버튼)는 그대로.
     pub fn hot() -> Self {
         let n = Self::normal();
         HudTheme { ink: n.danger, ..n }
@@ -145,25 +144,25 @@ mod tests {
     #[test]
     fn tokens_match_spec_tokens_artboard() {
         let t = HudTheme::normal();
-        assert_eq!(hex(t.ground).0, 0x080705);
-        assert_eq!(hex(t.ink).0, 0xe8652a);
-        assert_eq!(hex(t.ink_soft).0, 0xc95c38);
-        assert_eq!(hex(t.danger).0, 0xeb3e44);
+        assert_eq!(hex(t.ground).0, 0x0b0909);
+        assert_eq!(hex(t.ink).0, 0xff722a);
+        assert_eq!(hex(t.ink_soft).0, 0xf18a57);
+        assert_eq!(hex(t.danger).0, 0xff4950);
         assert_eq!(hex(t.done).0, 0x58fd9b);
         assert_eq!(hex(t.amber).0, 0xf6bb2c);
         assert_eq!(hex(t.board).0, 0x000000);
-        assert_eq!(hex(t.ink_base).0, 0xe8652a);
-        assert_eq!(hex(t.meter_calm).0, 0x3c6e62);
-        assert_eq!(hex(t.meter_mid).0, 0x2b2f86);
-        assert_eq!(hex(t.meter_near).0, 0x4a1a5e);
+        assert_eq!(hex(t.ink_base).0, 0xff722a);
+        assert_eq!(hex(t.meter_calm).0, 0x58e8ad);
+        assert_eq!(hex(t.meter_mid).0, 0xf6bb2c);
+        assert_eq!(hex(t.meter_near).0, 0xff7736);
         assert_eq!(
             t.rail.map(|r| hex(r).0),
-            [0xe8401e, 0xd59729, 0x6c893b, 0x28734b, 0x454e5e]
+            [0xff6722, 0xf28526, 0xe76023, 0xad381e, 0x732322]
         );
-        assert_eq!(hex(t.line), (0xe8652a, 0.22));
-        assert_eq!(hex(t.line_sub), (0xc95c38, 0.8));
-        assert_eq!(hex(t.press), (0xe8652a, 0.08));
-        assert_eq!(hex(t.scrim), (0x080705, 0.72));
+        assert_eq!(hex(t.line), (0xff722a, 0.22));
+        assert_eq!(hex(t.line_sub), (0xf18a57, 0.8));
+        assert_eq!(hex(t.press), (0xff722a, 0.08));
+        assert_eq!(hex(t.scrim), (0x0b0909, 0.72));
         assert_eq!(hex(t.done_off), (0x58fd9b, 0.12));
         assert_eq!(hex(t.done_glow), (0x58fd9b, 0.5));
         assert_eq!(RAIL_STOPS, [0.0, 0.28, 0.52, 0.74, 1.0]);
@@ -199,7 +198,7 @@ mod tests {
     #[test]
     fn hot_changes_only_ink() {
         let (n, h) = (HudTheme::normal(), HudTheme::hot());
-        assert_eq!(hex(h.ink).0, 0xeb3e44);
+        assert_eq!(hex(h.ink).0, 0xff4950);
         assert_eq!(h.ink_soft, n.ink_soft);
         assert_eq!(h.ink_base, n.ink_base);
         assert_eq!(HudTheme { ink: n.ink, ..h }, n);

@@ -43,6 +43,16 @@ impl SoundCue {
         }
     }
 
+    pub fn duration_ms(self) -> u32 {
+        match self {
+            Self::Countdown => 460,
+            Self::Interval => 320,
+            Self::Alarm => 820,
+            Self::Failed => 560,
+            Self::Approval => 290,
+        }
+    }
+
     fn profile(self) -> &'static str {
         match self {
             Self::Countdown => "eva_countdown_lock",
@@ -86,49 +96,50 @@ pub fn synthesize_cue_wav(cue: SoundCue) -> Vec<u8> {
 
     // 시작·길이(ms), 시작·목표 주파수(Hz), 활주·감쇠(ms), 진폭
     struct Pulse(u32, u32, f64, f64, f64, f64, f64);
-    let (ratio, index, click, pulses): (f64, f64, f64, &[Pulse]) = match cue {
+    // 저역의 공명 비율과 어택 질감을 분리해 작은 스피커에서도 리듬과 음정으로 구별한다.
+    let (body, index, click, pulses): (f64, f64, f64, &[Pulse]) = match cue {
         SoundCue::Countdown => (
-            1.46,
-            0.78,
+            0.5,
+            0.82,
             0.16,
             &[
-                Pulse(0, 90, 535., 615., 14., 53., 0.68),
-                Pulse(90, 370, 806., 922., 23., 119., 0.86),
+                Pulse(0, 84, 493., 587., 11., 47., 0.75),
+                Pulse(90, 370, 784., 880., 16., 145., 0.90),
             ],
         ),
         SoundCue::Interval => (
-            1.27,
-            0.52,
-            0.14,
+            0.75,
+            0.42,
+            0.09,
             &[
-                Pulse(0, 100, 1510., 1304., 9., 36., 0.63),
-                Pulse(130, 190, 1618., 1467., 11., 55., 0.68),
+                Pulse(0, 100, 1319., 1175., 7., 36., 0.62),
+                Pulse(130, 190, 1568., 1319., 9., 60., 0.67),
             ],
         ),
         SoundCue::Alarm => (
-            1.72,
-            1.20,
-            0.21,
+            0.506,
+            1.28,
+            0.20,
             &[
-                Pulse(0, 190, 620., 744., 40., 185., 0.94),
-                Pulse(260, 190, 620., 744., 40., 185., 0.94),
-                Pulse(520, 300, 763., 901., 47., 176., 1.00),
+                Pulse(0, 190, 611., 622., 6., 230., 0.96),
+                Pulse(260, 190, 611., 622., 6., 230., 0.96),
+                Pulse(520, 300, 739., 831., 24., 226., 1.0),
             ],
         ),
         SoundCue::Failed => (
-            2.37,
-            1.36,
+            0.707,
+            1.52,
             0.19,
             &[
-                Pulse(0, 200, 485., 336., 55., 112., 0.91),
-                Pulse(220, 340, 324., 191., 91., 141., 0.99),
+                Pulse(0, 200, 415., 370., 12., 127., 0.92),
+                Pulse(220, 340, 294., 220., 18., 164., 1.0),
             ],
         ),
         SoundCue::Approval => (
-            1.58,
-            0.36,
-            0.09,
-            &[Pulse(0, 290, 1043., 1155., 12., 79., 0.53)],
+            0.5,
+            0.24,
+            0.06,
+            &[Pulse(0, 290, 988., 1175., 14., 94., 0.48)],
         ),
     };
     fn frames(ms: u32) -> u32 {
@@ -164,13 +175,25 @@ pub fn synthesize_cue_wav(cue: SoundCue) -> Vec<u8> {
             // 순간 주파수가 아니라 지수 활주의 적분으로 위상을 구한다.
             let phi = TAU * (f1 * t + (f0 - f1) * (glide / 1000.) * (1. - (-m / glide).exp()));
             let e = (-m / decay).exp();
-            let metal = (2.71 * phi + index * (-m / 32.).exp() * (ratio * phi).sin()).sin();
+            let metal = (2.71 * phi + index * (-m / 32.).exp() * (1.46 * phi).sin()).sin();
+            let resonance = (body * phi).sin() * smooth(m / 12.);
+            let carrier = match cue {
+                SoundCue::Alarm | SoundCue::Failed => {
+                    phi.sin() + 0.32 * (3. * phi).sin() + 0.15 * (5. * phi).sin()
+                }
+                _ => phi.sin(),
+            };
+            let gate = match cue {
+                SoundCue::Alarm => 0.81 + 0.19 * (TAU * 19. * t).cos(),
+                SoundCue::Failed => 0.80 + 0.20 * (TAU * 24. * t).cos(),
+                _ => 1.,
+            };
             let tick = ((TAU * 3230. * t).sin() + 0.62 * (TAU * 4817. * t).sin()
                 - 0.37 * (TAU * 6133. * t).sin())
                 * (-m / 2.8).exp();
             let raw = gain
-                * (e * (0.70 * phi.sin() + 0.17 * (2. * phi).sin())
-                    + e * e * (0.21 * metal + 0.08 * (4.09 * phi).sin())
+                * (gate * e * (0.64 * carrier + 0.27 * resonance + 0.15 * (2. * phi).sin())
+                    + e * e * (0.20 * metal + 0.05 * (4.09 * phi).sin())
                     + click * tick);
             hp = raw - prev + 0.997 * hp;
             prev = raw;
@@ -326,6 +349,10 @@ mod tests {
         ] {
             let wav = synthesize_cue_wav(cue);
             assert_eq!(wav.len(), 44 + frames * 2);
+            assert_eq!(
+                frames * 1000,
+                cue.duration_ms() as usize * SAMPLE_RATE as usize
+            );
             assert_eq!(&wav[..4], b"RIFF");
             assert_eq!(&wav[4..8], &((wav.len() - 8) as u32).to_le_bytes());
             assert_eq!(&wav[8..24], b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
@@ -363,6 +390,31 @@ mod tests {
             assert!(!previous.contains(&wav));
             previous.push(wav);
         }
+    }
+
+    #[test]
+    fn alert_pulses_leave_silence_and_approval_stays_quiet() {
+        let energy = |cue, start_ms, end_ms| {
+            let wav = synthesize_cue_wav(cue);
+            let pos = |ms: usize| 44 + (ms * SAMPLE_RATE as usize / 1000) * 2;
+            wav[pos(start_ms)..pos(end_ms)]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&v| i64::from(i16::from_le_bytes(v)).pow(2))
+                .sum::<i64>()
+        };
+        for (cue, from, to) in [
+            (SoundCue::Countdown, 84, 90),
+            (SoundCue::Interval, 100, 130),
+            (SoundCue::Alarm, 190, 260),
+            (SoundCue::Alarm, 450, 520),
+            (SoundCue::Failed, 200, 220),
+        ] {
+            assert_eq!(energy(cue, from, to), 0);
+            assert!(energy(cue, to, to + 40) > 0);
+        }
+        assert!(energy(SoundCue::Approval, 0, 180) * 2 < energy(SoundCue::Alarm, 0, 180));
     }
 
     #[test]
