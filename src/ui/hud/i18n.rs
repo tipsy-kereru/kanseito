@@ -255,6 +255,24 @@ catalog! {
     approval_popup: ["외부 명령 승인", "外部命令承認", "外部命令审批", "APPROVAL POPUP"];
     popup_label: ["외부 CLI·MCP 명령 등록 시 승인 팝업 자동 열기", "外部CLI・MCPの命令登録時に承認画面を自動表示", "外部 CLI、MCP 登记命令时自动打开审批窗口", "Open approval popup for external CLI/MCP commands"];
     popup_hint: ["꺼도 목록에서 \"승인…\"을 눌러 명령을 검토할 수 있습니다(기본 켜짐).", "オフでも一覧の「承認…」から手動承認できます（既定オン）。", "关闭后仍可通过主窗口列表的“批准…”手动审批（默认开启）。", "Off skips the popup. Review from the main list still works (on by default)."];
+    tone_label: ["알림음", "通知音", "提示音", "Tone"];
+    ding: ["짧은 띵", "短いベル", "短铃", "Ding"];
+    standard_tone: ["기본음", "標準音", "标准音", "Default"];
+    siren: ["사이렌", "サイレン", "警笛", "Siren"];
+    volume_label: ["음량", "音量", "音量", "Volume"];
+    volume_low: ["작게", "小", "低", "Low"];
+    volume_normal: ["보통", "中", "中", "Normal"];
+    volume_high: ["크게", "大", "高", "High"];
+    screen_label: ["화면", "画面", "画面", "Screen"];
+    screen_auto: ["자동", "自動", "自动", "Auto"];
+    popup_only: ["팝업만", "通知窓のみ", "仅弹窗", "Popup only"];
+    red_alert: ["적색 경보", "赤色警報", "红色警报", "Red alert"];
+    pick_channels: ["직접 선택", "個別選択", "自选", "Custom"];
+    alert_until_close: ["팝업을 닫을 때까지 화면이 붉게 표시됩니다.", "通知窓を閉じるまで画面を赤く表示します。", "关闭弹窗前，屏幕保持红色。", "The screen stays red until you close the popup."];
+    siren_until_close: ["팝업을 닫을 때까지 붉은 화면과 사이렌이 계속됩니다.", "通知窓を閉じるまで赤い画面とサイレンが続きます。", "关闭弹窗前，屏幕保持红色并循环播放警笛。", "The screen stays red and the siren repeats until you close the popup."];
+    siren_once: ["팝업 한 번 · 사이렌 한 번", "通知窓とサイレンを各1回", "弹窗一次，警笛播放一次", "One popup with one siren cycle"];
+    popup_once: ["팝업 한 번", "通知窓を1回表示", "弹窗一次", "One popup"];
+    alert_stop: ["경보 끄기", "警報停止", "停止警报", "Stop alert"];
     by_kind: ["종류별 발화 알림", "種別発動通知", "按类型触发通知", "NOTIFY BY TYPE"];
     banner: ["상단 배너", "上部バナー", "顶部横幅", "Top banner"];
     edge: ["테두리 빛", "外縁発光", "边缘发光", "Edge glow"];
@@ -578,6 +596,8 @@ pub fn diagnostic(error: impl Display) -> String {
 
 #[cfg(test)]
 pub const CAPTIONS: &[&str] = &[
+    "RED ALERT",
+    "STOP",
     "  ",
     "   ",
     " + ",

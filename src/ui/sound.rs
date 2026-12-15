@@ -3,13 +3,14 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 #[cfg(any(windows, target_os = "macos", test))]
 use std::sync::OnceLock;
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvError, SyncSender, sync_channel};
+use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use seal_timer::schedule::ScheduleKind;
+use seal_timer::settings::{AlertTone, Volume};
 
 pub const SOUND_LOG_ENV: &str = "SEAL_TIMER_SOUND_LOG";
 
@@ -20,6 +21,8 @@ pub enum SoundCue {
     Alarm,
     Failed,
     Approval,
+    Ding,
+    Siren,
 }
 
 impl From<ScheduleKind> for SoundCue {
@@ -33,6 +36,14 @@ impl From<ScheduleKind> for SoundCue {
 }
 
 impl SoundCue {
+    pub fn for_timer(kind: ScheduleKind, tone: AlertTone) -> Self {
+        match tone {
+            AlertTone::Standard => kind.into(),
+            AlertTone::Ding => Self::Ding,
+            AlertTone::Siren => Self::Siren,
+        }
+    }
+
     pub fn slug(self) -> &'static str {
         match self {
             Self::Countdown => "countdown",
@@ -40,6 +51,8 @@ impl SoundCue {
             Self::Alarm => "alarm",
             Self::Failed => "failed",
             Self::Approval => "approval",
+            Self::Ding => "ding",
+            Self::Siren => "siren",
         }
     }
 
@@ -50,6 +63,8 @@ impl SoundCue {
             Self::Alarm => 820,
             Self::Failed => 560,
             Self::Approval => 290,
+            Self::Ding => 260,
+            Self::Siren => 1900,
         }
     }
 
@@ -60,6 +75,8 @@ impl SoundCue {
             Self::Alarm => "eva_alarm_klaxon",
             Self::Failed => "eva_command_fault",
             Self::Approval => "eva_approval_ping",
+            Self::Ding => "glass_ding",
+            Self::Siren => "red_alert_sweep",
         }
     }
 }
@@ -92,12 +109,27 @@ pub const SAMPLE_RATE: u32 = 44_100;
 /// 44.1 kHz, 16-bit 모노 PCM. 펄스마다 위상과 DC 차단 필터를 초기화한다.
 #[cfg(any(windows, target_os = "macos", test))]
 pub fn synthesize_cue_wav(cue: SoundCue) -> Vec<u8> {
+    synthesize_at(cue, Volume::Normal)
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn synthesize_at(cue: SoundCue, volume: Volume) -> Vec<u8> {
     use std::f64::consts::TAU;
 
     // 시작·길이(ms), 시작·목표 주파수(Hz), 활주·감쇠(ms), 진폭
     struct Pulse(u32, u32, f64, f64, f64, f64, f64);
     // 저역의 공명 비율과 어택 질감을 분리해 작은 스피커에서도 리듬과 음정으로 구별한다.
     let (body, index, click, pulses): (f64, f64, f64, &[Pulse]) = match cue {
+        SoundCue::Ding => (0., 0., 0., &[Pulse(0, 260, 1175., 1175., 1., 69., 0.60)]),
+        SoundCue::Siren => (
+            0.5,
+            0.,
+            0.,
+            &[
+                Pulse(0, 860, 335., 705., 1., 3000., 0.86),
+                Pulse(1040, 860, 335., 705., 1., 3000., 0.86),
+            ],
+        ),
         SoundCue::Countdown => (
             0.5,
             0.82,
@@ -164,6 +196,11 @@ pub fn synthesize_cue_wav(cue: SoundCue) -> Vec<u8> {
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_bytes.to_le_bytes());
 
+    let amplitude = match volume {
+        Volume::Low => 7000.,
+        Volume::Normal => 20000.,
+        Volume::High => 28000.,
+    };
     let rate = f64::from(SAMPLE_RATE);
     for &Pulse(start, length, f0, f1, glide, decay, gain) in pulses {
         out.resize(44 + 2 * frames(start) as usize, 0);
@@ -173,17 +210,24 @@ pub fn synthesize_cue_wav(cue: SoundCue) -> Vec<u8> {
             let t = f64::from(j) / rate;
             let m = 1000.0 * t;
             // 순간 주파수가 아니라 지수 활주의 적분으로 위상을 구한다.
-            let phi = TAU * (f1 * t + (f0 - f1) * (glide / 1000.) * (1. - (-m / glide).exp()));
+            let phi = if cue == SoundCue::Siren {
+                // 한 번 부드럽게 상승했다 하강하는 주파수 곡선을 적분한다.
+                let sweep = TAU * 1000. / f64::from(length);
+                TAU * (f0 * t + (f1 - f0) * (t - (sweep * t).sin() / sweep) / 2.)
+            } else {
+                TAU * (f1 * t + (f0 - f1) * (glide / 1000.) * (1. - (-m / glide).exp()))
+            };
             let e = (-m / decay).exp();
             let metal = (2.71 * phi + index * (-m / 32.).exp() * (1.46 * phi).sin()).sin();
             let resonance = (body * phi).sin() * smooth(m / 12.);
             let carrier = match cue {
-                SoundCue::Alarm | SoundCue::Failed => {
+                SoundCue::Alarm | SoundCue::Failed | SoundCue::Siren => {
                     phi.sin() + 0.32 * (3. * phi).sin() + 0.15 * (5. * phi).sin()
                 }
                 _ => phi.sin(),
             };
             let gate = match cue {
+                SoundCue::Siren => smooth(m / 68.) * (0.93 + 0.07 * (TAU * 5.5 * t).cos()),
                 SoundCue::Alarm => 0.81 + 0.19 * (TAU * 19. * t).cos(),
                 SoundCue::Failed => 0.80 + 0.20 * (TAU * 24. * t).cos(),
                 _ => 1.,
@@ -191,13 +235,22 @@ pub fn synthesize_cue_wav(cue: SoundCue) -> Vec<u8> {
             let tick = ((TAU * 3230. * t).sin() + 0.62 * (TAU * 4817. * t).sin()
                 - 0.37 * (TAU * 6133. * t).sin())
                 * (-m / 2.8).exp();
-            let raw = gain
-                * (gate * e * (0.64 * carrier + 0.27 * resonance + 0.15 * (2. * phi).sin())
-                    + e * e * (0.20 * metal + 0.05 * (4.09 * phi).sin())
-                    + click * tick);
+            let raw = match cue {
+                SoundCue::Ding => gain * e * (phi.sin() + 0.18 * e * (2.76 * phi).sin()),
+                SoundCue::Siren => {
+                    gain * gate * e * (0.80 * carrier + 0.28 * resonance + 0.14 * (2. * phi).sin())
+                }
+                _ => {
+                    gain * (gate
+                        * e
+                        * (0.64 * carrier + 0.27 * resonance + 0.15 * (2. * phi).sin())
+                        + e * e * (0.20 * metal + 0.05 * (4.09 * phi).sin())
+                        + click * tick)
+                }
+            };
             hp = raw - prev + 0.997 * hp;
             prev = raw;
-            let value = 20000.
+            let value = amplitude
                 * (1.18 * hp).tanh()
                 * smooth(m / 3.)
                 * smooth(f64::from(n - 1 - j) * 1000. / rate / 24.);
@@ -214,7 +267,13 @@ fn log_path() -> Option<PathBuf> {
 }
 
 pub fn handle_event(cue: SoundCue, sound_on: bool) {
-    handle_event_with(cue, sound_on, log_path().as_deref(), enqueue_play);
+    handle_event_at(cue, sound_on, Volume::Normal);
+}
+
+pub fn handle_event_at(cue: SoundCue, sound_on: bool, volume: Volume) {
+    handle_event_with(cue, sound_on, log_path().as_deref(), |cue| {
+        AUDIO_TX.try_send(AudioRequest::Event(cue, volume)).is_ok()
+    });
 }
 
 fn handle_event_with(
@@ -227,8 +286,12 @@ fn handle_event_with(
     log_request(path, cue, sound_on, played, "event");
 }
 
-pub fn preview(cue: SoundCue) {
-    preview_with(cue, log_path().as_deref(), enqueue_play);
+pub fn preview(cue: SoundCue, volume: Volume) {
+    preview_with(cue, log_path().as_deref(), |cue| {
+        AUDIO_TX
+            .try_send(AudioRequest::Preview(cue, volume))
+            .is_ok()
+    });
 }
 
 fn preview_with(cue: SoundCue, path: Option<&Path>, play: impl FnOnce(SoundCue) -> bool) {
@@ -251,38 +314,60 @@ fn log_request(path: Option<&Path>, cue: SoundCue, sound: bool, played: bool, so
     }
 }
 
-fn enqueue_play(cue: SoundCue) -> bool {
-    static AUDIO_TX: LazyLock<SyncSender<SoundCue>> = LazyLock::new(|| {
-        let (tx, rx) = sync_channel::<SoundCue>(8);
-        let _ = std::thread::Builder::new()
-            .name("seal-timer-audio".into())
-            .spawn(move || {
-                while let Ok(cue) = rx.recv() {
-                    play_blocking(cue);
-                }
-            });
-        tx
-    });
-    AUDIO_TX.try_send(cue).is_ok()
+enum AudioRequest {
+    Event(SoundCue, Volume),
+    Preview(SoundCue, Volume),
+    // 알림창의 현재 상태만 읽고 반복 재생은 큐에 쌓지 않는다.
+    Refresh,
 }
+static SIREN: Mutex<Option<Volume>> = Mutex::new(None);
+static AUDIO_TX: LazyLock<SyncSender<AudioRequest>> = LazyLock::new(|| {
+    let (tx, rx) = sync_channel(8);
+    let _ = std::thread::Builder::new()
+        .name("seal-timer-audio".into())
+        .spawn(move || {
+            let mut request = rx.recv();
+            while let Ok(job) = request {
+                match job {
+                    AudioRequest::Event(cue, volume) => play_blocking(cue, volume),
+                    AudioRequest::Preview(cue, volume) => {
+                        // 새 미리 듣기가 이전 미리 듣기를 바로 대체하게 한다.
+                        #[cfg(windows)]
+                        play_windows(cue, volume, windows::Win32::Media::Audio::SND_ASYNC);
+                        #[cfg(not(windows))]
+                        play_blocking(cue, volume);
+                    }
+                    AudioRequest::Refresh => {}
+                }
+                // 첫 실행과 연속 변경에서 대기 중인 신호를 먼저 소비해 같은 사이렌을 재시작하지 않는다.
+                let siren = *SIREN.lock().unwrap();
+                request = match (rx.try_recv(), siren) {
+                    (Ok(next), _) => Ok(next),
+                    (_, Some(v)) => siren_until_request(v, &rx),
+                    (_, None) => rx.recv(),
+                };
+            }
+        });
+    tx
+});
 
-#[cfg(any(windows, target_os = "macos", test))]
-fn cache_slot<T>(slots: &[OnceLock<Vec<T>>; 5], cue: SoundCue) -> &OnceLock<Vec<T>> {
-    let [countdown, interval, alarm, failed, approval] = slots;
-    match cue {
-        SoundCue::Countdown => countdown,
-        SoundCue::Interval => interval,
-        SoundCue::Alarm => alarm,
-        SoundCue::Failed => failed,
-        SoundCue::Approval => approval,
+pub fn set_siren(volume: Option<Volume>) {
+    let mut current = SIREN.lock().unwrap();
+    if *current != volume {
+        *current = volume;
+        // 큐가 가득 차도 작업자가 다음 요청 처리 전에 최신 상태를 확인한다.
+        let _ = AUDIO_TX.try_send(AudioRequest::Refresh);
     }
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
+type Cache<T> = [[OnceLock<Vec<T>>; 3]; 7];
+
 #[cfg(any(windows, test))]
-fn cached_wav_u16(cue: SoundCue) -> &'static [u16] {
-    static SLOTS: [OnceLock<Vec<u16>>; 5] = [const { OnceLock::new() }; 5];
-    cache_slot(&SLOTS, cue).get_or_init(|| {
-        synthesize_cue_wav(cue)
+fn cached_wav_u16(cue: SoundCue, volume: Volume) -> &'static [u16] {
+    static SLOTS: Cache<u16> = [const { [const { OnceLock::new() }; 3] }; 7];
+    SLOTS[cue as usize][volume as usize].get_or_init(|| {
+        synthesize_at(cue, volume)
             .as_chunks::<2>()
             .0
             .iter()
@@ -292,46 +377,122 @@ fn cached_wav_u16(cue: SoundCue) -> &'static [u16] {
 }
 
 #[cfg(windows)]
-fn play_blocking(cue: SoundCue) {
-    use windows::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
+fn play_windows(
+    cue: SoundCue,
+    volume: Volume,
+    mode: windows::Win32::Media::Audio::SND_FLAGS,
+) -> bool {
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT};
     use windows::core::PCWSTR;
-    let wav = cached_wav_u16(cue);
-    // SAFETY: `wav`는 `'static` 수명의 2바이트 정렬된 유효한 RIFF/WAVE 버퍼이며
-    // `SND_SYNC`로 호출 동안 버퍼가 유지되고 `SND_MEMORY`가 바이트 이미지로 해석한다.
+    let wav = cached_wav_u16(cue, volume);
+    // SAFETY: 정렬된 'static PCM 버퍼가 비동기 반복을 중지할 때까지 유효하다.
     unsafe {
-        let _ = PlaySoundW(
+        PlaySoundW(
             PCWSTR(wav.as_ptr()),
             None,
-            SND_MEMORY | SND_SYNC | SND_NODEFAULT,
-        );
+            SND_MEMORY | mode | SND_NODEFAULT,
+        )
+        .as_bool()
     }
 }
 
+#[cfg(windows)]
+fn play_blocking(cue: SoundCue, volume: Volume) {
+    play_windows(cue, volume, windows::Win32::Media::Audio::SND_SYNC);
+}
+
+#[cfg(windows)]
+fn siren_until_request(
+    volume: Volume,
+    rx: &Receiver<AudioRequest>,
+) -> Result<AudioRequest, RecvError> {
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_LOOP, SND_SYNC};
+    use windows::core::PCWSTR;
+    let played = play_windows(SoundCue::Siren, volume, SND_ASYNC | SND_LOOP);
+    log_request(
+        log_path().as_deref(),
+        SoundCue::Siren,
+        true,
+        played,
+        "loop_start",
+    );
+    let next = rx.recv();
+    // SAFETY: null은 이 프로세스의 PlaySound 재생 중지를 뜻한다.
+    let stopped = unsafe { PlaySoundW(PCWSTR::null(), None, SND_SYNC).as_bool() };
+    log_request(
+        log_path().as_deref(),
+        SoundCue::Siren,
+        false,
+        stopped,
+        "loop_stop",
+    );
+    next
+}
+
 #[cfg(any(target_os = "macos", test))]
-fn cached_wav_bytes(cue: SoundCue) -> &'static [u8] {
-    static SLOTS: [OnceLock<Vec<u8>>; 5] = [const { OnceLock::new() }; 5];
-    cache_slot(&SLOTS, cue).get_or_init(|| synthesize_cue_wav(cue))
+fn cached_wav_bytes(cue: SoundCue, volume: Volume) -> &'static [u8] {
+    static SLOTS: Cache<u8> = [const { [const { OnceLock::new() }; 3] }; 7];
+    SLOTS[cue as usize][volume as usize].get_or_init(|| synthesize_at(cue, volume))
 }
 
 #[cfg(target_os = "macos")]
-fn play_blocking(cue: SoundCue) {
-    // NamedTempFile은 임의 이름·O_EXCL·0600으로 만들고 afplay 종료 후 삭제된다.
-    let Ok(mut tmp) = tempfile::Builder::new()
+fn sound_file(cue: SoundCue, volume: Volume) -> std::io::Result<tempfile::NamedTempFile> {
+    let mut tmp = tempfile::Builder::new()
         .prefix("seal-timer-sound-")
         .suffix(".wav")
-        .tempfile()
-    else {
-        return;
-    };
-    if tmp.write_all(cached_wav_bytes(cue)).is_ok() && tmp.flush().is_ok() {
+        .tempfile()?;
+    tmp.write_all(cached_wav_bytes(cue, volume))?;
+    tmp.flush()?;
+    Ok(tmp)
+}
+
+#[cfg(target_os = "macos")]
+fn play_blocking(cue: SoundCue, volume: Volume) {
+    if let Ok(tmp) = sound_file(cue, volume) {
         let _ = std::process::Command::new("/usr/bin/afplay")
             .arg(tmp.path())
             .status();
     }
 }
 
+#[cfg(target_os = "macos")]
+fn siren_until_request(
+    volume: Volume,
+    rx: &Receiver<AudioRequest>,
+) -> Result<AudioRequest, RecvError> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let Ok(tmp) = sound_file(SoundCue::Siren, volume) else {
+        return rx.recv();
+    };
+    while let Ok(mut child) = std::process::Command::new("/usr/bin/afplay")
+        .arg(tmp.path())
+        .spawn()
+    {
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(35)) {
+                Err(RecvTimeoutError::Timeout) => match child.try_wait() {
+                    Ok(None) => continue,
+                    Ok(Some(status)) if status.success() => break,
+                    _ => return rx.recv(),
+                },
+                next => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return next.map_err(|_| RecvError);
+                }
+            }
+        }
+    }
+    rx.recv()
+}
+
 #[cfg(not(any(windows, target_os = "macos")))]
-fn play_blocking(_: SoundCue) {}
+fn play_blocking(_: SoundCue, _: Volume) {}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn siren_until_request(_: Volume, rx: &Receiver<AudioRequest>) -> Result<AudioRequest, RecvError> {
+    rx.recv()
+}
 
 #[cfg(test)]
 mod tests {
@@ -346,6 +507,8 @@ mod tests {
             (SoundCue::Alarm, 36162, 650..=950),
             (SoundCue::Failed, 24696, 420..=620),
             (SoundCue::Approval, 12789, 220..=360),
+            (SoundCue::Ding, 11466, 220..=300),
+            (SoundCue::Siren, 83790, 1800..=2000),
         ] {
             let wav = synthesize_cue_wav(cue);
             assert_eq!(wav.len(), 44 + frames * 2);
@@ -380,9 +543,9 @@ mod tests {
             );
             assert!(sum.abs() < 150 * frames as i64, "{cue:?}: DC offset");
             assert!(wav == synthesize_cue_wav(cue));
-            assert!(cached_wav_bytes(cue) == wav);
+            assert!(cached_wav_bytes(cue, Volume::Normal) == wav);
             assert!(
-                cached_wav_u16(cue)
+                cached_wav_u16(cue, Volume::Normal)
                     .iter()
                     .flat_map(|w| w.to_ne_bytes())
                     .eq(wav.iter().copied())
@@ -410,11 +573,28 @@ mod tests {
             (SoundCue::Alarm, 190, 260),
             (SoundCue::Alarm, 450, 520),
             (SoundCue::Failed, 200, 220),
+            (SoundCue::Siren, 860, 1040),
         ] {
             assert_eq!(energy(cue, from, to), 0);
             assert!(energy(cue, to, to + 40) > 0);
         }
         assert!(energy(SoundCue::Approval, 0, 180) * 2 < energy(SoundCue::Alarm, 0, 180));
+    }
+
+    #[test]
+    fn volume_steps_are_distinct_and_peak_bounded() {
+        for cue in [SoundCue::Ding, SoundCue::Countdown, SoundCue::Siren] {
+            let [low, normal, high] = [Volume::Low, Volume::Normal, Volume::High].map(|volume| {
+                cached_wav_bytes(cue, volume)[44..]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|bytes| i16::from_le_bytes(*bytes).unsigned_abs())
+                    .max()
+                    .unwrap()
+            });
+            assert!(low > 0 && low < normal / 2 && normal < high && high <= 28000);
+        }
     }
 
     #[test]

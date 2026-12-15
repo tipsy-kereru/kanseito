@@ -44,9 +44,9 @@ use super::hud::logic::{
     ALERT_H, ALERT_W, APPROVAL_POPUP_H, APPROVAL_POPUP_TOP_OFFSET, APPROVAL_POPUP_W, BANNER_H,
     BANNER_SLOT_GAP, BANNER_TOP_OFFSET, BANNER_W, BannerSlotTable, COMPACT_HEADER_WIDTH,
     COMPACT_WIDTH, CloseOutcome, MAIN_H, MAIN_W, MAX_BANNER_SLOTS, MINIBAR_H, MINIBAR_TOP_OFFSET,
-    MINIBAR_W, PendingPopupTracker, clear_done_counts, pending_approval_hash, resolve_close_action,
-    resolve_notify_dispatch, should_auto_open_finished, sort_finished_recent_first,
-    window_live_gate,
+    MINIBAR_W, NotifyDispatch, PendingPopupTracker, clear_done_counts, pending_approval_hash,
+    resolve_close_action, resolve_notify_dispatch, should_auto_open_finished,
+    sort_finished_recent_first, window_live_gate,
 };
 use super::hud::overlays::{BannerView, EdgeGlowView, MiniBarView};
 use super::hud::parts::{
@@ -2820,12 +2820,28 @@ fn open_edge_glow(slot: &EdgeGlowSlot, cx: &mut App) {
     if let Some(prev) = slot.borrow_mut().take() {
         let _ = prev.update(cx, |_, w, _| w.remove_window());
     }
-    let bounds = primary_work_bounds(cx);
-    let slot_c = slot.clone();
+    open_glow(slot, primary_work_bounds(cx), None, cx);
+}
+
+fn open_glow(
+    slot: &EdgeGlowSlot,
+    bounds: Bounds<gpui::Pixels>,
+    display_id: Option<gpui::DisplayId>,
+    cx: &mut App,
+) {
+    let slot = Rc::downgrade(slot);
+    let red = display_id.is_some();
 
     #[cfg(windows)]
     let titlebar = Some(TitlebarOptions {
-        title: Some("seal-timer edge-glow".into()),
+        title: Some(
+            if red {
+                "seal-timer red-alert"
+            } else {
+                "seal-timer edge-glow"
+            }
+            .into(),
+        ),
         appears_transparent: true,
         traffic_light_position: None,
     });
@@ -2837,6 +2853,7 @@ fn open_edge_glow(slot: &EdgeGlowSlot, cx: &mut App) {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_decorations: Some(WindowDecorations::Client),
             window_background: WindowBackgroundAppearance::Transparent,
+            display_id,
             kind: WindowKind::PopUp,
             focus: false,
             show: true,
@@ -2848,15 +2865,52 @@ fn open_edge_glow(slot: &EdgeGlowSlot, cx: &mut App) {
         },
         move |window, cx| {
             configure_edge_glow_window(window);
-            *slot_c.borrow_mut() = Some(Window::window_handle(window));
+            if let Some(slot) = slot.upgrade() {
+                *slot.borrow_mut() = Some(Window::window_handle(window));
+            } else {
+                // 비동기 창 생성 전에 마지막 팝업을 닫은 경우.
+                window.on_next_frame(|w, _| w.remove_window());
+            }
             // Root를 감싸지 않아 창 중앙 배경이 불투명하게 칠해지지 않고 완전 투명을 유지한다.
-            cx.new(|cx| EdgeGlowView::new(window, cx))
+            cx.new(|cx| EdgeGlowView::new(red, window, cx))
         },
     )
     .detach();
 }
 
-fn open_popup(ctx: &Ctx, notice: Notice, cx: &mut App) {
+#[derive(Default)]
+struct RedAlerts {
+    active: BTreeMap<String, Option<settings::Volume>>,
+    screens: Vec<EdgeGlowSlot>,
+}
+
+impl RedAlerts {
+    fn refresh(&mut self, cx: &mut App) {
+        sound::set_siren(self.active.values().copied().flatten().max());
+        if self.active.is_empty() {
+            for slot in self.screens.drain(..) {
+                if let Some(handle) = slot.borrow_mut().take() {
+                    let _ = handle.update(cx, |_, w, _| w.remove_window());
+                }
+            }
+        } else if self.screens.is_empty() {
+            for display in cx.displays() {
+                let slot = Rc::new(RefCell::new(None));
+                open_glow(&slot, display.bounds(), Some(display.id()), cx);
+                self.screens.push(slot);
+            }
+        }
+    }
+}
+
+fn open_popup(
+    ctx: &Ctx,
+    notice: Notice,
+    dispatch: NotifyDispatch,
+    alerts: &Rc<RefCell<RedAlerts>>,
+    cx: &mut App,
+) {
+    let alerts = alerts.clone();
     let have_gif = THEME_NAMES.map(|n| ctx.gif_path(n).is_file());
     let theme_dir = ctx.theme.clone();
     // N12B-R1-5: macOS에서 titlebar: Some(...)은 NSWindowStyleMask::Closable을 추가해 OS 신호등을 노출하므로
@@ -2869,7 +2923,7 @@ fn open_popup(ctx: &Ctx, notice: Notice, cx: &mut App) {
     });
     #[cfg(not(windows))]
     let titlebar = None;
-    cx.open_window(
+    let open = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -2877,18 +2931,49 @@ fn open_popup(ctx: &Ctx, notice: Notice, cx: &mut App) {
                 cx,
             ))),
             window_decorations: Some(WindowDecorations::Client),
+            kind: if dispatch.red {
+                WindowKind::PopUp
+            } else {
+                WindowKind::Normal
+            },
             is_resizable: false,
             is_minimizable: false,
             titlebar,
             ..Default::default()
         },
         move |window, cx| {
-            #[cfg(windows)]
-            strip_resize_and_maximize(window);
-            let v = cx.new(|cx| PopupView::new(theme_dir, have_gif, notice, window, cx));
+            let id = notice.timer_id.clone();
+            let v = cx.new(|cx| PopupView::new(theme_dir, have_gif, notice, dispatch, window, cx));
+            if dispatch.red {
+                configure_minibar_window(window);
+                let siren = dispatch.siren_volume();
+                {
+                    let mut group = alerts.borrow_mut();
+                    group.active.insert(id.clone(), siren);
+                    group.refresh(cx);
+                }
+                cx.observe_release(&v, move |_, cx| {
+                    let mut group = alerts.borrow_mut();
+                    group.active.remove(&id);
+                    group.refresh(cx);
+                })
+                .detach();
+            } else {
+                #[cfg(windows)]
+                strip_resize_and_maximize(window);
+            }
             cx.new(|cx| Root::new(v, window, cx))
         },
-    )
+    );
+    cx.spawn(async move |_| {
+        if let Err(error) = open.await {
+            eprintln!("알림창 열기 실패: {error}");
+            // 끌 수 없는 반복음 대신 한 번만 알린다.
+            if let Some(volume) = dispatch.siren_volume() {
+                sound::handle_event_at(SoundCue::Siren, true, volume);
+            }
+        }
+    })
     .detach();
 }
 
@@ -3078,6 +3163,7 @@ pub fn run(
         let approval_for_quit = approval.clone();
         cx.on_app_quit(move |cx| {
             // 종료 시 독립 승인 팝업·미니 바·트레이 아이콘을 깨끗이 해제해 유령 아이콘/오버레이를 남기지 않는다.
+            sound::set_siren(None);
             approval_for_quit.close(cx);
             close_minibar(&mini_for_quit, cx);
             *tray_for_quit.borrow_mut() = None;
@@ -3171,6 +3257,7 @@ pub fn run(
         let banner_slots: BannerSlots =
             Rc::new(RefCell::new(BannerSlotTable::new(MAX_BANNER_SLOTS)));
         let edge_glow_slot: EdgeGlowSlot = Rc::new(RefCell::new(None));
+        let alerts = Rc::new(RefCell::new(RedAlerts::default()));
         cx.spawn(async move |cx| {
             while let Some(n) = notice_rx.next().await {
                 cx.update(|cx| {
@@ -3184,8 +3271,13 @@ pub fn run(
                         notice_settings.borrow().clone()
                     };
                     let dispatch = resolve_notify_dispatch(&n, &cfg);
-                    if let Some((cue, sound_on)) = dispatch.sound_event {
-                        sound::handle_event(cue, sound_on);
+                    if dispatch.red && alerts.borrow().active.contains_key(&n.timer_id) {
+                        return;
+                    }
+                    if let Some((cue, sound_on)) = dispatch.sound_event
+                        && dispatch.siren_volume().is_none()
+                    {
+                        sound::handle_event_at(cue, sound_on, dispatch.volume);
                     }
                     if dispatch.os_toast {
                         let title = n.title.clone();
@@ -3205,7 +3297,7 @@ pub fn run(
                         open_edge_glow(&edge_glow_slot, cx);
                     }
                     if dispatch.app_popup {
-                        open_popup(&notice_ctx, n, cx);
+                        open_popup(&notice_ctx, n, dispatch, &alerts, cx);
                     }
                 });
             }

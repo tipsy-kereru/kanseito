@@ -283,13 +283,21 @@ impl Render for BannerView {
 // ───── UC-20 화면 테두리 글로우 오버레이 ─────
 
 pub struct EdgeGlowView {
+    red: bool,
     opacity: f32,
     _task: Option<Task<()>>,
 }
 
 impl EdgeGlowView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(red: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let reduce = cx.reduce_motion();
+        if reduce && red {
+            return Self {
+                red,
+                opacity: 1.,
+                _task: None,
+            };
+        }
         let wh = window.window_handle();
         let task = if reduce {
             cx.spawn(async move |_, cx| {
@@ -300,13 +308,14 @@ impl EdgeGlowView {
             })
         } else {
             let started = Instant::now();
+            let tick = if red { 66 } else { EDGE_GLOW_TICK_MS };
             cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor()
-                        .timer(Duration::from_millis(EDGE_GLOW_TICK_MS))
+                        .timer(Duration::from_millis(tick))
                         .await;
                     let ms = started.elapsed().as_millis() as u64;
-                    if ms >= EDGE_GLOW_DURATION_MS {
+                    if !red && ms >= EDGE_GLOW_DURATION_MS {
                         let _ = wh.update(cx, |_, w, _| w.remove_window());
                         break;
                     }
@@ -324,6 +333,7 @@ impl EdgeGlowView {
             })
         };
         EdgeGlowView {
+            red,
             opacity: edge_glow_opacity(0, reduce),
             _task: Some(task),
         }
@@ -332,27 +342,56 @@ impl EdgeGlowView {
 
 impl Render for EdgeGlowView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        Self::layer(self.red, self.opacity, false)
+    }
+}
+
+impl EdgeGlowView {
+    pub fn layer(red: bool, opacity: f32, preview: bool) -> impl IntoElement {
         let t = HudTheme::normal();
-        let glow_from = t.done_glow;
-        let glow_to = Hsla {
-            a: 0.0,
-            ..t.done_glow
+        let (edge, glow_from, depth) = if red {
+            let red: Hsla = gpui::rgb(0xff1026).into();
+            (red, Hsla { a: 0.74, ..red }, 56.)
+        } else {
+            (t.done, t.done_glow, 28.)
         };
+        let depth = if preview { depth * 0.32 } else { depth };
+        let glow_to = Hsla { a: 0., ..glow_from };
 
         div()
             .id("edge-glow-root")
             .accessibility_id("edge-glow-root")
             .relative()
             .size_full()
-            .opacity(self.opacity)
-            // 4면 안쪽 글로우(28px, HudTheme::done_glow 토큰만 사용)
+            .opacity(if red { 0.52 + 0.48 * opacity } else { opacity })
+            .when(red, |d| {
+                d.bg(Hsla { a: 0.18, ..edge })
+                    .child(div().absolute().inset_0().border_4().border_color(edge))
+                    .child(
+                        super::parts::hazard(6., 14., edge)
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(if preview { 6. } else { 12. })),
+                    )
+                    .child(
+                        super::parts::hazard(6., 14., edge)
+                            .absolute()
+                            .bottom_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(if preview { 6. } else { 12. })),
+                    )
+            })
+            // 4면 안쪽 글로우
             .child(
                 div()
                     .absolute()
                     .top_0()
                     .left_0()
                     .right_0()
-                    .h(px(28.))
+                    .h(px(depth))
                     .bg(linear_gradient(
                         180.0,
                         linear_color_stop(glow_from, 0.0),
@@ -365,7 +404,7 @@ impl Render for EdgeGlowView {
                     .bottom_0()
                     .left_0()
                     .right_0()
-                    .h(px(28.))
+                    .h(px(depth))
                     .bg(linear_gradient(
                         0.0,
                         linear_color_stop(glow_from, 0.0),
@@ -378,7 +417,7 @@ impl Render for EdgeGlowView {
                     .top_0()
                     .bottom_0()
                     .left_0()
-                    .w(px(28.))
+                    .w(px(depth))
                     .bg(linear_gradient(
                         90.0,
                         linear_color_stop(glow_from, 0.0),
@@ -391,15 +430,15 @@ impl Render for EdgeGlowView {
                     .top_0()
                     .bottom_0()
                     .right_0()
-                    .w(px(28.))
+                    .w(px(depth))
                     .bg(linear_gradient(
                         270.0,
                         linear_color_stop(glow_from, 0.0),
                         linear_color_stop(glow_to, 1.0),
                     )),
             )
-            // 2px 외곽 민트 테두리(HudTheme::done)
-            .child(div().absolute().inset_0().border_2().border_color(t.done))
+            // 외곽 테두리
+            .child(div().absolute().inset_0().border_2().border_color(edge))
             // 4모서리 HUD L자 브래킷(16×16, 안쪽 4px 여백)
             .child(
                 div()
@@ -409,7 +448,7 @@ impl Render for EdgeGlowView {
                     .size(px(16.))
                     .border_t_2()
                     .border_l_2()
-                    .border_color(t.done),
+                    .border_color(edge),
             )
             .child(
                 div()
@@ -419,7 +458,7 @@ impl Render for EdgeGlowView {
                     .size(px(16.))
                     .border_t_2()
                     .border_r_2()
-                    .border_color(t.done),
+                    .border_color(edge),
             )
             .child(
                 div()
@@ -429,7 +468,7 @@ impl Render for EdgeGlowView {
                     .size(px(16.))
                     .border_b_2()
                     .border_l_2()
-                    .border_color(t.done),
+                    .border_color(edge),
             )
             .child(
                 div()
@@ -439,7 +478,7 @@ impl Render for EdgeGlowView {
                     .size(px(16.))
                     .border_b_2()
                     .border_r_2()
-                    .border_color(t.done),
+                    .border_color(edge),
             )
     }
 }

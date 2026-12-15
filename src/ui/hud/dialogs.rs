@@ -18,7 +18,8 @@ use jiff::{Timestamp, Zoned};
 use seal_timer::schedule::ScheduleKind;
 use seal_timer::scheduler::Notice;
 use seal_timer::settings::{
-    self, CloseAction, KindDefaults, KindNotify, Methods, NotifyMethod, NotifyOverride, Settings,
+    self, AlertScreen, AlertStyle, AlertTone, CloseAction, KindDefaults, KindNotify, NotifyMethod,
+    NotifyOverride, Settings, Volume,
 };
 use seal_timer::store::{CommandSpec, Store, Timer};
 
@@ -26,8 +27,8 @@ use super::super::model::{self, Done, Kind};
 use super::super::sound::{self, SoundCue};
 use super::fonts::{HudText, HudType, mixed};
 use super::logic::{
-    AlertSeverity, ApproveSnapshot, ClearDoneCounts, FormError, FormErrorField, alert_spec,
-    kind_default_summary,
+    AlertSeverity, ApproveSnapshot, ClearDoneCounts, FormError, FormErrorField, NotifyDispatch,
+    alert_spec, kind_default_summary,
 };
 use super::parts::{
     HudButton, HudDay, HudDialogFrame, HudField, HudIcon, HudIconButton, HudOption, HudPresetChip,
@@ -249,14 +250,14 @@ fn form_notify_override(
     orig: Option<&NotifyOverride>,
     dirty: bool,
     custom: bool,
-    sound: bool,
-    methods: &Methods,
+    notify: &KindNotify,
 ) -> NotifyOverride {
     match orig {
         Some(o) if !dirty => o.clone(),
         _ if custom => NotifyOverride {
-            sound: Some(sound),
-            methods: Some(methods.clone()),
+            sound: Some(notify.sound),
+            methods: Some(notify.methods.clone()),
+            alert: Some(notify.alert),
         },
         _ => NotifyOverride::default(),
     }
@@ -295,8 +296,7 @@ pub struct HudFormView {
     kind: Kind,
     days: [bool; 7],
     notify_custom: bool,
-    notify_sound: bool,
-    notify_methods: Methods,
+    notify: KindNotify,
     /// N12C-R1-6: 알림 UI를 실제로 조작했는지. 아니면 편집 시 원본 `timer.notify`를 그대로 돌려준다.
     notify_dirty: bool,
     error: Option<FormError>,
@@ -311,8 +311,7 @@ pub struct HudFormView {
     picker_apply_focus: FocusHandle,
     day_focus: [FocusHandle; 7],
     notify_mode_focus: [FocusHandle; 2],
-    notify_sound_focus: FocusHandle,
-    notify_method_focus: [FocusHandle; 4],
+    alert_editor: AlertEditor,
     cancel_focus: FocusHandle,
     save_focus: FocusHandle,
     _when_sub: Subscription,
@@ -386,8 +385,7 @@ impl HudFormView {
         let picker_apply_focus = cx.focus_handle().tab_stop(true);
         let day_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let notify_mode_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
-        let notify_sound_focus = cx.focus_handle().tab_stop(true);
-        let notify_method_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+
         let cancel_focus = cx.focus_handle().tab_stop(true);
         let save_focus = cx.focus_handle().tab_stop(true);
 
@@ -409,8 +407,7 @@ impl HudFormView {
             kind,
             days: [false; 7],
             notify_custom,
-            notify_sound: resolved_notify.sound,
-            notify_methods: resolved_notify.methods,
+            notify: resolved_notify,
             notify_dirty: false,
             error: None,
             picker: PickerSession::default(),
@@ -424,8 +421,7 @@ impl HudFormView {
             picker_apply_focus,
             day_focus,
             notify_mode_focus,
-            notify_sound_focus,
-            notify_method_focus,
+            alert_editor: AlertEditor::new(cx),
             cancel_focus,
             save_focus,
             _when_sub: when_sub,
@@ -474,8 +470,7 @@ impl HudFormView {
             self.edit.as_ref().map(|(_, t)| &t.notify),
             self.notify_dirty,
             self.notify_custom,
-            self.notify_sound,
-            &self.notify_methods,
+            &self.notify,
         )
     }
 
@@ -573,14 +568,13 @@ impl HudFormView {
                 out.extend(self.day_focus.iter().cloned());
             }
         }
+        out.extend(self.notify_mode_focus.iter().cloned());
+        if self.notify_custom {
+            self.alert_editor.focus_order(self.notify.alert, &mut out);
+        }
         out.push(self.command.read(cx).focus_handle(cx));
         out.push(self.cwd.read(cx).focus_handle(cx));
         out.push(self.timeout.read(cx).focus_handle(cx));
-        out.extend(self.notify_mode_focus.iter().cloned());
-        if self.notify_custom {
-            out.push(self.notify_sound_focus.clone());
-            out.extend(self.notify_method_focus.iter().cloned());
-        }
         out.push(self.cancel_focus.clone());
         out.push(self.save_focus.clone());
         out
@@ -765,8 +759,7 @@ impl Render for HudFormView {
                                         if !f.notify_custom {
                                             let kn =
                                                 f.kind_defaults.for_kind(kind_to_schedule_kind(k));
-                                            f.notify_sound = kn.sound;
-                                            f.notify_methods = kn.methods.clone();
+                                            f.notify = kn.clone();
                                         }
                                     }
                                     let hint = when_placeholder(k);
@@ -900,6 +893,109 @@ impl Render for HudFormView {
             }
         }
 
+        // 알림 NOTIFY (UC-21 & UC-04 개별 알림 오버라이드)
+        let sched_kind = self.active_schedule_kind();
+        let base_kn = self.kind_defaults.for_kind(sched_kind);
+        let default_summary = kind_default_summary(sched_kind, base_kn);
+        let inherit_note = if self.edit.is_none() {
+            tr::current(default_summary)
+        } else {
+            default_summary
+        };
+        let is_cmd_edit = self.edit_has_command();
+        let notify_modes = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(dim::S2))
+            .child(
+                HudOption::new("form-notify-inherit", tr::inherit())
+                    .compact()
+                    .on(!self.notify_custom)
+                    .theme(t)
+                    .track_focus(&self.notify_mode_focus[0])
+                    .accessibility_id("form-notify-inherit")
+                    .on_click(cx.listener(|f, _, _, cx| {
+                        if f.notify_custom {
+                            f.notify_custom = false;
+                            f.notify_dirty = true;
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                HudOption::new("form-notify-custom", tr::override_notify())
+                    .compact()
+                    .on(self.notify_custom)
+                    .theme(t)
+                    .track_focus(&self.notify_mode_focus[1])
+                    .accessibility_id("form-notify-custom")
+                    .on_click(cx.listener(|f, _, _, cx| {
+                        if !f.notify_custom {
+                            let kn = f.kind_defaults.for_kind(f.active_schedule_kind());
+                            f.notify = kn.clone();
+                            f.notify_custom = true;
+                            f.notify_dirty = true;
+                        }
+                        cx.notify();
+                    })),
+            );
+        let mut notify_box = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(dim::S2))
+            .child(notify_modes);
+        if self.notify_custom {
+            let custom_panel = self.alert_editor.panel(
+                sched_kind,
+                &self.notify,
+                true,
+                |f: &mut Self| {
+                    f.notify_dirty = true;
+                    &mut f.notify
+                },
+                cx,
+            );
+            notify_box = notify_box.child(
+                custom_panel
+                    .id("form-notify-custom-box")
+                    .accessibility_id("form-notify-custom-box"),
+            );
+            if is_cmd_edit {
+                notify_box = notify_box.child(
+                    div()
+                        .id("form-notify-safe-band")
+                        .accessibility_id("form-notify-safe-band")
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(dim::S2))
+                        .px(px(dim::S3))
+                        .py(px(dim::S2))
+                        .border_1()
+                        .border_color(t.done)
+                        .rounded(px(dim::RADIUS))
+                        .child(div().size(px(8.)).flex_none().bg(t.done))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(t.ink)
+                                .hud_type(HudType::Caption)
+                                .child(tr::keep_hash()),
+                        ),
+                );
+            }
+        } else {
+            notify_box = notify_box.child(
+                div()
+                    .text_color(t.ink_soft)
+                    .hud_type(HudType::Note)
+                    .child(inherit_note),
+            );
+        }
+        body = body.child(form_field_row(tr::notify(), "NOTIFY", true, notify_box, &t));
+
         // 명령
         let cmd_bad = err_target == Some(FormErrorField::Command);
         let cmd_box = div()
@@ -976,146 +1072,6 @@ impl Render for HudFormView {
                 d.child(error_caption(err_str.unwrap(), &t))
             });
         body = body.child(form_field_row(tr::limit(), "TIMEOUT", true, to_box, &t));
-
-        // 알림 NOTIFY (UC-21 & UC-04 개별 알림 오버라이드)
-        let sched_kind = self.active_schedule_kind();
-        let base_kn = self.kind_defaults.for_kind(sched_kind);
-        let default_summary = kind_default_summary(sched_kind, base_kn);
-        let inherit_note = if self.edit.is_none() {
-            tr::current(default_summary)
-        } else {
-            default_summary
-        };
-        let is_cmd_edit = self.edit_has_command();
-        let notify_modes = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(dim::S2))
-            .child(
-                HudOption::new("form-notify-inherit", tr::inherit())
-                    .compact()
-                    .on(!self.notify_custom)
-                    .theme(t)
-                    .track_focus(&self.notify_mode_focus[0])
-                    .accessibility_id("form-notify-inherit")
-                    .on_click(cx.listener(|f, _, _, cx| {
-                        if f.notify_custom {
-                            f.notify_custom = false;
-                            f.notify_dirty = true;
-                        }
-                        cx.notify();
-                    })),
-            )
-            .child(
-                HudOption::new("form-notify-custom", tr::override_notify())
-                    .compact()
-                    .on(self.notify_custom)
-                    .theme(t)
-                    .track_focus(&self.notify_mode_focus[1])
-                    .accessibility_id("form-notify-custom")
-                    .on_click(cx.listener(|f, _, _, cx| {
-                        if !f.notify_custom {
-                            let kn = f.kind_defaults.for_kind(f.active_schedule_kind());
-                            f.notify_sound = kn.sound;
-                            f.notify_methods = kn.methods.clone();
-                            f.notify_custom = true;
-                            f.notify_dirty = true;
-                        }
-                        cx.notify();
-                    })),
-            );
-        let mut notify_box = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(dim::S2))
-            .child(notify_modes);
-        if self.notify_custom {
-            let method_opts =
-                notify_methods()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(mi, (m, label, mslug))| {
-                        let on = self.notify_methods.contains(&m);
-                        HudOption::new(("form-notify-m", mi), label)
-                            .compact()
-                            .on(on)
-                            .theme(t)
-                            .track_focus(&self.notify_method_focus[mi])
-                            .accessibility_id(format!("form-notify-method-{mslug}"))
-                            .on_click(cx.listener(move |f, _, _, cx| {
-                                if !f.notify_methods.remove(&m) {
-                                    f.notify_methods.insert(m);
-                                }
-                                f.notify_dirty = true;
-                                cx.notify();
-                            }))
-                    });
-            let custom_panel = div()
-                .id("form-notify-custom-box")
-                .accessibility_id("form-notify-custom-box")
-                .w_full()
-                .p(px(dim::S3))
-                .border_1()
-                .border_color(t.line_sub)
-                .rounded(px(dim::RADIUS))
-                .flex()
-                .flex_col()
-                .gap(px(dim::S2))
-                .child(
-                    HudToggle::new("form-notify-sound", tr::sound())
-                        .checked(self.notify_sound)
-                        .theme(t)
-                        .track_focus(&self.notify_sound_focus)
-                        .accessibility_id("form-notify-sound")
-                        .on_click(cx.listener(|f, _, _, cx| {
-                            f.notify_sound = !f.notify_sound;
-                            f.notify_dirty = true;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(dim::S2))
-                        .children(method_opts),
-                );
-            notify_box = notify_box.child(custom_panel);
-            if is_cmd_edit {
-                notify_box = notify_box.child(
-                    div()
-                        .id("form-notify-safe-band")
-                        .accessibility_id("form-notify-safe-band")
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap(px(dim::S2))
-                        .px(px(dim::S3))
-                        .py(px(dim::S2))
-                        .border_1()
-                        .border_color(t.done)
-                        .rounded(px(dim::RADIUS))
-                        .child(div().size(px(8.)).flex_none().bg(t.done))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_color(t.ink)
-                                .hud_type(HudType::Caption)
-                                .child(tr::keep_hash()),
-                        ),
-                );
-            }
-        } else {
-            notify_box = notify_box.child(
-                div()
-                    .text_color(t.ink_soft)
-                    .hud_type(HudType::Note)
-                    .child(inherit_note),
-            );
-        }
-        body = body.child(form_field_row(tr::notify(), "NOTIFY", true, notify_box, &t));
 
         // UC-04 편집: 재승인 경고 상자(F9/F10/F11 + UC-21 알림 전용 변경 예외 명시).
         if let Some((_, tm)) = &self.edit {
@@ -1778,6 +1734,329 @@ impl HudFormView {
 
 // ───── 설정 대화상자 (UC-16, N12 요구 2) ─────
 
+fn alert_monitor(kn: &KindNotify, reduce: bool) -> Div {
+    use super::overlays::EdgeGlowView;
+    let t = HudTheme::normal();
+    let red = kn.alert.effective_screen() == AlertScreen::Red;
+    let ink = if red { t.danger } else { t.ink };
+    let tag = |label: &'static str| {
+        div()
+            .px(px(6.))
+            .bg(t.ground)
+            .border_1()
+            .border_color(ink)
+            .text_color(ink)
+            .hud_type(HudType::Note)
+            .child(label)
+    };
+    div()
+        .absolute()
+        .right(px(12.))
+        .top(px(64.))
+        .w(px(208.))
+        .h(px(117.))
+        .bg(t.board)
+        .border_1()
+        .border_color(t.line_sub)
+        .overflow_hidden()
+        .flex()
+        .justify_center()
+        .items_center()
+        .when(red || kn.uses(NotifyMethod::EdgeGlow), |d| {
+            let layer = div()
+                .absolute()
+                .inset_0()
+                .child(EdgeGlowView::layer(red, 1., true));
+            if reduce {
+                d.child(layer)
+            } else {
+                d.child(layer.with_animation(
+                    ("alert-monitor", usize::from(red)),
+                    Animation::new(Duration::from_secs(2)).with_max_fps(15.),
+                    |d, phase| d.opacity(0.75 + 0.25 * (phase * std::f32::consts::TAU).cos()),
+                ))
+            }
+        })
+        .when(kn.uses(NotifyMethod::Banner), |d| {
+            d.child(tag(tr::banner()).absolute().top(px(5.)))
+        })
+        .when(kn.uses(NotifyMethod::AppPopup), |d| {
+            d.child(
+                div()
+                    .relative()
+                    .bg(t.ground)
+                    .border_1()
+                    .border_color(ink)
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .items_center()
+                    .py(px(6.))
+                    .px(px(12.))
+                    .child(hazard(3., 7., ink).w(px(66.)).h(px(5.)))
+                    .child(seg7("00:00", 14., ink))
+                    .child(div().text_color(ink).hud_type(HudType::Note).child(if red {
+                        tr::red_alert()
+                    } else {
+                        tr::popup()
+                    })),
+            )
+        })
+        .when(kn.uses(NotifyMethod::OsToast), |d| {
+            d.child(tag(tr::os()).absolute().bottom(px(5.)).right(px(6.)))
+        })
+        .when(
+            !red && kn.alert.effective_screen() == AlertScreen::Channels && kn.methods.is_empty(),
+            |d| {
+                d.child(
+                    div()
+                        .text_color(t.ink_soft)
+                        .hud_type(HudType::Note)
+                        .child(tr::no_channels()),
+                )
+            },
+        )
+}
+
+struct AlertEditor {
+    sound: FocusHandle,
+    preview: FocusHandle,
+    choices: [FocusHandle; 10],
+    methods: [FocusHandle; 4],
+    preview_serial: Rc<std::cell::Cell<usize>>,
+}
+
+impl AlertEditor {
+    fn new(cx: &mut App) -> Self {
+        Self {
+            sound: cx.focus_handle().tab_stop(true),
+            preview: cx.focus_handle().tab_stop(true),
+            choices: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            methods: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            preview_serial: Default::default(),
+        }
+    }
+
+    fn focus_order(&self, style: AlertStyle, out: &mut Vec<FocusHandle>) {
+        out.push(self.sound.clone());
+        out.push(self.preview.clone());
+        out.extend(self.choices.iter().cloned());
+        if style.effective_screen() == AlertScreen::Channels {
+            out.extend(self.methods.iter().cloned());
+        }
+    }
+
+    fn panel<V: 'static>(
+        &self,
+        kind: ScheduleKind,
+        kn: &KindNotify,
+        form: bool,
+        edit: impl Fn(&mut V) -> &mut KindNotify + Copy + 'static,
+        cx: &Context<V>,
+    ) -> Div {
+        let t = HudTheme::normal();
+        let slug = SoundCue::from(kind).slug();
+        let prefix = if form {
+            "form-notify".to_string()
+        } else {
+            format!("settings-notify-{slug}")
+        };
+        let sound_id = if form {
+            "form-notify-sound".to_string()
+        } else {
+            format!("settings-sound-{slug}")
+        };
+        let preview_id = if form {
+            "form-notify-preview".to_string()
+        } else {
+            format!("settings-preview-{slug}")
+        };
+        let style = kn.alert;
+        let screen = style.effective_screen();
+        let red = screen == AlertScreen::Red;
+        let cue = SoundCue::for_timer(kind, style.tone);
+        let serial = self.preview_serial.clone();
+        let overlay = if red { t.danger } else { t.done };
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(dim::S2))
+            .child(
+                HudToggle::new("alert-sound", tr::sound())
+                    .checked(kn.sound)
+                    .theme(t)
+                    .track_focus(&self.sound)
+                    .accessibility_id(sound_id)
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        let k = edit(v);
+                        k.sound = !k.sound;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(
+                        HudButton::new("alert-preview", tr::preview(), "TEST")
+                            .small()
+                            .theme(t)
+                            .track_focus(&self.preview)
+                            .accessibility_id(preview_id)
+                            .aria_label(tr::preview_sound(match style.tone {
+                                AlertTone::Ding => tr::ding(),
+                                AlertTone::Standard => tr::standard_tone(),
+                                AlertTone::Siren => tr::siren(),
+                            }))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                sound::preview(cue, style.volume);
+                                serial.set(serial.get().wrapping_add(1));
+                                cx.notify();
+                            })),
+                    )
+                    .when(!cx.reduce_motion() && self.preview_serial.get() > 0, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left(px(6.))
+                                .right(px(6.))
+                                .bottom(px(4.))
+                                .h(px(3.))
+                                .child(cue_sweep(cue, self.preview_serial.get(), overlay)),
+                        )
+                    }),
+            );
+
+        let mut panel = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(dim::S2))
+            .p(px(dim::S3))
+            .border_1()
+            .rounded(px(dim::RADIUS))
+            .border_color(if red { t.danger } else { t.line_sub })
+            .relative()
+            .child(header)
+            .when(!form, |d| d.child(alert_monitor(kn, cx.reduce_motion())));
+        let tone = |tone| AlertStyle { tone, ..style };
+        let volume = |volume| AlertStyle { volume, ..style };
+        let display = |screen| AlertStyle { screen, ..style };
+        let options = [
+            ("ding", tr::ding(), tone(AlertTone::Ding)),
+            ("standard", tr::standard_tone(), tone(AlertTone::Standard)),
+            ("siren", tr::siren(), tone(AlertTone::Siren)),
+            ("low", tr::volume_low(), volume(Volume::Low)),
+            ("normal", tr::volume_normal(), volume(Volume::Normal)),
+            ("high", tr::volume_high(), volume(Volume::High)),
+            ("auto", tr::screen_auto(), display(AlertScreen::Auto)),
+            ("popup", tr::popup_only(), display(AlertScreen::Popup)),
+            ("red", tr::red_alert(), display(AlertScreen::Red)),
+            (
+                "channels",
+                tr::pick_channels(),
+                display(AlertScreen::Channels),
+            ),
+        ];
+        for (label, range) in [
+            (tr::tone_label(), 0..3),
+            (tr::volume_label(), 3..6),
+            (tr::screen_label(), 6..10),
+        ] {
+            let choices = range.map(|idx| {
+                let (key, name, next) = options[idx];
+                let ink = if key == "red" || key == "siren" {
+                    t.danger
+                } else {
+                    t.done
+                };
+                HudOption::new(("alert-choice", idx), name)
+                    .compact()
+                    .language(tr::lang())
+                    .on(style == next)
+                    .theme(if style == next {
+                        HudTheme { ink_base: ink, ..t }
+                    } else {
+                        t
+                    })
+                    .track_focus(&self.choices[idx])
+                    .accessibility_id(format!("{prefix}-{key}"))
+                    .aria_label(format!("{label} · {name}"))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if style != next {
+                            edit(v).alert = next;
+                            cx.notify();
+                        }
+                    }))
+            });
+            panel = panel.child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(dim::S2))
+                    .child(
+                        div()
+                            .w(px(56.))
+                            .flex_none()
+                            .pt(px(7.))
+                            .text_color(t.ink_soft)
+                            .hud_type(HudType::Caption)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(dim::S1))
+                            .children(choices),
+                    ),
+            );
+        }
+        if screen == AlertScreen::Channels {
+            let methods = notify_methods()
+                .into_iter()
+                .enumerate()
+                .map(|(mi, (m, label, key))| {
+                    let id = if form {
+                        format!("form-notify-method-{key}")
+                    } else {
+                        format!("{prefix}-{key}")
+                    };
+                    HudOption::new(("alert-method", mi), label)
+                        .compact()
+                        .on(kn.methods.contains(&m))
+                        .theme(t)
+                        .track_focus(&self.methods[mi])
+                        .accessibility_id(id)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            let set = &mut edit(v).methods;
+                            if !set.remove(&m) {
+                                set.insert(m);
+                            }
+                            cx.notify();
+                        }))
+                });
+            panel = panel.child(div().flex().flex_wrap().gap(px(dim::S1)).children(methods));
+        }
+        let hint = match screen {
+            AlertScreen::Red if cue == SoundCue::Siren && kn.sound => tr::siren_until_close(),
+            AlertScreen::Red => tr::alert_until_close(),
+            AlertScreen::Popup if cue == SoundCue::Siren && kn.sound => tr::siren_once(),
+            AlertScreen::Popup => tr::popup_once(),
+            _ if kn.methods.is_empty() && !kn.sound => tr::notify_off(),
+            _ => return panel,
+        };
+        panel.child(
+            div()
+                .text_color(if red { t.danger } else { t.ink_soft })
+                .hud_type(HudType::Note)
+                .child(hint),
+        )
+    }
+}
+
 pub struct SettingsDialogView {
     draft: Settings,
     load_error: Option<String>,
@@ -1786,9 +2065,10 @@ pub struct SettingsDialogView {
     close_focus: [FocusHandle; 2],
     reuse_focus: FocusHandle,
     auto_approval_focus: FocusHandle,
-    sound_focus: [FocusHandle; 3],
-    method_focus: [[FocusHandle; 4]; 3],
-    preview_focus: [FocusHandle; 5],
+    selected_kind: usize,
+    kind_focus: [FocusHandle; 3],
+    alert_editor: AlertEditor,
+    preview_focus: [FocusHandle; 2],
     last_preview: Option<(SoundCue, usize)>,
     cancel_focus: FocusHandle,
     save_focus: FocusHandle,
@@ -1813,9 +2093,6 @@ impl SettingsDialogView {
         let close_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let reuse_focus = cx.focus_handle().tab_stop(true);
         let auto_approval_focus = cx.focus_handle().tab_stop(true);
-        let sound_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
-        let method_focus =
-            std::array::from_fn(|_| std::array::from_fn(|_| cx.focus_handle().tab_stop(true)));
         let cancel_focus = cx.focus_handle().tab_stop(true);
         let save_focus = cx.focus_handle().tab_stop(true);
 
@@ -1831,8 +2108,9 @@ impl SettingsDialogView {
             close_focus,
             reuse_focus,
             auto_approval_focus,
-            sound_focus,
-            method_focus,
+            selected_kind: 0,
+            kind_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            alert_editor: AlertEditor::new(cx),
             preview_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             last_preview: None,
             cancel_focus,
@@ -1851,15 +2129,13 @@ impl SettingsDialogView {
     pub fn focus_order(&self) -> Vec<FocusHandle> {
         let mut out = Vec::with_capacity(30);
         out.extend(self.language_focus.iter().cloned());
+        out.extend(self.kind_focus.iter().cloned());
+        self.alert_editor
+            .focus_order(self.kind_ref(self.selected_kind).alert, &mut out);
+        out.extend(self.preview_focus.iter().cloned());
         out.extend(self.close_focus.iter().cloned());
         out.push(self.reuse_focus.clone());
         out.push(self.auto_approval_focus.clone());
-        for k in 0..3 {
-            out.push(self.sound_focus[k].clone());
-            out.extend(self.method_focus[k].iter().cloned());
-            out.push(self.preview_focus[k].clone());
-        }
-        out.extend(self.preview_focus[3..].iter().cloned());
         out.push(self.cancel_focus.clone());
         out.push(self.save_focus.clone());
         out
@@ -1926,7 +2202,7 @@ impl Render for SettingsDialogView {
                         .accessibility_id(format!("settings-preview-{}", cue.slug()))
                         .aria_label(tr::preview_sound(ko))
                         .on_click(cx.listener(move |v, _, _, cx| {
-                            sound::preview(cue);
+                            sound::preview(cue, Volume::Normal);
                             let serial = v.last_preview.map_or(0, |(_, n)| n.wrapping_add(1));
                             v.last_preview = Some((cue, serial));
                             cx.notify();
@@ -1948,92 +2224,33 @@ impl Render for SettingsDialogView {
                 )
         };
         let kinds = [
-            (0usize, tr::countdown(), "COUNTDOWN", SoundCue::Countdown),
-            (1usize, tr::interval(), "INTERVAL", SoundCue::Interval),
-            (2usize, tr::alarm(), "ALARM", SoundCue::Alarm),
+            (ScheduleKind::Countdown, tr::countdown()),
+            (ScheduleKind::Interval, tr::interval()),
+            (ScheduleKind::Alarm, tr::alarm()),
         ];
-
-        let kind_rows = kinds.into_iter().map(|(ki, ko, en, cue)| {
-            let slug = cue.slug();
-            let kn = self.kind_ref(ki);
-            let sound_on = kn.sound;
-            let methods = kn.methods.clone();
-
-            let method_opts =
-                notify_methods()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(mi, (m, label, mslug))| {
-                        let on = methods.contains(&m);
-                        HudOption::new(("set-m", ki * 4 + mi), label)
-                            .compact()
-                            .on(on)
-                            .theme(t)
-                            .track_focus(&self.method_focus[ki][mi])
-                            .accessibility_id(format!("settings-notify-{slug}-{mslug}"))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                let set = &mut v.kind_mut(ki).methods;
-                                if !set.remove(&m) {
-                                    set.insert(m);
-                                }
-                                cx.notify();
-                            }))
-                    });
-
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(dim::S3))
-                .px(px(dim::S3))
-                .py(px(dim::S2))
-                .border_1()
-                .border_color(t.line_sub)
-                .rounded(px(dim::RADIUS))
-                .child(
-                    div()
-                        .w(px(96.))
-                        .flex_none()
-                        .child(div().text_color(t.ink).hud_type(HudType::Label).child(ko))
-                        .children(tr::secondary(|| {
-                            div()
-                                .text_color(t.ink_soft)
-                                .hud_type(HudType::EnMicro)
-                                .child(en)
-                        })),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(dim::S2))
-                        .child(
-                            HudToggle::new(("set-snd", ki), tr::sound())
-                                .checked(sound_on)
-                                .theme(t)
-                                .track_focus(&self.sound_focus[ki])
-                                .accessibility_id(format!("settings-sound-{slug}"))
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    let k = v.kind_mut(ki);
-                                    k.sound = !k.sound;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(dim::S2))
-                                .children(method_opts),
-                        ),
-                )
-                .child(preview(ki, ko, cue))
+        let ki = self.selected_kind;
+        let kind_tabs = kinds.into_iter().enumerate().map(|(i, (kind, label))| {
+            HudOption::new(("settings-kind", i), label)
+                .language(tr::lang())
+                .on(i == ki)
+                .theme(t)
+                .track_focus(&self.kind_focus[i])
+                .accessibility_id(format!("settings-kind-{}", SoundCue::from(kind).slug()))
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.selected_kind = i;
+                    cx.notify();
+                }))
         });
+        let editor = self.alert_editor.panel(
+            kinds[ki].0,
+            self.kind_ref(ki),
+            false,
+            move |v: &mut Self| v.kind_mut(ki),
+            cx,
+        );
         let other_cues = [
-            (3, tr::failure_sound(), SoundCue::Failed),
-            (4, tr::approval_sound(), SoundCue::Approval),
+            (0, tr::failure_sound(), SoundCue::Failed),
+            (1, tr::approval_sound(), SoundCue::Approval),
         ]
         .into_iter()
         .map(|(idx, ko, cue)| {
@@ -2133,6 +2350,55 @@ impl Render for SettingsDialogView {
                                 }))
                         },
                     )),
+            )
+            // 종류별 발화 알림
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(dim::S2))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(dim::S2))
+                            .child(
+                                div()
+                                    .text_color(t.ink)
+                                    .hud_type(HudType::Sub)
+                                    .child(tr::by_kind()),
+                            )
+                            .children(tr::secondary(|| {
+                                div()
+                                    .text_color(t.ink_soft)
+                                    .hud_type(HudType::EnMicro)
+                                    .child("NOTIFY BY KIND")
+                            }))
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_color(t.ink_soft)
+                                    .hud_type(HudType::Note)
+                                    .child(tr::muted_hint()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(dim::S2))
+                            .children(kind_tabs),
+                    )
+                    .child(editor)
+                    .child(div().w_full().flex().gap(px(dim::S2)).children(other_cues))
+                    .child(
+                        div()
+                            .pt(px(dim::S1))
+                            .text_color(t.ink_soft)
+                            .hud_type(HudType::Note)
+                            .child(tr::notify_hint()),
+                    ),
             )
             // 1. 창 닫기(×) 동작
             .child(
@@ -2287,48 +2553,6 @@ impl Render for SettingsDialogView {
                             .text_color(t.ink_soft)
                             .hud_type(HudType::Note)
                             .child(tr::popup_hint()),
-                    ),
-            )
-            // 4. 종류별 발화 알림
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(dim::S2))
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap(px(dim::S2))
-                            .child(
-                                div()
-                                    .text_color(t.ink)
-                                    .hud_type(HudType::Sub)
-                                    .child(tr::by_kind()),
-                            )
-                            .children(tr::secondary(|| {
-                                div()
-                                    .text_color(t.ink_soft)
-                                    .hud_type(HudType::EnMicro)
-                                    .child("NOTIFY BY KIND")
-                            }))
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .text_color(t.ink_soft)
-                                    .hud_type(HudType::Note)
-                                    .child(tr::muted_hint()),
-                            ),
-                    )
-                    .child(div().flex().flex_col().gap(px(dim::S2)).children(kind_rows))
-                    .child(div().w_full().flex().gap(px(dim::S2)).children(other_cues))
-                    .child(
-                        div()
-                            .pt(px(dim::S1))
-                            .text_color(t.ink_soft)
-                            .hud_type(HudType::Note)
-                            .child(tr::notify_hint()),
                     ),
             )
             .when_some(self.save_error.as_deref(), |d, err| {
@@ -3418,6 +3642,7 @@ pub struct PopupView {
     theme_dir: PathBuf,
     have_gif: [bool; 6],
     notice: Notice,
+    dispatch: NotifyDispatch,
     seen_hms: String,
     /// 판정어 3단계 점등(0 → 1(.28) → 2(1.0), 100ms 간격 1회; reduce_motion이면 즉시 2).
     verdict_step: u8,
@@ -3433,6 +3658,7 @@ impl PopupView {
         theme_dir: PathBuf,
         have_gif: [bool; 6],
         notice: Notice,
+        dispatch: NotifyDispatch,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -3489,6 +3715,7 @@ impl PopupView {
             theme_dir,
             have_gif,
             notice,
+            dispatch,
             seen_hms,
             verdict_step: if reduce { 2 } else { 0 },
             plate_dim: false,
@@ -3508,24 +3735,36 @@ impl PopupView {
 
 impl Render for PopupView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = HudTheme::normal();
+        let red = self.dispatch.red;
+        let mut t = HudTheme::pick(red);
+        let (close, close_en) = if red {
+            t.ink_base = t.danger;
+            (tr::alert_stop(), "STOP")
+        } else {
+            (tr::close(), "CLOSE")
+        };
         let raw_gif = match self.notice.kind {
             seal_timer::scheduler::NoticeKind::Fired => "fired",
             _ => "failed",
         };
         let has_media = has_state_gif(&self.have_gif, raw_gif);
-        let spec = alert_spec(&self.notice, has_media);
+        let mut spec = alert_spec(&self.notice, has_media);
+        if red {
+            spec.plate_ko = tr::red_alert();
+            spec.plate_en = "RED ALERT";
+        }
 
         let (frame_col, verdict_border, verdict_text) = match spec.severity {
+            AlertSeverity::Fired if red => (t.danger, t.danger, t.danger),
             AlertSeverity::Fired => (t.ink, t.done, t.done),
             AlertSeverity::Failed => (t.danger, t.danger, t.danger),
             AlertSeverity::Lost => (t.amber, t.amber, t.danger),
         };
 
-        let cue = match spec.severity {
-            AlertSeverity::Fired => self.notice.schedule_kind.map(SoundCue::from),
-            AlertSeverity::Failed | AlertSeverity::Lost => Some(SoundCue::Failed),
-        };
+        let cue = self
+            .dispatch
+            .sound_event
+            .and_then(|(cue, on)| (on && !cx.reduce_motion()).then_some(cue));
         let verdict_op = match self.verdict_step {
             0 => 0.0,
             1 => opacity::DIM,
@@ -3820,7 +4059,7 @@ impl Render for PopupView {
                             )
                             .child(
                                 div().flex_none().occlude().child(
-                                    HudButton::new("popup-close", tr::close(), "CLOSE")
+                                    HudButton::new("popup-close", close, close_en)
                                         .small()
                                         .theme(t)
                                         .track_focus(&self.close_focus)
@@ -3980,6 +4219,7 @@ mod tests {
         let ov = NotifyOverride {
             sound: Some(false),
             methods: Some([NotifyMethod::Banner, NotifyMethod::EdgeGlow].into()),
+            ..Default::default()
         };
         let uc21 =
             plan_edit_save(&approved, "echo hi", "", "30s", ov.clone()).expect("UC-21 valid");
@@ -4052,17 +4292,20 @@ mod tests {
         let partial = NotifyOverride {
             sound: Some(false),
             methods: None,
+            ..Default::default()
         };
         store.set_notify(&id, partial.clone(), now).unwrap();
         let approved = store.approve(&id, &spec.hash(), &Zoned::now()).unwrap();
         assert!(notify_only_kept_approval(&approved));
 
         // 폼이 그리는 값: 소리 끔 + 종류 기본 방식(OS 알림 + 앱 팝업).
-        let shown_methods: Methods = [NotifyMethod::OsToast, NotifyMethod::AppPopup].into();
+        let shown = KindNotify {
+            sound: false,
+            ..Default::default()
+        };
 
         // 1) 알림 UI 미조작 저장 → 원본 그대로 → F9(CommandAndNotify, notify 무변경) → 재승인.
-        let untouched =
-            form_notify_override(Some(&approved.notify), false, true, false, &shown_methods);
+        let untouched = form_notify_override(Some(&approved.notify), false, true, &shown);
         assert_eq!(untouched, partial);
         let plan = plan_edit_save(&approved, "echo hi", "", "30s", untouched).unwrap();
         assert_eq!(
@@ -4078,13 +4321,13 @@ mod tests {
         assert!(!notify_only_kept_approval(&reset));
 
         // 2) 같은 화면에서 알림 UI를 실제로 조작하면(dirty) 명시 오버라이드로 UC-21 NotifyOnly.
-        let touched =
-            form_notify_override(Some(&approved.notify), true, true, false, &shown_methods);
+        let touched = form_notify_override(Some(&approved.notify), true, true, &shown);
         assert_eq!(
             touched,
             NotifyOverride {
                 sound: Some(false),
-                methods: Some(shown_methods.clone()),
+                methods: Some(shown.methods.clone()),
+                alert: Some(shown.alert),
             }
         );
         assert_eq!(
@@ -4094,19 +4337,20 @@ mod tests {
 
         // 3) 추가 폼(원본 없음): 기본값 따름이면 빈 오버라이드, 따로 설정이면 명시값.
         assert_eq!(
-            form_notify_override(None, false, false, true, &shown_methods),
+            form_notify_override(None, false, false, &KindNotify::default()),
             NotifyOverride::default()
         );
         assert_eq!(
-            form_notify_override(None, true, true, true, &shown_methods),
+            form_notify_override(None, true, true, &KindNotify::default()),
             NotifyOverride {
                 sound: Some(true),
-                methods: Some(shown_methods),
+                methods: Some(shown.methods.clone()),
+                alert: Some(shown.alert),
             }
         );
         // 4) 편집 중 '종류 기본값 따름'으로 되돌리면(dirty) 빈 오버라이드.
         assert_eq!(
-            form_notify_override(Some(&partial), true, false, false, &Methods::new()),
+            form_notify_override(Some(&partial), true, false, &shown),
             NotifyOverride::default()
         );
 

@@ -59,12 +59,74 @@ pub enum NotifyMethod {
 
 pub type Methods = BTreeSet<NotifyMethod>;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertTone {
+    Ding,
+    #[default]
+    Standard,
+    Siren,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertScreen {
+    #[default]
+    Auto,
+    Popup,
+    Red,
+    Channels,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Volume {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertStyle {
+    pub tone: AlertTone,
+    pub screen: AlertScreen,
+    pub volume: Volume,
+}
+
+impl AlertStyle {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn effective_screen(self) -> AlertScreen {
+        match (self.screen, self.tone) {
+            (AlertScreen::Auto, AlertTone::Ding) => AlertScreen::Popup,
+            (AlertScreen::Auto, AlertTone::Standard) => AlertScreen::Channels,
+            (AlertScreen::Auto, AlertTone::Siren) => AlertScreen::Red,
+            (screen, _) => screen,
+        }
+    }
+}
+
 /// 타이머 종류 하나의 알림 설정.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KindNotify {
     pub sound: bool,
     pub methods: Methods,
+    #[serde(skip_serializing_if = "AlertStyle::is_default")]
+    pub alert: AlertStyle,
+}
+
+impl KindNotify {
+    pub fn uses(&self, method: NotifyMethod) -> bool {
+        match self.alert.effective_screen() {
+            AlertScreen::Popup | AlertScreen::Red => method == NotifyMethod::AppPopup,
+            _ => self.methods.contains(&method),
+        }
+    }
 }
 
 impl Default for KindNotify {
@@ -72,6 +134,7 @@ impl Default for KindNotify {
     fn default() -> Self {
         KindNotify {
             sound: true,
+            alert: AlertStyle::default(),
             methods: [NotifyMethod::OsToast, NotifyMethod::AppPopup].into(),
         }
     }
@@ -109,17 +172,25 @@ pub struct NotifyOverride {
     pub sound: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub methods: Option<Methods>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alert: Option<AlertStyle>,
 }
 
 impl NotifyOverride {
     /// 오버라이드가 없음 = 저장하지 않는다(이전 `timers.json`과 바이트 단위로 같게).
     pub fn is_empty(&self) -> bool {
-        self.sound.is_none() && self.methods.is_none()
+        self.sound.is_none() && self.methods.is_none() && self.alert.is_none()
     }
 
     pub fn resolve(&self, base: &KindNotify) -> KindNotify {
         KindNotify {
             sound: self.sound.unwrap_or(base.sound),
+            // 이전 버전에서 직접 정한 알림 방식은 새 기본 경보가 덮어쓰지 않는다.
+            alert: self.alert.unwrap_or(if self.methods.is_some() {
+                AlertStyle::default()
+            } else {
+                base.alert
+            }),
             methods: self.methods.clone().unwrap_or_else(|| base.methods.clone()),
         }
     }

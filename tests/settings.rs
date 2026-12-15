@@ -88,6 +88,7 @@ fn missing_file_gives_current_behavior_defaults() {
     let base = KindNotify {
         sound: true,
         methods: [NotifyMethod::OsToast, NotifyMethod::AppPopup].into(),
+        ..Default::default()
     };
     for k in [&s.notify.countdown, &s.notify.interval, &s.notify.alarm] {
         assert_eq!(k, &base);
@@ -398,6 +399,7 @@ fn notify_override_does_not_touch_approval_and_resolves_over_kind_default() {
     let o = NotifyOverride {
         sound: Some(false),
         methods: Some([NotifyMethod::Banner].into()),
+        ..Default::default()
     };
     let t = s.set_notify(&id, o.clone(), now).unwrap();
     assert_eq!(t.notify, o);
@@ -430,13 +432,62 @@ fn notify_override_does_not_touch_approval_and_resolves_over_kind_default() {
     let half = NotifyOverride {
         sound: Some(false),
         methods: None,
+        ..Default::default()
     };
     let t = s.set_notify(&id, half, now).unwrap();
     assert_eq!(cfg.notify_for(&t).methods, [NotifyMethod::EdgeGlow].into());
+    let red = NotifyOverride {
+        alert: Some(seal_timer::settings::AlertStyle {
+            tone: seal_timer::settings::AlertTone::Siren,
+            ..Default::default()
+        }),
+        ..t.notify
+    };
+    let saved = s.set_notify(&id, red.clone(), now).unwrap();
+    assert_eq!(saved.state, approved.state);
+    assert_eq!(saved.approved_at, approved.approved_at);
+    assert_eq!(s.get(&id, now).unwrap().unwrap().notify, red);
     // 지우면 키도 사라진다.
     let t = s.set_notify(&id, NotifyOverride::default(), now).unwrap();
     assert_eq!(cfg.notify_for(&t), cfg.notify.interval);
     let raw: Value =
         serde_json::from_slice(&fs::read(d.path().join("timers.json")).unwrap()).unwrap();
     assert!(raw[&id].get("notify").is_none());
+}
+
+#[test]
+fn alert_presets_preserve_legacy_methods_and_roundtrip_independent_choices() {
+    use seal_timer::settings::{
+        AlertScreen, AlertStyle, AlertTone, KindNotify, NotifyOverride, Volume,
+    };
+    use serde_json::{from_str, to_string};
+
+    let old: KindNotify = from_str(r#"{"sound":true,"methods":["banner"]}"#).unwrap();
+    assert_eq!(old.alert.effective_screen(), AlertScreen::Channels);
+    let mut base = old.clone();
+    base.alert.tone = AlertTone::Siren;
+    assert_eq!(base.alert.effective_screen(), AlertScreen::Red);
+    let muted: NotifyOverride = from_str(r#"{"sound":false}"#).unwrap();
+    assert!(!muted.resolve(&base).sound);
+    assert_eq!(muted.resolve(&base).alert, base.alert);
+    let custom: NotifyOverride = from_str(r#"{"methods":["banner"]}"#).unwrap();
+    assert_eq!(custom.resolve(&base), old);
+    assert_eq!(to_string(&custom).unwrap(), r#"{"methods":["banner"]}"#);
+    let mut style = AlertStyle {
+        tone: AlertTone::Ding,
+        volume: Volume::Low,
+        ..Default::default()
+    };
+    assert_eq!(style.effective_screen(), AlertScreen::Popup);
+    for screen in [AlertScreen::Popup, AlertScreen::Red, AlertScreen::Channels] {
+        style.screen = screen;
+        let ov = NotifyOverride {
+            alert: Some(style),
+            ..Default::default()
+        };
+        assert!(!ov.is_empty());
+        let saved: NotifyOverride = from_str(&to_string(&ov).unwrap()).unwrap();
+        assert_eq!(saved.resolve(&base).alert, style);
+        assert_eq!(style.effective_screen(), screen);
+    }
 }

@@ -18,6 +18,7 @@ use crate::store::{HistoryEntry, Kind, Store};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
+    pub timer_id: String,
     pub title: String,
     pub body: String,
     pub kind: NoticeKind,
@@ -72,6 +73,7 @@ pub fn recover_and_notify(store: &Store, notify: &Notify) {
             && t.state.phase == Phase::Paused(PauseReason::Failed)
         {
             notify(Notice {
+                timer_id: id,
                 title: t.title,
                 body: LOST_BODY.into(),
                 kind: NoticeKind::Failed,
@@ -119,6 +121,7 @@ fn fire_and_notify(store: &Store, id: &str, notify: &Notify) {
         _ => return,
     };
     notify(Notice {
+        timer_id: id.to_owned(),
         title,
         body: body.into(),
         kind,
@@ -161,6 +164,7 @@ pub fn poll_missed(store: &Store, offset: &mut u64, notify: &Notify) {
             let schedule_kind = timer.as_ref().map(|t| t.schedule.kind());
             let notify_override = timer.map(|t| t.notify).unwrap_or_default();
             notify(Notice {
+                timer_id: e.timer,
                 title,
                 body: MISSED_BODY.into(),
                 kind: NoticeKind::Missed,

@@ -52,7 +52,7 @@ fn due_notify_only_timer_fires_once_and_notifies() {
 #[test]
 fn fired_notice_carries_schedule_kind_and_notify_override() {
     use seal_timer::schedule::ScheduleKind;
-    use seal_timer::settings::{NotifyMethod, NotifyOverride};
+    use seal_timer::settings::{AlertStyle, AlertTone, NotifyMethod, NotifyOverride};
 
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
@@ -63,6 +63,10 @@ fn fired_notice_carries_schedule_kind_and_notify_override() {
     let ov = NotifyOverride {
         sound: Some(false),
         methods: Some([NotifyMethod::Banner, NotifyMethod::EdgeGlow].into()),
+        alert: Some(AlertStyle {
+            tone: AlertTone::Siren,
+            ..Default::default()
+        }),
     };
     store.set_notify(&id, ov.clone(), Timestamp::now()).unwrap();
 
@@ -73,6 +77,7 @@ fn fired_notice_carries_schedule_kind_and_notify_override() {
     let n = rx.try_recv().unwrap();
     assert_eq!(n.kind, NoticeKind::Fired);
     assert_eq!(n.schedule_kind, Some(ScheduleKind::Interval));
+    assert_eq!(n.timer_id, id);
     assert_eq!(n.notify_override, ov);
 }
 

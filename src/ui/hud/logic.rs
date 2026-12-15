@@ -8,7 +8,9 @@ use jiff::{SignedDuration, Timestamp, Zoned};
 use seal_timer::model::{Hash, MAX_RETRIES, Outcome, PauseReason, Phase};
 use seal_timer::schedule::{Schedule, ScheduleKind, next_due};
 use seal_timer::scheduler::{self, Notice, NoticeKind};
-use seal_timer::settings::{CloseAction, KindNotify, NotifyMethod, NotifyOverride, Settings};
+use seal_timer::settings::{
+    AlertScreen, AlertTone, CloseAction, KindNotify, NotifyMethod, NotifyOverride, Settings, Volume,
+};
 use seal_timer::store::{CommandSpec, HistoryEntry, Kind as HistoryKind, Timer, Timers};
 
 use super::super::model::{self, Done};
@@ -618,14 +620,23 @@ impl FormError {
 // ───── N12c 발화 알림 라우팅·상단 배너·테두리 글로우·개별 오버라이드 순수 규칙 ─────
 
 /// 발화·실패·놓침 알림 하나에 대해 실제로 실행할 알림 채널 조합.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NotifyDispatch {
     /// 발화·실패의 알림음과 유효한 소리 설정. 놓침은 무음이다.
     pub sound_event: Option<(SoundCue, bool)>,
+    pub volume: Volume,
+    pub red: bool,
     pub banner: bool,
     pub edge_glow: bool,
     pub os_toast: bool,
     pub app_popup: bool,
+}
+
+impl NotifyDispatch {
+    pub fn siren_volume(self) -> Option<Volume> {
+        (self.red && self.app_popup && self.sound_event == Some((SoundCue::Siren, true)))
+            .then_some(self.volume)
+    }
 }
 
 /// N12c 발화 알림 라우팅(순수 함수):
@@ -638,17 +649,21 @@ pub fn resolve_notify_dispatch(notice: &Notice, settings: &Settings) -> NotifyDi
             let sk = notice.schedule_kind.unwrap_or(ScheduleKind::Countdown);
             let eff = settings.notify_for_kind(sk, &notice.notify_override);
             NotifyDispatch {
-                sound_event: Some((sk.into(), eff.sound)),
-                banner: eff.methods.contains(&NotifyMethod::Banner),
-                edge_glow: eff.methods.contains(&NotifyMethod::EdgeGlow),
-                os_toast: eff.methods.contains(&NotifyMethod::OsToast),
-                app_popup: eff.methods.contains(&NotifyMethod::AppPopup),
+                volume: eff.alert.volume,
+                red: eff.alert.effective_screen() == AlertScreen::Red,
+                sound_event: Some((SoundCue::for_timer(sk, eff.alert.tone), eff.sound)),
+                banner: eff.uses(NotifyMethod::Banner),
+                edge_glow: eff.uses(NotifyMethod::EdgeGlow),
+                os_toast: eff.uses(NotifyMethod::OsToast),
+                app_popup: eff.uses(NotifyMethod::AppPopup),
             }
         }
         NoticeKind::Failed => {
             let sk = notice.schedule_kind.unwrap_or(ScheduleKind::Countdown);
             let eff = settings.notify_for_kind(sk, &notice.notify_override);
             NotifyDispatch {
+                volume: Volume::Normal,
+                red: false,
                 sound_event: Some((SoundCue::Failed, eff.sound)),
                 banner: false,
                 edge_glow: false,
@@ -657,6 +672,8 @@ pub fn resolve_notify_dispatch(notice: &Notice, settings: &Settings) -> NotifyDi
             }
         }
         NoticeKind::Missed => NotifyDispatch {
+            volume: Volume::Normal,
+            red: false,
             sound_event: None,
             banner: false,
             edge_glow: false,
@@ -831,6 +848,22 @@ pub fn edge_glow_opacity(elapsed_ms: u64, reduce_motion: bool) -> f32 {
     opacity::DIM + (1.0 - opacity::DIM) * wave
 }
 
+fn sound_summary(kn: &KindNotify, muted: &str) -> String {
+    if !kn.sound {
+        return muted.to_owned();
+    }
+    let tone = match kn.alert.tone {
+        AlertTone::Ding => tr::ding(),
+        AlertTone::Standard => tr::sound_on(),
+        AlertTone::Siren => tr::siren(),
+    };
+    match kn.alert.volume {
+        Volume::Low => format!("{tone} · {}", tr::volume_low()),
+        Volume::Normal => tone.to_owned(),
+        Volume::High => format!("{tone} · {}", tr::volume_high()),
+    }
+}
+
 /// UC-04/UC-21 폼의 현재 종류 기본값 요약 문구(예: `"반복 기본값: 소리 켬 · OS 알림 + 앱 팝업"`).
 pub fn kind_default_summary(kind: ScheduleKind, kn: &KindNotify) -> String {
     let kind_ko = match kind {
@@ -838,11 +871,7 @@ pub fn kind_default_summary(kind: ScheduleKind, kn: &KindNotify) -> String {
         ScheduleKind::Interval => tr::interval(),
         ScheduleKind::Alarm => tr::alarm(),
     };
-    let sound_ko = if kn.sound {
-        tr::sound_on()
-    } else {
-        tr::sound_off()
-    };
+    let sound_ko = sound_summary(kn, tr::sound_off());
     let methods: Vec<&'static str> = [
         (NotifyMethod::Banner, tr::banner()),
         (NotifyMethod::EdgeGlow, tr::edge()),
@@ -850,10 +879,12 @@ pub fn kind_default_summary(kind: ScheduleKind, kn: &KindNotify) -> String {
         (NotifyMethod::AppPopup, tr::popup()),
     ]
     .into_iter()
-    .filter(|(m, _)| kn.methods.contains(m))
+    .filter(|(m, _)| kn.uses(*m))
     .map(|(_, l)| l)
     .collect();
-    let methods_ko = if methods.is_empty() {
+    let methods_ko = if kn.alert.effective_screen() == AlertScreen::Red {
+        tr::red_alert().to_string()
+    } else if methods.is_empty() {
         tr::no_channels().to_string()
     } else {
         methods.join(" + ")
@@ -976,7 +1007,8 @@ pub fn notify_only_detail_summary(
     has_custom_gif: bool,
 ) -> String {
     let eff = settings.notify_for_kind(schedule_kind, notify_override);
-    if eff.methods.is_empty() && !eff.sound {
+    if eff.alert.effective_screen() == AlertScreen::Channels && eff.methods.is_empty() && !eff.sound
+    {
         return tr::notify_off().into();
     }
     let methods: Vec<&'static str> = [
@@ -986,21 +1018,19 @@ pub fn notify_only_detail_summary(
         (NotifyMethod::EdgeGlow, tr::edge()),
     ]
     .into_iter()
-    .filter(|(m, _)| eff.methods.contains(m))
+    .filter(|(m, _)| eff.uses(*m))
     .map(|(_, l)| l)
     .collect();
-    let methods_ko = if methods.is_empty() {
+    let methods_ko = if eff.alert.effective_screen() == AlertScreen::Red {
+        tr::red_alert().to_string()
+    } else if methods.is_empty() {
         tr::no_channels().to_string()
     } else {
         methods.join(" · ")
     };
-    let sound_ko = if eff.sound {
-        tr::sound_on()
-    } else {
-        tr::muted()
-    };
+    let sound_ko = sound_summary(&eff, tr::muted());
     let mut out = tr::notify_methods(methods_ko, sound_ko);
-    if has_custom_gif && eff.methods.contains(&NotifyMethod::AppPopup) {
+    if has_custom_gif && eff.uses(NotifyMethod::AppPopup) {
         out.push_str(" · ");
         out.push_str(tr::theme_gif());
     }
@@ -2162,6 +2192,7 @@ mod tests {
 
         // 4종 모두 조합
         let all4 = Notice {
+            timer_id: "test".into(),
             title: "카운트다운".into(),
             body: scheduler::FIRED_BODY.into(),
             kind: NoticeKind::Fired,
@@ -2171,6 +2202,8 @@ mod tests {
         assert_eq!(
             resolve_notify_dispatch(&all4, &cfg),
             NotifyDispatch {
+                volume: Volume::Normal,
+                red: false,
                 sound_event: Some((SoundCue::Countdown, true)),
                 banner: true,
                 edge_glow: true,
@@ -2181,6 +2214,7 @@ mod tests {
 
         // 0종(무음 + 무알림)
         let none0 = Notice {
+            timer_id: "test".into(),
             title: "조용한 반복".into(),
             body: scheduler::FIRED_BODY.into(),
             kind: NoticeKind::Fired,
@@ -2190,6 +2224,8 @@ mod tests {
         assert_eq!(
             resolve_notify_dispatch(&none0, &cfg),
             NotifyDispatch {
+                volume: Volume::Normal,
+                red: false,
                 sound_event: Some((SoundCue::Interval, false)),
                 banner: false,
                 edge_glow: false,
@@ -2200,6 +2236,7 @@ mod tests {
 
         // 개별 오버라이드가 종류 기본값을 덮어씀
         let ov = Notice {
+            timer_id: "test".into(),
             title: "반복 오버라이드".into(),
             body: scheduler::FIRED_BODY.into(),
             kind: NoticeKind::Fired,
@@ -2207,11 +2244,14 @@ mod tests {
             notify_override: NotifyOverride {
                 sound: Some(true),
                 methods: Some([NotifyMethod::Banner, NotifyMethod::EdgeGlow].into()),
+                ..Default::default()
             },
         };
         assert_eq!(
             resolve_notify_dispatch(&ov, &cfg),
             NotifyDispatch {
+                volume: Volume::Normal,
+                red: false,
                 sound_event: Some((SoundCue::Interval, true)),
                 banner: true,
                 edge_glow: true,
@@ -2236,6 +2276,7 @@ mod tests {
         let silent_ov = NotifyOverride {
             sound: Some(false),
             methods: Some(Default::default()),
+            ..Default::default()
         };
         for body in [scheduler::FAILED_BODY, scheduler::LOST_BODY] {
             for (kind, sound, expected) in [
@@ -2245,6 +2286,7 @@ mod tests {
                 (Some(ScheduleKind::Interval), Some(true), true),
             ] {
                 let failed = Notice {
+                    timer_id: "test".into(),
                     title: "실패".into(),
                     body: body.into(),
                     kind: NoticeKind::Failed,
@@ -2252,11 +2294,14 @@ mod tests {
                     notify_override: NotifyOverride {
                         sound,
                         methods: Some(Default::default()),
+                        ..Default::default()
                     },
                 };
                 assert_eq!(
                     resolve_notify_dispatch(&failed, &cfg),
                     NotifyDispatch {
+                        volume: Volume::Normal,
+                        red: false,
                         sound_event: Some((SoundCue::Failed, expected)),
                         banner: false,
                         edge_glow: false,
@@ -2269,6 +2314,7 @@ mod tests {
 
         // 보안 불변식: Missed는 설정/오버라이드와 무관하게 항상 OS 토스트!
         let missed = Notice {
+            timer_id: "test".into(),
             title: "놓침".into(),
             body: scheduler::MISSED_BODY.into(),
             kind: NoticeKind::Missed,
@@ -2278,6 +2324,8 @@ mod tests {
         assert_eq!(
             resolve_notify_dispatch(&missed, &cfg),
             NotifyDispatch {
+                volume: Volume::Normal,
+                red: false,
                 sound_event: None,
                 banner: false,
                 edge_glow: false,
@@ -2341,6 +2389,52 @@ mod tests {
     }
 
     #[test]
+    fn presets_override_channels_and_mute_keeps_red_visible() {
+        let mut cfg = Settings::default();
+        cfg.notify.alarm.methods.clear();
+        let notice = Notice {
+            timer_id: "night".into(),
+            title: "야간".into(),
+            kind: NoticeKind::Fired,
+            body: scheduler::FIRED_BODY.into(),
+            schedule_kind: Some(ScheduleKind::Alarm),
+            notify_override: Default::default(),
+        };
+        for (tone, screen, expected, red) in [
+            (AlertTone::Ding, AlertScreen::Auto, SoundCue::Ding, false),
+            (AlertTone::Siren, AlertScreen::Auto, SoundCue::Siren, true),
+            (AlertTone::Siren, AlertScreen::Popup, SoundCue::Siren, false),
+            (AlertTone::Standard, AlertScreen::Red, SoundCue::Alarm, true),
+        ] {
+            for on in [false, true] {
+                cfg.notify.alarm.sound = on;
+                cfg.notify.alarm.alert = seal_timer::settings::AlertStyle {
+                    tone,
+                    screen,
+                    volume: Volume::Low,
+                };
+                let d = resolve_notify_dispatch(&notice, &cfg);
+                assert_eq!(d.sound_event, Some((expected, on)));
+                assert_eq!(d.volume, Volume::Low);
+                assert_eq!(d.red, red);
+                assert_eq!(
+                    d.siren_volume(),
+                    (on && red && tone == AlertTone::Siren).then_some(Volume::Low)
+                );
+                assert!(d.app_popup && !d.os_toast && !d.banner && !d.edge_glow);
+                let summary = notify_only_detail_summary(
+                    ScheduleKind::Alarm,
+                    &notice.notify_override,
+                    &cfg,
+                    true,
+                );
+                assert!(summary.contains(if red { tr::red_alert() } else { tr::popup() }));
+                assert!(summary.contains(tr::theme_gif()));
+            }
+        }
+    }
+
+    #[test]
     fn kind_default_summary_formats_korean_labels() {
         let kn = KindNotify::default();
         assert_eq!(
@@ -2350,6 +2444,7 @@ mod tests {
         let silent = KindNotify {
             sound: false,
             methods: Default::default(),
+            ..Default::default()
         };
         assert_eq!(
             kind_default_summary(ScheduleKind::Alarm, &silent),
@@ -2382,6 +2477,7 @@ mod tests {
         let silent_ov = NotifyOverride {
             sound: Some(false),
             methods: Some(Default::default()),
+            ..Default::default()
         };
         let s3 = notify_only_detail_summary(ScheduleKind::Alarm, &silent_ov, &cfg, true);
         assert_eq!(s3, "알림 전용(명령 없음) · 알림 꺼짐 (무음)");
@@ -2458,6 +2554,7 @@ mod tests {
     #[test]
     fn alert_spec_maps_three_severities_and_gates_media_flag() {
         let fired = Notice {
+            timer_id: "test".into(),
             title: "회의".into(),
             body: scheduler::FIRED_BODY.into(),
             kind: NoticeKind::Fired,
@@ -2474,6 +2571,7 @@ mod tests {
         assert!(s_with_media.show_media);
 
         let failed = Notice {
+            timer_id: "test".into(),
             title: "백업".into(),
             body: scheduler::FAILED_BODY.into(),
             kind: NoticeKind::Failed,
@@ -2488,6 +2586,7 @@ mod tests {
         assert!(!sf.show_media);
 
         let lost = Notice {
+            timer_id: "test".into(),
             title: "약 복용".into(),
             body: scheduler::LOST_BODY.into(),
             kind: NoticeKind::Failed,
@@ -3346,6 +3445,7 @@ mod tests {
                 ),
             ] {
                 let n = Notice {
+                    timer_id: "test".into(),
                     title: timer.title.clone(),
                     body: raw.into(),
                     kind,
