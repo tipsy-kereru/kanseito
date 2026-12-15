@@ -258,6 +258,7 @@ fn form_notify_override(
             sound: Some(notify.sound),
             methods: Some(notify.methods.clone()),
             alert: Some(notify.alert),
+            ..Default::default()
         },
         _ => NotifyOverride::default(),
     }
@@ -289,6 +290,7 @@ pub struct HudFormView {
     edit: Option<(String, Timer)>,
     kind_defaults: KindDefaults,
     title: Entity<InputState>,
+    message: Entity<InputState>,
     when: Entity<InputState>,
     command: Entity<TextareaState>,
     cwd: Entity<InputState>,
@@ -334,13 +336,18 @@ impl HudFormView {
         let timeout_val = c.map_or(String::new(), |c| format!("{}s", c.timeout_secs));
         let sched_kind = t.map_or(kind_to_schedule_kind(kind), |tm| tm.schedule.kind());
         let orig_notify = t.map(|tm| tm.notify.clone()).unwrap_or_default();
-        let notify_custom = !orig_notify.is_empty();
+        let notify_custom = orig_notify.has_custom_alert();
         let resolved_notify = orig_notify.resolve(kind_defaults.for_kind(sched_kind));
 
         let title = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(tr::title_hint())
                 .default_value(title_val)
+        });
+        let message = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr::message_hint())
+                .default_value(orig_notify.message.unwrap_or_default())
         });
         let when = cx.new(|cx| InputState::new(window, cx).placeholder(when_placeholder(kind)));
         let cmd_placeholder = match (editing, c.is_some()) {
@@ -391,7 +398,7 @@ impl HudFormView {
 
         let initial = match (editing, c.is_some()) {
             (true, true) => command.read(cx).focus_handle(cx),
-            (true, false) => notify_mode_focus[0].clone(),
+            (true, false) => message.read(cx).focus_handle(cx),
             (false, _) => title.read(cx).focus_handle(cx),
         };
         initial.focus(window, cx);
@@ -400,6 +407,7 @@ impl HudFormView {
             edit,
             kind_defaults,
             title,
+            message,
             when,
             command,
             cwd,
@@ -442,6 +450,7 @@ impl HudFormView {
             .update(cx, |s, cx| s.set_placeholder(hint, window, cx));
         for (input, hint) in [
             (&self.title, tr::title_hint()),
+            (&self.message, tr::message_hint()),
             (&self.when, when_placeholder(self.kind)),
             (&self.cwd, tr::cwd_hint()),
             (&self.timeout, tr::limit_hint()),
@@ -568,6 +577,7 @@ impl HudFormView {
                 out.extend(self.day_focus.iter().cloned());
             }
         }
+        out.push(self.message.read(cx).focus_handle(cx));
         out.extend(self.notify_mode_focus.iter().cloned());
         if self.notify_custom {
             self.alert_editor.focus_order(self.notify.alert, &mut out);
@@ -590,7 +600,16 @@ impl HudFormView {
         let v = |s: &Entity<InputState>, cx: &App| s.read(cx).value().to_string();
         let command = self.command.read(cx).value().to_string();
         let (cwd, timeout) = (v(&self.cwd, cx), v(&self.timeout, cx));
-        let ov = self.effective_override();
+        let mut ov = self.effective_override();
+        if ov.set_message(&v(&self.message, cx)).is_err() {
+            self.error = Some(FormError(
+                FormErrorField::Message,
+                tr::message_invalid().into(),
+            ));
+            self.message.read(cx).focus_handle(cx).focus(window, cx);
+            cx.notify();
+            return None;
+        }
         let now = Timestamp::now();
         let r: Result<FormSubmitOutcome, FormError> = match &self.edit {
             // 편집: UC-21 알림 전용 변경은 Store::set_notify만 호출(승인 유지),
@@ -633,11 +652,8 @@ impl HudFormView {
                 })
                 .and_then(|(title, sched, spec)| {
                     let id = store
-                        .add(&title, sched, spec, now)
+                        .add_with_notify(&title, sched, spec, ov, now)
                         .map_err(FormError::store)?;
-                    if !ov.is_empty() {
-                        store.set_notify(&id, ov, now).map_err(FormError::store)?;
-                    }
                     Ok(FormSubmitOutcome {
                         id,
                         notify_only_kept_approval: false,
@@ -651,6 +667,7 @@ impl HudFormView {
                 let target = e.0;
                 let focus_target = match target {
                     FormErrorField::Title => Some(self.title.read(cx).focus_handle(cx)),
+                    FormErrorField::Message => Some(self.message.read(cx).focus_handle(cx)),
                     FormErrorField::When => Some(self.when.read(cx).focus_handle(cx)),
                     FormErrorField::Command => Some(self.command.read(cx).focus_handle(cx)),
                     FormErrorField::Cwd => Some(self.cwd.read(cx).focus_handle(cx)),
@@ -892,6 +909,33 @@ impl Render for HudFormView {
                 }
             }
         }
+
+        let message_bad = err_target == Some(FormErrorField::Message);
+        let message_box = div()
+            .w_full()
+            .child(
+                HudField::new(
+                    "form-message-field",
+                    Input::new(&self.message)
+                        .appearance(false)
+                        .hud_type(HudType::Ui),
+                )
+                .bad(message_bad)
+                .focused(self.message.read(cx).focus_handle(cx).is_focused(window))
+                .accessibility_id("form-message")
+                .aria_label(tr::alert_message())
+                .theme(t),
+            )
+            .when(message_bad, |d| {
+                d.child(error_caption(err_str.unwrap(), &t))
+            });
+        body = body.child(form_field_row(
+            tr::alert_message(),
+            "MESSAGE",
+            true,
+            message_box,
+            &t,
+        ));
 
         // 알림 NOTIFY (UC-21 & UC-04 개별 알림 오버라이드)
         let sched_kind = self.active_schedule_kind();
@@ -1738,6 +1782,7 @@ fn alert_monitor(kn: &KindNotify, reduce: bool) -> Div {
     use super::overlays::EdgeGlowView;
     let t = HudTheme::normal();
     let red = kn.alert.effective_screen() == AlertScreen::Red;
+    let max = red && kn.alert.tone == AlertTone::Code102;
     let ink = if red { t.danger } else { t.ink };
     let tag = |label: &'static str| {
         div()
@@ -1763,15 +1808,16 @@ fn alert_monitor(kn: &KindNotify, reduce: bool) -> Div {
         .justify_center()
         .items_center()
         .when(red || kn.uses(NotifyMethod::EdgeGlow), |d| {
-            let layer = div()
-                .absolute()
-                .inset_0()
-                .child(EdgeGlowView::layer(red, 1., true));
+            let layer = div().absolute().inset_0().child(if max {
+                EdgeGlowView::code102(208., 117., 0, true, None).into_any_element()
+            } else {
+                EdgeGlowView::layer(red, 1., true).into_any_element()
+            });
             if reduce {
                 d.child(layer)
             } else {
                 d.child(layer.with_animation(
-                    ("alert-monitor", usize::from(red)),
+                    ("alert-monitor", usize::from(red) + usize::from(max)),
                     Animation::new(Duration::from_secs(2)).with_max_fps(15.),
                     |d, phase| d.opacity(0.75 + 0.25 * (phase * std::f32::consts::TAU).cos()),
                 ))
@@ -1795,7 +1841,9 @@ fn alert_monitor(kn: &KindNotify, reduce: bool) -> Div {
                     .px(px(12.))
                     .child(hazard(3., 7., ink).w(px(66.)).h(px(5.)))
                     .child(seg7("00:00", 14., ink))
-                    .child(div().text_color(ink).hud_type(HudType::Note).child(if red {
+                    .child(div().text_color(ink).hud_type(HudType::Note).child(if max {
+                        "CODE:102"
+                    } else if red {
                         tr::red_alert()
                     } else {
                         tr::popup()
@@ -1821,7 +1869,7 @@ fn alert_monitor(kn: &KindNotify, reduce: bool) -> Div {
 struct AlertEditor {
     sound: FocusHandle,
     preview: FocusHandle,
-    choices: [FocusHandle; 10],
+    choices: [FocusHandle; 11],
     methods: [FocusHandle; 4],
     preview_serial: Rc<std::cell::Cell<usize>>,
 }
@@ -1908,6 +1956,7 @@ impl AlertEditor {
                                 AlertTone::Ding => tr::ding(),
                                 AlertTone::Standard => tr::standard_tone(),
                                 AlertTone::Siren => tr::siren(),
+                                AlertTone::Code102 => tr::max_alert(),
                             }))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 sound::preview(cue, style.volume);
@@ -1947,6 +1996,7 @@ impl AlertEditor {
             ("ding", tr::ding(), tone(AlertTone::Ding)),
             ("standard", tr::standard_tone(), tone(AlertTone::Standard)),
             ("siren", tr::siren(), tone(AlertTone::Siren)),
+            ("code102", tr::max_alert(), tone(AlertTone::Code102)),
             ("low", tr::volume_low(), volume(Volume::Low)),
             ("normal", tr::volume_normal(), volume(Volume::Normal)),
             ("high", tr::volume_high(), volume(Volume::High)),
@@ -1960,13 +2010,15 @@ impl AlertEditor {
             ),
         ];
         for (label, range) in [
-            (tr::tone_label(), 0..3),
-            (tr::volume_label(), 3..6),
-            (tr::screen_label(), 6..10),
+            (tr::tone_label(), 0..4),
+            (tr::volume_label(), 4..7),
+            (tr::screen_label(), 7..11),
         ] {
             let choices = range.map(|idx| {
                 let (key, name, next) = options[idx];
-                let ink = if key == "red" || key == "siren" {
+                let ink = if key == "code102" {
+                    t.amber
+                } else if key == "red" || key == "siren" {
                     t.danger
                 } else {
                     t.done
@@ -1984,6 +2036,11 @@ impl AlertEditor {
                     .accessibility_id(format!("{prefix}-{key}"))
                     .aria_label(format!("{label} · {name}"))
                     .on_click(cx.listener(move |v, _, _, cx| {
+                        // 같은 최대 단계를 다시 눌러도 전체 화면으로 복귀한다.
+                        let mut next = next;
+                        if key == "code102" {
+                            next.screen = AlertScreen::Auto;
+                        }
                         if style != next {
                             edit(v).alert = next;
                             cx.notify();
@@ -2041,6 +2098,9 @@ impl AlertEditor {
             panel = panel.child(div().flex().flex_wrap().gap(px(dim::S1)).children(methods));
         }
         let hint = match screen {
+            AlertScreen::Red if cue == SoundCue::Code102 && kn.sound => tr::code102_hold(),
+            AlertScreen::Red if cue == SoundCue::Code102 => tr::code102_silent(),
+            AlertScreen::Popup if cue == SoundCue::Code102 && kn.sound => tr::code102_once(),
             AlertScreen::Red if cue == SoundCue::Siren && kn.sound => tr::siren_until_close(),
             AlertScreen::Red => tr::alert_until_close(),
             AlertScreen::Popup if cue == SoundCue::Siren && kn.sound => tr::siren_once(),
@@ -3736,6 +3796,7 @@ impl PopupView {
 impl Render for PopupView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let red = self.dispatch.red;
+        let max = self.dispatch.code102();
         let mut t = HudTheme::pick(red);
         let (close, close_en) = if red {
             t.ink_base = t.danger;
@@ -3749,12 +3810,19 @@ impl Render for PopupView {
         };
         let has_media = has_state_gif(&self.have_gif, raw_gif);
         let mut spec = alert_spec(&self.notice, has_media);
-        if red {
+        if max {
+            t.ink = gpui::rgb(0xff9715).into();
+            t.ink_base = t.ink;
+            spec.plate_ko = tr::emergency_102();
+            spec.plate_en = "CODE:102";
+            spec.verdict = "EMERGENCY";
+        } else if red {
             spec.plate_ko = tr::red_alert();
             spec.plate_en = "RED ALERT";
         }
 
         let (frame_col, verdict_border, verdict_text) = match spec.severity {
+            AlertSeverity::Fired if max => (t.ink, t.danger, t.ink),
             AlertSeverity::Fired if red => (t.danger, t.danger, t.danger),
             AlertSeverity::Fired => (t.ink, t.done, t.done),
             AlertSeverity::Failed => (t.danger, t.danger, t.danger),
@@ -3841,6 +3909,12 @@ impl Render for PopupView {
             ],
         };
 
+        let message = self.notice.message();
+        let count = if message.is_some() && !spec.show_media {
+            2
+        } else {
+            3
+        };
         let dl = div()
             .id("popup-body-scroll")
             .occlude()
@@ -3855,41 +3929,64 @@ impl Render for PopupView {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .children(rows.into_iter().map(|(ko, en, val, is_danger)| {
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_baseline()
-                            .gap(px(8.))
-                            .child(
+                    .when_some(message, |d, text| {
+                        let ty = if red { HudType::Section } else { HudType::Sub };
+                        d.child(
+                            div()
+                                .id("popup-message")
+                                .accessibility_id("popup-message")
+                                .aria_label(text.to_owned())
+                                .w_full()
+                                .flex_none()
+                                .border_l_4()
+                                .border_color(if red { t.danger } else { t.done })
+                                .bg(gpui::rgba(if red { 0xff302018 } else { 0x59ffb10e }))
+                                .px(px(10.))
+                                .py(px(8.))
+                                .text_color(t.ink)
+                                .hud_type(ty)
+                                .child(mixed(text.to_owned(), ty)),
+                        )
+                    })
+                    .children(
+                        rows.into_iter()
+                            .take(count)
+                            .map(|(ko, en, val, is_danger)| {
                                 div()
-                                    .w(px(76.))
-                                    .flex_none()
+                                    .w_full()
                                     .flex()
                                     .items_baseline()
-                                    .gap(px(4.))
+                                    .gap(px(8.))
                                     .child(
                                         div()
-                                            .text_color(t.ink_soft)
-                                            .hud_type(HudType::Caption)
-                                            .child(ko),
+                                            .w(px(76.))
+                                            .flex_none()
+                                            .flex()
+                                            .items_baseline()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .text_color(t.ink_soft)
+                                                    .hud_type(HudType::Caption)
+                                                    .child(ko),
+                                            )
+                                            .children(tr::secondary(|| {
+                                                div()
+                                                    .text_color(t.ink_soft)
+                                                    .hud_type(HudType::EnMicro)
+                                                    .child(en)
+                                            })),
                                     )
-                                    .children(tr::secondary(|| {
+                                    .child(
                                         div()
-                                            .text_color(t.ink_soft)
-                                            .hud_type(HudType::EnMicro)
-                                            .child(en)
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_color(if is_danger { t.danger } else { t.ink })
-                                    .hud_type(HudType::Ui)
-                                    .child(mixed(val, HudType::Ui)),
-                            )
-                    })),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(if is_danger { t.danger } else { t.ink })
+                                            .hud_type(HudType::Ui)
+                                            .child(mixed(val, HudType::Ui)),
+                                    )
+                            }),
+                    ),
             )
             .overflow_y_scrollbar();
 
@@ -4017,6 +4114,7 @@ impl Render for PopupView {
                                     .opacity(verdict_op)
                                     .text_color(verdict_text)
                                     .hud_type(HudType::Verdict)
+                                    .when(max && spec.show_media, |d| d.text_size(px(34.)))
                                     .whitespace_nowrap()
                                     .child(spec.verdict),
                             )
@@ -4328,6 +4426,7 @@ mod tests {
                 sound: Some(false),
                 methods: Some(shown.methods.clone()),
                 alert: Some(shown.alert),
+                ..Default::default()
             }
         );
         assert_eq!(
@@ -4346,6 +4445,7 @@ mod tests {
                 sound: Some(true),
                 methods: Some(shown.methods.clone()),
                 alert: Some(shown.alert),
+                ..Default::default()
             }
         );
         // 4) 편집 중 '종류 기본값 따름'으로 되돌리면(dirty) 빈 오버라이드.

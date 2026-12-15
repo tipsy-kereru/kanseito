@@ -3,10 +3,15 @@
 //!
 //! exit code: 0 성공 · 1 사용자 입력 오류 · 2 상태 때문에 거부 · 3 내부 오류.
 
-use clap::{ArgGroup, Args, Parser, Subcommand};
+use crate::settings::{
+    self, AlertScreen, AlertStyle, AlertTone, KindNotify, NotifyMethod, NotifyOverride, Settings,
+    Volume,
+};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use jiff::civil::Time;
 use jiff::{Timestamp, Zoned};
-use serde::Serialize;
+use rmcp::schemars;
+use serde::{Deserialize, Serialize};
 
 use crate::model::{Event, Outcome, PauseReason, Phase};
 use crate::runner::{self, FireResult};
@@ -40,6 +45,17 @@ pub struct Cli {
 pub enum Cmd {
     /// 타이머 추가. 명령이 있으면 GUI 승인 전까지 실행되지 않는다(승인 대기).
     Add(AddArgs),
+    /// 타이머의 알림만 변경하거나 종류별 기본값으로 복원.
+    Notify {
+        id: String,
+        #[command(flatten)]
+        notify: AlertArgs,
+        /// 메시지는 유지하고 알림 방식만 종류 기본값으로 복원.
+        #[arg(long)]
+        reset: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// 타이머 목록.
     List {
         #[arg(long)]
@@ -118,8 +134,71 @@ pub struct AddArgs {
     /// 명령 타임아웃(기본 = 주기, 최대 10분).
     #[arg(long)]
     pub timeout: Option<String>,
+    #[command(flatten)]
+    pub notify: AlertArgs,
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Args, Debug, Default, PartialEq, Deserialize, schemars::JsonSchema)]
+pub struct AlertArgs {
+    /// 경보에 표시할 메시지 (한 줄, 최대 200자). 빈 문자열로 삭제.
+    #[arg(long)]
+    pub message: Option<String>,
+    /// 알림음. code102는 최대 경보. 화면을 생략하면 자동으로 연결.
+    #[arg(long, value_enum)]
+    pub tone: Option<AlertTone>,
+    /// 앱 알림음 크기.
+    #[arg(long, value_enum)]
+    pub volume: Option<Volume>,
+    /// 화면. red는 닫을 때까지, popup은 한 번만.
+    #[arg(long, value_enum)]
+    pub screen: Option<AlertScreen>,
+    /// 앱 알림음 사용 여부. false면 화면만 표시.
+    #[arg(long)]
+    pub sound: Option<bool>,
+    /// 직접 선택할 표시 방식. CLI에서는 쉼표로 구분.
+    #[arg(long, value_enum, value_delimiter = ',')]
+    pub methods: Option<Vec<NotifyMethod>>,
+}
+
+impl AlertArgs {
+    fn apply(&self, current: &mut NotifyOverride, base: &KindNotify) -> Res {
+        if let Some(message) = &self.message {
+            current.set_message(message).map_err(input)?;
+        }
+        let mut style = current.resolve(base).alert;
+        if self.methods.is_some() && self.screen.is_some_and(|s| s != AlertScreen::Channels) {
+            return Err(input(
+                "methods는 화면을 생략하거나 channels일 때만 지정할 수 있습니다",
+            ));
+        }
+        if let Some(sound) = self.sound {
+            current.sound = Some(sound);
+        }
+        if let Some(tone) = self.tone {
+            style.tone = tone;
+            style.screen = AlertScreen::Auto;
+        }
+        if let Some(screen) = self.screen {
+            style.screen = screen;
+        }
+        if let Some(volume) = self.volume {
+            style.volume = volume;
+        }
+        if let Some(methods) = &self.methods {
+            style.screen = AlertScreen::Channels;
+            current.methods = Some(methods.iter().copied().collect());
+        }
+        if self.tone.is_some()
+            || self.screen.is_some()
+            || self.volume.is_some()
+            || self.methods.is_some()
+        {
+            current.alert = Some(style);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -196,11 +275,12 @@ fn dispatch(cmd: Cmd) -> Res {
     }
     let store = Store::open(crate::home().map_err(input)?)?;
     let now = Zoned::now();
+    let cfg = settings::load(store.dir()).settings;
     match cmd {
         Cmd::Add(a) => {
-            let (id, t) = svc_add(&store, &a, &now)?;
+            let (id, t) = svc_add(&store, &a, &now, &cfg)?;
             if a.json {
-                print_json(&view(&id, &t, &now))?;
+                print_json(&view(&id, &t, &now, &cfg))?;
             } else {
                 println!("추가됨: {id} \"{}\" ({})", t.title, describe(&t.schedule));
                 if t.state.phase == Phase::Pending {
@@ -209,25 +289,42 @@ fn dispatch(cmd: Cmd) -> Res {
             }
             ensure_app();
         }
+        Cmd::Notify {
+            id,
+            notify,
+            reset,
+            json,
+        } => {
+            let t = svc_notify(&store, &id, &notify, reset, &now, &cfg)?;
+            if json {
+                print_json(&view(&id, &t, &now, &cfg))?;
+            } else {
+                println!("{}", line(&id, &t, &now, &cfg));
+            }
+            ensure_app();
+        }
         Cmd::List { json } => {
             let timers = svc_list(&store, &now)?;
             if json {
-                let v: Vec<_> = timers.iter().map(|(id, t)| view(id, t, &now)).collect();
+                let v: Vec<_> = timers
+                    .iter()
+                    .map(|(id, t)| view(id, t, &now, &cfg))
+                    .collect();
                 print_json(&v)?;
             } else if timers.is_empty() {
                 println!("타이머 없음");
             } else {
                 for (id, t) in &timers {
-                    println!("{}", line(id, t, &now));
+                    println!("{}", line(id, t, &now, &cfg));
                 }
             }
         }
         Cmd::Show { id, json } => {
             let t = find(&store, &id)?;
             if json {
-                print_json(&view(&id, &t, &now))?;
+                print_json(&view(&id, &t, &now, &cfg))?;
             } else {
-                print_detail(&id, &t, &now);
+                print_detail(&id, &t, &now, &cfg);
             }
         }
         Cmd::Rm { id } => {
@@ -325,11 +422,44 @@ pub enum Fired {
     Notified,
 }
 
-pub fn svc_add(store: &Store, a: &AddArgs, now: &Zoned) -> Res<(String, Timer)> {
+pub fn svc_add(store: &Store, a: &AddArgs, now: &Zoned, cfg: &Settings) -> Res<(String, Timer)> {
     let (title, schedule, spec) = a.build()?;
-    let id = store.add(&title, schedule, spec, now.timestamp())?;
+    let mut notify = NotifyOverride::default();
+    a.notify
+        .apply(&mut notify, cfg.notify.for_schedule(&schedule))?;
+    let id = store.add_with_notify(&title, schedule, spec, notify, now.timestamp())?;
     let t = find(store, &id)?;
     Ok((id, t))
+}
+
+/// 알림만 같은 락 안에서 부분 수정한다. 명령·승인·일정은 그대로 둔다.
+pub fn svc_notify(
+    store: &Store,
+    id: &str,
+    args: &AlertArgs,
+    reset: bool,
+    now: &Zoned,
+    cfg: &Settings,
+) -> Res<Timer> {
+    if reset != (*args == AlertArgs::default()) {
+        return Err(input("알림 옵션을 지정하거나 reset만 사용하세요"));
+    }
+    let lock = store.lock()?;
+    let mut timers = lock.load(now.timestamp())?;
+    let t = timers
+        .get_mut(id)
+        .ok_or_else(|| input(format!("타이머 없음: {id}")))?;
+    if reset {
+        t.notify = NotifyOverride {
+            message: t.notify.message.take(),
+            ..NotifyOverride::default()
+        };
+    } else {
+        args.apply(&mut t.notify, cfg.notify.for_schedule(&t.schedule))?;
+    }
+    let saved = t.clone();
+    lock.save(&timers)?;
+    Ok(saved)
 }
 
 pub fn svc_list(store: &Store, now: &Zoned) -> Res<crate::store::Timers> {
@@ -439,8 +569,13 @@ pub fn svc_runs(store: &Store, id: &str, limit: usize) -> Res<Vec<HistoryEntry>>
 }
 
 /// `--json` 출력과 같은 스키마의 타이머 한 개.
-pub fn view_json(id: &str, t: &Timer, now: &Zoned) -> Result<serde_json::Value, CliError> {
-    serde_json::to_value(view(id, t, now)).map_err(|e| CliError::Internal(e.to_string()))
+pub fn view_json(
+    id: &str,
+    t: &Timer,
+    now: &Zoned,
+    cfg: &Settings,
+) -> Result<serde_json::Value, CliError> {
+    serde_json::to_value(view(id, t, now, cfg)).map_err(|e| CliError::Internal(e.to_string()))
 }
 
 pub fn find(store: &Store, id: &str) -> Res<Timer> {
@@ -673,9 +808,23 @@ struct TimerView<'a> {
     next_due: Option<Timestamp>,
     last_outcome: Option<Outcome>,
     created_at: Timestamp,
+    message: Option<&'a str>,
+    notify: AlertView,
 }
 
-fn view<'a>(id: &'a str, t: &'a Timer, now: &Zoned) -> TimerView<'a> {
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AlertView {
+    #[serde(flatten)]
+    style: AlertStyle,
+    sound: bool,
+    effective_screen: AlertScreen,
+    methods: settings::Methods,
+    custom: bool,
+}
+
+fn view<'a>(id: &'a str, t: &'a Timer, now: &Zoned, cfg: &Settings) -> TimerView<'a> {
+    let notify = cfg.notify_for(t);
     let live = !matches!(t.state.phase, Phase::Pending | Phase::Paused(_));
     TimerView {
         id,
@@ -702,6 +851,18 @@ fn view<'a>(id: &'a str, t: &'a Timer, now: &Zoned) -> TimerView<'a> {
         next_due: if live { next_due(t, now) } else { None },
         last_outcome: t.state.last,
         created_at: t.created_at,
+        message: t.notify.message.as_deref(),
+        notify: AlertView {
+            style: notify.alert,
+            sound: notify.sound,
+            effective_screen: notify.alert.effective_screen(),
+            methods: NotifyMethod::value_variants()
+                .iter()
+                .copied()
+                .filter(|method| notify.uses(*method))
+                .collect(),
+            custom: t.notify.has_custom_alert(),
+        },
     }
 }
 
@@ -752,8 +913,16 @@ fn local(ts: Timestamp, now: &Zoned) -> String {
         .to_string()
 }
 
-fn line(id: &str, t: &Timer, now: &Zoned) -> String {
-    let next_due = view(id, t, now).next_due;
+fn line(id: &str, t: &Timer, now: &Zoned, cfg: &Settings) -> String {
+    fn label(value: impl ValueEnum) -> String {
+        value
+            .to_possible_value()
+            .map(|v| v.get_name().to_owned())
+            .unwrap_or_default()
+    }
+    let row = view(id, t, now, cfg);
+    let next_due = row.next_due;
+    let alert = row.notify;
     let next = next_due.map_or(String::new(), |n| format!("  다음 {}", local(n, now)));
     // F14: 단발은 한 번 발화하면 활성인 채로 다음 회차가 없다. 사람에게는 "완료"로 보인다.
     let phase = if t.state.phase == Phase::Active && next_due.is_none() {
@@ -762,14 +931,24 @@ fn line(id: &str, t: &Timer, now: &Zoned) -> String {
         phase_ko(&t.state.phase)
     };
     format!(
-        "{id}  {phase}  \"{}\"  {}{next}",
+        "{id}  {phase}  \"{}\"  {}{next}  알림 {} · {} · {}",
         t.title,
-        describe(&t.schedule)
+        describe(&t.schedule),
+        label(alert.style.tone),
+        label(alert.effective_screen),
+        if alert.sound {
+            label(alert.style.volume)
+        } else {
+            "무음".into()
+        }
     )
 }
 
-fn print_detail(id: &str, t: &Timer, now: &Zoned) {
-    println!("{}", line(id, t, now));
+fn print_detail(id: &str, t: &Timer, now: &Zoned, cfg: &Settings) {
+    println!("{}", line(id, t, now, cfg));
+    if let Some(message) = &t.notify.message {
+        println!("  메시지  {message}");
+    }
     match &t.command {
         None => println!("  알림 전용"),
         Some(c) => {

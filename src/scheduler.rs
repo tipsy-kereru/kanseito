@@ -28,6 +28,16 @@ pub struct Notice {
     pub notify_override: NotifyOverride,
 }
 
+impl Notice {
+    /// 실패나 놓침 안내를 사용자가 작성한 문구로 덮지 않는다.
+    pub fn message(&self) -> Option<&str> {
+        match self.kind {
+            NoticeKind::Fired => self.notify_override.message.as_deref(),
+            _ => None,
+        }
+    }
+}
+
 /// 알림 종류. GUI는 `Fired`·`Failed`에 GIF 팝업을 띄우고 `Missed`는 토스트만 낸다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeKind {

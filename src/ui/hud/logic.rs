@@ -600,6 +600,7 @@ impl ApproveSnapshot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FormErrorField {
     Title,
+    Message,
     When,
     Command,
     Cwd,
@@ -633,9 +634,20 @@ pub struct NotifyDispatch {
 }
 
 impl NotifyDispatch {
-    pub fn siren_volume(self) -> Option<Volume> {
-        (self.red && self.app_popup && self.sound_event == Some((SoundCue::Siren, true)))
-            .then_some(self.volume)
+    pub fn code102(self) -> bool {
+        self.red && matches!(self.sound_event, Some((SoundCue::Code102, _)))
+    }
+
+    pub fn loop_sound(self) -> Option<(SoundCue, Volume)> {
+        if !self.red || !self.app_popup {
+            return None;
+        }
+        let cue = match self.sound_event {
+            Some((SoundCue::Siren, true)) => SoundCue::Siren,
+            Some((SoundCue::Code102, true)) => SoundCue::Code102Loop,
+            _ => return None,
+        };
+        Some((cue, self.volume))
     }
 }
 
@@ -850,12 +862,19 @@ pub fn edge_glow_opacity(elapsed_ms: u64, reduce_motion: bool) -> f32 {
 
 fn sound_summary(kn: &KindNotify, muted: &str) -> String {
     if !kn.sound {
-        return muted.to_owned();
+        return if kn.alert.tone == AlertTone::Code102
+            && kn.alert.effective_screen() == AlertScreen::Red
+        {
+            format!("{} · {muted}", tr::max_alert())
+        } else {
+            muted.to_owned()
+        };
     }
     let tone = match kn.alert.tone {
         AlertTone::Ding => tr::ding(),
         AlertTone::Standard => tr::sound_on(),
         AlertTone::Siren => tr::siren(),
+        AlertTone::Code102 => tr::max_alert(),
     };
     match kn.alert.volume {
         Volume::Low => format!("{tone} · {}", tr::volume_low()),
@@ -2418,8 +2437,9 @@ mod tests {
                 assert_eq!(d.volume, Volume::Low);
                 assert_eq!(d.red, red);
                 assert_eq!(
-                    d.siren_volume(),
-                    (on && red && tone == AlertTone::Siren).then_some(Volume::Low)
+                    d.loop_sound(),
+                    (on && red && tone == AlertTone::Siren)
+                        .then_some((SoundCue::Siren, Volume::Low))
                 );
                 assert!(d.app_popup && !d.os_toast && !d.banner && !d.edge_glow);
                 let summary = notify_only_detail_summary(
@@ -2432,6 +2452,55 @@ mod tests {
                 assert!(summary.contains(tr::theme_gif()));
             }
         }
+    }
+
+    #[test]
+    fn alert_control_custom_message_only_for_scheduled_notifications() {
+        let mut n = Notice {
+            timer_id: "t1".into(),
+            title: "제목".into(),
+            body: scheduler::FIRED_BODY.into(),
+            kind: NoticeKind::Fired,
+            schedule_kind: Some(ScheduleKind::Alarm),
+            notify_override: Default::default(),
+        };
+        assert_eq!(tr::notice_body(&n), tr::time_up());
+        n.notify_override.set_message(" 메시지 ").unwrap();
+        assert_eq!(tr::notice_body(&n), "메시지");
+        for kind in [NoticeKind::Failed, NoticeKind::Missed] {
+            n.kind = kind;
+            assert!(n.message().is_none());
+            assert_ne!(tr::notice_body(&n), "메시지");
+        }
+    }
+
+    #[test]
+    fn code102_auto_is_visual_even_when_muted_and_popup_is_one_shot() {
+        let mut settings = Settings::default();
+        settings.notify.countdown.alert.tone = AlertTone::Code102;
+        let notice = Notice {
+            timer_id: "t102".into(),
+            title: "TEST".into(),
+            body: scheduler::FIRED_BODY.into(),
+            kind: NoticeKind::Fired,
+            schedule_kind: Some(ScheduleKind::Countdown),
+            notify_override: Default::default(),
+        };
+        let max = resolve_notify_dispatch(&notice, &settings);
+        assert!(max.code102() && max.app_popup && !max.os_toast && !max.edge_glow && !max.banner);
+        assert_eq!(
+            max.loop_sound(),
+            Some((SoundCue::Code102Loop, Volume::Normal))
+        );
+        settings.notify.countdown.sound = false;
+        let muted = resolve_notify_dispatch(&notice, &settings);
+        assert!(muted.code102() && muted.loop_sound().is_none());
+        assert!(sound_summary(&settings.notify.countdown, tr::muted()).contains(tr::max_alert()));
+        settings.notify.countdown.sound = true;
+        settings.notify.countdown.alert.screen = AlertScreen::Popup;
+        let once = resolve_notify_dispatch(&notice, &settings);
+        assert!(once.app_popup && !once.code102() && once.loop_sound().is_none());
+        assert_eq!(once.sound_event, Some((SoundCue::Code102, true)));
     }
 
     #[test]

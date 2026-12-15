@@ -61,6 +61,7 @@ fn fired_notice_carries_schedule_kind_and_notify_override() {
         .add("반복 알림", Schedule::Interval { secs: 5 }, None, past)
         .unwrap();
     let ov = NotifyOverride {
+        message: Some("휴식 시간".into()),
         sound: Some(false),
         methods: Some([NotifyMethod::Banner, NotifyMethod::EdgeGlow].into()),
         alert: Some(AlertStyle {

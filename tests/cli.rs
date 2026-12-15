@@ -118,6 +118,8 @@ fn json_schema_is_fixed() {
         "nextDue",
         "lastOutcome",
         "createdAt",
+        "message",
+        "notify",
     ]);
     for t in list {
         assert_eq!(keys(t), fields);
@@ -521,4 +523,152 @@ fn pause_resume_missing_timer_is_input_error() {
     let h = tempfile::tempdir().unwrap();
     assert_eq!(seal(&h, &["pause", "t9"]).code, 1);
     assert_eq!(seal(&h, &["resume", "t9"]).code, 1);
+}
+
+#[test]
+fn alert_control_matches_gui_settings_and_resets() {
+    let h = tempfile::tempdir().unwrap();
+    let cfg = r#"{"notify":{"countdown":{"sound":false,"alert":{"tone":"ding","volume":"low"}}}}"#;
+    std::fs::write(h.path().join("settings.json"), cfg).unwrap();
+    let run = |args: &[&str]| {
+        let result = seal(&h, args);
+        assert_eq!(result.code, 0, "{}", result.stderr);
+        result.json()
+    };
+    let created = run(&[
+        "add", "--title", "집중", "--in", "1h", "--tone", "code102", "--json",
+    ]);
+    let n = &created["notify"];
+    assert_eq!(n["tone"], "code102");
+    assert_eq!(n["sound"], false);
+    assert_eq!(n["volume"], "low");
+    assert_eq!(n["effectiveScreen"], "red");
+    assert_eq!(n["methods"], serde_json::json!(["app_popup"]));
+    assert_eq!(run(&["show", "t1", "--json"])["notify"], *n);
+    let updated = run(&[
+        "notify", "t1", "--screen", "popup", "--sound", "true", "--volume", "high", "--json",
+    ]);
+    assert_eq!(updated["notify"]["tone"], "code102");
+    assert_eq!(updated["notify"]["effectiveScreen"], "popup");
+    assert_eq!(updated["notify"]["volume"], "high");
+    assert_eq!(updated["notify"]["sound"], true);
+    assert_eq!(updated["nextDue"], created["nextDue"]);
+    for args in [
+        &["notify", "t1"][..],
+        &["notify", "t1", "--reset", "--sound", "false"],
+        &["notify", "t1", "--screen", "red", "--methods", "banner"],
+        &["notify", "t1", "--tone", "invalid"],
+        &["notify", "t2", "--reset"],
+        &[
+            "add",
+            "--title",
+            "bad",
+            "--in",
+            "1h",
+            "--methods",
+            "app_popup",
+            "--screen",
+            "red",
+        ],
+    ] {
+        assert_eq!(seal(&h, args).code, 1, "{args:?}");
+    }
+    assert_eq!(run(&["list", "--json"]), serde_json::json!([updated]));
+    let custom = run(&["notify", "t1", "--methods", "edge_glow,app_popup", "--json"]);
+    assert_eq!(custom["notify"]["effectiveScreen"], "channels");
+    assert_eq!(
+        custom["notify"]["methods"],
+        serde_json::json!(["edge_glow", "app_popup"])
+    );
+    let reset = run(&["notify", "t1", "--reset", "--json"]);
+    assert_eq!(reset["notify"]["tone"], "ding");
+    assert_eq!(reset["notify"]["effectiveScreen"], "popup");
+    assert_eq!(reset["notify"]["custom"], false);
+    assert_eq!(
+        std::fs::read_to_string(h.path().join("settings.json")).unwrap(),
+        cfg
+    );
+}
+
+#[test]
+fn alert_control_message_is_optional_and_separate_from_style() {
+    let h = tempfile::tempdir().unwrap();
+    let message = "휴식 5분 · 물 마시기";
+    let created = seal(
+        &h,
+        &[
+            "add",
+            "--title",
+            "집중",
+            "--every",
+            "30m",
+            "--message",
+            message,
+            "--json",
+        ],
+    )
+    .json();
+    assert_eq!(created["message"], message);
+    assert_eq!(created["notify"]["custom"], false);
+    assert!(seal(&h, &["show", "t1"]).stdout.contains(message));
+    let max = "가".repeat(200);
+    let updated = seal(
+        &h,
+        &[
+            "notify",
+            "t1",
+            "--message",
+            &max,
+            "--tone",
+            "code102",
+            "--json",
+        ],
+    )
+    .json();
+    assert_eq!(updated["message"], max);
+    for bad in ["제어\n문자".to_string(), "가".repeat(201)] {
+        assert_eq!(seal(&h, &["notify", "t1", "--message", &bad]).code, 1);
+    }
+    assert_eq!(seal(&h, &["show", "t1", "--json"]).json(), updated);
+    let reset = seal(&h, &["notify", "t1", "--reset", "--json"]).json();
+    assert_eq!(reset["message"], max);
+    assert_eq!(reset["notify"]["custom"], false);
+    let cleared = seal(&h, &["notify", "t1", "--message", "", "--json"]).json();
+    assert!(cleared["message"].is_null());
+    assert_eq!(cleared["nextDue"], created["nextDue"]);
+}
+
+#[test]
+fn alert_control_keeps_command_approval_and_schedule() {
+    let h = tempfile::tempdir().unwrap();
+    add(
+        &h,
+        &[
+            "--title",
+            "approval fixture",
+            "--every",
+            "1h",
+            "--cmd",
+            ECHO,
+        ],
+    );
+    approve(&h, "t1");
+    let before = seal(&h, &["show", "t1", "--json"]).json();
+    let after = seal(
+        &h,
+        &[
+            "notify",
+            "t1",
+            "--message",
+            "표시할 내용",
+            "--tone",
+            "ding",
+            "--json",
+        ],
+    )
+    .json();
+    assert_eq!(after["approved"], true);
+    for field in ["phase", "command", "approvedAt", "schedule", "nextDue"] {
+        assert_eq!(before[field], after[field], "{field}");
+    }
 }

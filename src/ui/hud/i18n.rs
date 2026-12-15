@@ -193,6 +193,9 @@ catalog! {
     timer: ["타이머", "計時器", "计时器", "TIMER"];
     locked_fields(id): ["· {id} · 제목·일정은 바꿀 수 없습니다(삭제 후 다시 추가)", "· {id} · 件名と日程の変更は削除後に再登録してください", "· {id} · 标题和计划不可更改，请删除后重新添加", "· {id} · To change title or schedule, delete and add again"];
     title: ["제목", "件名", "标题", "TITLE"];
+    alert_message: ["메시지", "メッセージ", "消息", "Message"];
+    message_hint: ["선택 · 경보가 울릴 때 표시할 내용 (최대 200자)", "任意・通知時に表示する内容（200文字まで）", "选填 · 提醒时显示的内容（最多 200 字）", "Optional · Show this when the alert fires (up to 200 characters)"];
+    message_invalid: ["메시지는 한 줄로 200자까지 입력하세요.", "メッセージは1行200文字までです。", "消息须为一行，最多 200 字。", "Use a single line of up to 200 characters."];
     title_hint: ["예: 물 마시기", "例：水分補給", "例如：喝水", "Example: Drink water"];
     duration_label: ["시간", "時間", "时长", "DURATION"];
     interval_label: ["간격", "間隔", "间隔", "INTERVAL"];
@@ -258,6 +261,11 @@ catalog! {
     tone_label: ["알림음", "通知音", "提示音", "Tone"];
     ding: ["짧은 띵", "短いベル", "短铃", "Ding"];
     standard_tone: ["기본음", "標準音", "标准音", "Default"];
+    max_alert: ["최대 102", "最大 102", "最高 102", "MAX 102"];
+    emergency_102: ["비상사태", "非常事態", "紧急状态", "EMERGENCY"];
+    code102_hold: ["팝업을 닫을 때까지 전체 화면 경보와 경고음이 계속됩니다.", "通知窓を閉じるまで全画面警報と警報音が続きます。", "关闭弹窗前，全屏警报和警报声会持续。", "Full-screen alert and sound repeat until you close the popup."];
+    code102_silent: ["팝업을 닫을 때까지 전체 화면 경보가 계속됩니다. 무음", "通知窓を閉じるまで全画面警報を表示します。消音", "关闭弹窗前，全屏警报会持续。静音", "Silent full-screen alert until you close the popup."];
+    code102_once: ["팝업 한 번 · 경고음 두 박자", "通知窓を1回表示・警報音2回", "弹窗一次，警报声两次", "One popup and two short pulses"];
     siren: ["사이렌", "サイレン", "警笛", "Siren"];
     volume_label: ["음량", "音量", "音量", "Volume"];
     volume_low: ["작게", "小", "低", "Low"];
@@ -531,9 +539,9 @@ pub fn describe(s: &Schedule) -> String {
     }
 }
 
-pub fn notice_body(n: &Notice) -> &'static str {
+pub fn notice_body(n: &Notice) -> &str {
     match n.kind {
-        NoticeKind::Fired => time_up(),
+        NoticeKind::Fired => n.message().unwrap_or_else(|| time_up()),
         NoticeKind::Failed if n.body == scheduler::LOST_BODY => lost_body(),
         NoticeKind::Failed => failure_body(),
         NoticeKind::Missed => missed_body(),
@@ -596,6 +604,9 @@ pub fn diagnostic(error: impl Display) -> String {
 
 #[cfg(test)]
 pub const CAPTIONS: &[&str] = &[
+    "CODE:102",
+    "CONDITION:RED",
+    "EMERGENCY",
     "RED ALERT",
     "STOP",
     "  ",

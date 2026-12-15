@@ -229,6 +229,18 @@ impl Store {
         command: Option<CommandSpec>,
         now: Timestamp,
     ) -> Result<String> {
+        self.add_with_notify(title, schedule, command, NotifyOverride::default(), now)
+    }
+
+    /// 첫 발화가 알림 설정 저장보다 앞서지 않도록 같은 락으로 등록한다.
+    pub fn add_with_notify(
+        &self,
+        title: &str,
+        schedule: Schedule,
+        command: Option<CommandSpec>,
+        notify: NotifyOverride,
+        now: Timestamp,
+    ) -> Result<String> {
         schedule.validate()?;
         if let Some(c) = &command {
             c.validate()?;
@@ -260,7 +272,7 @@ impl Store {
                 last_due: None,
                 retry_at: None,
                 approved_at: None,
-                notify: NotifyOverride::default(),
+                notify,
             },
         );
         l.save(&timers)?;

@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::cli::{self, AddArgs, CliError, Fired, Res};
+use crate::settings::{self, Settings};
 use crate::store::Store;
 
 const NEEDS_GUI_APPROVAL: &str = "명령이 있는 타이머는 사용자가 GUI에서 승인해야 실행된다 \
@@ -41,6 +42,20 @@ pub struct AddParams {
     pub cwd: Option<String>,
     /// Command timeout (e.g. "30s"), 1..=600s. Default: the interval, at most 600s.
     pub timeout: Option<String>,
+    #[serde(flatten)]
+    pub notify: cli::AlertArgs,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NotifyParams {
+    /// Timer id, e.g. "t1".
+    pub id: String,
+    /// Use true alone to restore alert defaults. Keeps the message.
+    #[serde(default)]
+    pub reset: bool,
+    #[serde(flatten)]
+    pub notify: cli::AlertArgs,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -94,11 +109,11 @@ fn fail(e: &CliError) -> CallToolResult {
 /// 저장소 작업(블로킹 락·명령 실행)은 비동기 런타임 밖에서 돌린다. `launch`면 성공 뒤 앱 자동 실행.
 async fn blocking<F>(launch: bool, f: F) -> CallToolResult
 where
-    F: FnOnce(&Store, &Zoned) -> Res<Value> + Send + 'static,
+    F: FnOnce(&Store, &Zoned, &Settings) -> Res<Value> + Send + 'static,
 {
     let r = tokio::task::spawn_blocking(move || {
         let store = Store::open(crate::home().map_err(CliError::Input)?)?;
-        let v = f(&store, &Zoned::now())?;
+        let v = f(&store, &Zoned::now(), &settings::load(store.dir()).settings)?;
         if launch {
             cli::ensure_app();
         }
@@ -118,10 +133,11 @@ impl SealMcp {
         description = "Add a timer or alarm (countdown `in`, repeating `every`, or `at` HH:MM with optional `days`). \
 Returns the timer JSON (same schema as `seal-timer list --json`). With `cmd` the timer is created `pending`: \
 명령이 있는 타이머는 사용자가 GUI에서 승인해야 실행된다. Changing a command later also requires re-approval. \
-Notification-only timers are active immediately. Starts the app hidden if it is not running."
+Notification-only timers are active immediately. Optional message is displayed at alert time. For full desktop emergency alerts use tone=code102. \
+For a single popup use screen=popup. Sound follows the user setting unless specified. Starts the app hidden if needed."
     )]
     async fn timer_add(&self, Parameters(p): Parameters<AddParams>) -> CallToolResult {
-        blocking(true, move |store, now| {
+        blocking(true, move |store, now, cfg| {
             let a = AddArgs {
                 title: p.title,
                 in_: p.in_,
@@ -131,10 +147,24 @@ Notification-only timers are active immediately. Starts the app hidden if it is 
                 cmd: p.cmd,
                 cwd: p.cwd,
                 timeout: p.timeout,
+                notify: p.notify,
                 json: true,
             };
-            let (id, t) = cli::svc_add(store, &a, now)?;
-            cli::view_json(&id, &t, now)
+            let (id, t) = cli::svc_add(store, &a, now, cfg)?;
+            cli::view_json(&id, &t, now, cfg)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Update the message or alert on one timer. Use an empty message to clear it. Use tone=code102 for full desktop emergency, \
+screen=popup for one popup, sound=false to mute, or reset=true alone for defaults. Changing tone selects auto screen \
+unless screen or methods is supplied. Does not change schedule, command or approval. Returns the updated timer."
+    )]
+    async fn timer_notify(&self, Parameters(p): Parameters<NotifyParams>) -> CallToolResult {
+        blocking(true, move |store, now, cfg| {
+            let t = cli::svc_notify(store, &p.id, &p.notify, p.reset, now, cfg)?;
+            cli::view_json(&p.id, &t, now, cfg)
         })
         .await
     }
@@ -144,11 +174,11 @@ Notification-only timers are active immediately. Starts the app hidden if it is 
         annotations(read_only_hint = true)
     )]
     async fn timer_list(&self) -> CallToolResult {
-        blocking(false, |store, now| {
+        blocking(false, |store, now, cfg| {
             let timers = cli::svc_list(store, now)?;
             let v: Res<Vec<Value>> = timers
                 .iter()
-                .map(|(id, t)| cli::view_json(id, t, now))
+                .map(|(id, t)| cli::view_json(id, t, now, cfg))
                 .collect();
             Ok(Value::Array(v?))
         })
@@ -160,9 +190,9 @@ Notification-only timers are active immediately. Starts the app hidden if it is 
         annotations(read_only_hint = true)
     )]
     async fn timer_show(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
-        blocking(false, move |store, now| {
+        blocking(false, move |store, now, cfg| {
             let t = cli::svc_show(store, &p.id)?;
-            cli::view_json(&p.id, &t, now)
+            cli::view_json(&p.id, &t, now, cfg)
         })
         .await
     }
@@ -172,7 +202,7 @@ Notification-only timers are active immediately. Starts the app hidden if it is 
         annotations(destructive_hint = true)
     )]
     async fn timer_remove(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
-        blocking(true, move |store, now| {
+        blocking(true, move |store, now, _| {
             cli::svc_remove(store, &p.id, now)?;
             Ok(json!({"removed": p.id}))
         })
@@ -183,9 +213,9 @@ Notification-only timers are active immediately. Starts the app hidden if it is 
         description = "Pause an active, running or retrying timer. Returns the timer JSON. Pending timers cannot be paused."
     )]
     async fn timer_pause(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
-        blocking(true, move |store, now| {
+        blocking(true, move |store, now, cfg| {
             let t = cli::svc_pause(store, &p.id, now)?;
-            cli::view_json(&p.id, &t, now)
+            cli::view_json(&p.id, &t, now, cfg)
         })
         .await
     }
@@ -195,9 +225,9 @@ Notification-only timers are active immediately. Starts the app hidden if it is 
 This cannot approve a pending timer: 명령이 있는 타이머는 사용자가 GUI에서 승인해야 실행된다."
     )]
     async fn timer_resume(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
-        blocking(true, move |store, now| {
+        blocking(true, move |store, now, cfg| {
             let t = cli::svc_resume(store, &p.id, now)?;
-            cli::view_json(&p.id, &t, now)
+            cli::view_json(&p.id, &t, now, cfg)
         })
         .await
     }
@@ -208,9 +238,13 @@ finish, up to its timeout (at most 600 seconds), then returns the history entry 
 Refused with a `state` error while the timer is pending, paused or already running: 명령이 있는 타이머는 사용자가 GUI에서 승인해야 실행된다."
     )]
     async fn timer_fire_now(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
-        blocking(false, move |store, _| match cli::svc_fire(store, &p.id)? {
-            Fired::Ran(e) => serde_json::to_value(e).map_err(|e| CliError::Internal(e.to_string())),
-            Fired::Notified => Ok(json!({"notified": true})),
+        blocking(false, move |store, _, _| {
+            match cli::svc_fire(store, &p.id)? {
+                Fired::Ran(e) => {
+                    serde_json::to_value(e).map_err(|e| CliError::Internal(e.to_string()))
+                }
+                Fired::Notified => Ok(json!({"notified": true})),
+            }
         })
         .await
     }
@@ -220,7 +254,7 @@ Refused with a `state` error while the timer is pending, paused or already runni
         annotations(read_only_hint = true)
     )]
     async fn timer_runs(&self, Parameters(p): Parameters<RunsParams>) -> CallToolResult {
-        blocking(false, move |store, _| {
+        blocking(false, move |store, _, _| {
             let v = cli::svc_runs(store, &p.id, p.limit.unwrap_or(20))?;
             serde_json::to_value(v).map_err(|e| CliError::Internal(e.to_string()))
         })

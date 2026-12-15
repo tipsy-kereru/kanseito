@@ -1,4 +1,4 @@
-//! 앱 설정 `SEAL_TIMER_HOME/settings.json`(N12 요구 2·4·6). GUI만 읽고 쓴다(CLI/MCP 노출 없음).
+//! 앱 설정 `SEAL_TIMER_HOME/settings.json`(N12 요구 2·4·6). GUI가 저장하고 CLI·MCP는 알림 기본값만 참조한다.
 //!
 //! 규약:
 //! - 파일이 없거나 필드가 빠지면 기본값(`#[serde(default)]`). 기본값은 N12 이전 동작과 같다.
@@ -14,6 +14,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -44,7 +45,20 @@ pub enum CloseAction {
 }
 
 /// 알림 방식. 어떤 알림(알림 전용 발화·실패·missed)이 어느 방식으로 나가는지는 GUI(N12c)가 정한다.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    clap::ValueEnum,
+    schemars::JsonSchema,
+)]
+#[value(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum NotifyMethod {
     /// 상단 HUD 배너.
@@ -53,22 +67,49 @@ pub enum NotifyMethod {
     EdgeGlow,
     /// OS 토스트.
     OsToast,
-    /// 앱 팝업(GIF 창). N12 이전 동작: 알림 전용 발화와 실패에만 뜬다.
+    /// 앱 팝업.
     AppPopup,
 }
 
 pub type Methods = BTreeSet<NotifyMethod>;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    clap::ValueEnum,
+    schemars::JsonSchema,
+)]
+#[value(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum AlertTone {
     Ding,
     #[default]
     Standard,
     Siren,
+    #[value(name = "code102")]
+    #[serde(rename = "code102")]
+    Code102,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    clap::ValueEnum,
+    schemars::JsonSchema,
+)]
+#[value(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum AlertScreen {
     #[default]
@@ -78,7 +119,21 @@ pub enum AlertScreen {
     Channels,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    clap::ValueEnum,
+    schemars::JsonSchema,
+)]
+#[value(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum Volume {
     Low,
@@ -104,7 +159,7 @@ impl AlertStyle {
         match (self.screen, self.tone) {
             (AlertScreen::Auto, AlertTone::Ding) => AlertScreen::Popup,
             (AlertScreen::Auto, AlertTone::Standard) => AlertScreen::Channels,
-            (AlertScreen::Auto, AlertTone::Siren) => AlertScreen::Red,
+            (AlertScreen::Auto, AlertTone::Siren | AlertTone::Code102) => AlertScreen::Red,
             (screen, _) => screen,
         }
     }
@@ -168,6 +223,9 @@ impl KindDefaults {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotifyOverride {
+    /// 알림 본문. 종류별 기본값이나 명령에는 포함하지 않는다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sound: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -179,7 +237,20 @@ pub struct NotifyOverride {
 impl NotifyOverride {
     /// 오버라이드가 없음 = 저장하지 않는다(이전 `timers.json`과 바이트 단위로 같게).
     pub fn is_empty(&self) -> bool {
-        self.sound.is_none() && self.methods.is_none() && self.alert.is_none()
+        self.message.is_none() && !self.has_custom_alert()
+    }
+
+    pub fn has_custom_alert(&self) -> bool {
+        self.sound.is_some() || self.methods.is_some() || self.alert.is_some()
+    }
+
+    pub fn set_message(&mut self, text: &str) -> std::result::Result<(), &'static str> {
+        let text = text.trim();
+        if text.chars().count() > 200 || text.chars().any(char::is_control) {
+            return Err("알림 메시지는 제어 문자 없이 한 줄로 200자까지 입력하세요");
+        }
+        self.message = (!text.is_empty()).then(|| text.to_owned());
+        Ok(())
     }
 
     pub fn resolve(&self, base: &KindNotify) -> KindNotify {

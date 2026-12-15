@@ -14,7 +14,8 @@ use seal_timer::settings::{AlertTone, Volume};
 
 pub const SOUND_LOG_ENV: &str = "SEAL_TIMER_SOUND_LOG";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// 동시 경보 중 CODE 102가 일반 사이렌보다 우선한다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SoundCue {
     Countdown,
     Interval,
@@ -23,6 +24,8 @@ pub enum SoundCue {
     Approval,
     Ding,
     Siren,
+    Code102,
+    Code102Loop,
 }
 
 impl From<ScheduleKind> for SoundCue {
@@ -41,6 +44,7 @@ impl SoundCue {
             AlertTone::Standard => kind.into(),
             AlertTone::Ding => Self::Ding,
             AlertTone::Siren => Self::Siren,
+            AlertTone::Code102 => Self::Code102,
         }
     }
 
@@ -53,6 +57,7 @@ impl SoundCue {
             Self::Approval => "approval",
             Self::Ding => "ding",
             Self::Siren => "siren",
+            Self::Code102 | Self::Code102Loop => "code102",
         }
     }
 
@@ -65,6 +70,8 @@ impl SoundCue {
             Self::Approval => 290,
             Self::Ding => 260,
             Self::Siren => 1900,
+            Self::Code102 => 1320,
+            Self::Code102Loop => 10565,
         }
     }
 
@@ -77,6 +84,7 @@ impl SoundCue {
             Self::Approval => "eva_approval_ping",
             Self::Ding => "glass_ding",
             Self::Siren => "red_alert_sweep",
+            Self::Code102 | Self::Code102Loop => "emergency_code_102",
         }
     }
 }
@@ -106,7 +114,65 @@ pub fn handle_fired(kind: ScheduleKind, sound_on: bool) {
 #[cfg(any(windows, target_os = "macos", test))]
 pub const SAMPLE_RATE: u32 = 44_100;
 
-/// 44.1 kHz, 16-bit 모노 PCM. 펄스마다 위상과 DC 차단 필터를 초기화한다.
+// 개인 테마에 설치된 원본 PCM만 사용한다. 외부 파일을 검증 없이 PlaySound에 넘기지 않는다.
+#[cfg(any(windows, target_os = "macos", test))]
+fn code102_source() -> Option<&'static [u8]> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    static SOURCE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    SOURCE
+        .get_or_init(|| {
+            let file =
+                std::fs::File::open(seal_timer::home().ok()?.join("theme/code102.wav")).ok()?;
+            let mut bytes = Vec::new();
+            file.take(2_000_000).read_to_end(&mut bytes).ok()?;
+            (format!("{:x}", Sha256::digest(&bytes))
+                == "9ad2215bc4b83a76cf4a904c52c71f93407c18259e4bacc3af938a05409a3944")
+                .then_some(bytes)
+        })
+        .as_deref()
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn code102_wav(source: &[u8], cue: SoundCue, volume: Volume) -> Vec<u8> {
+    let short = cue == SoundCue::Code102;
+    let mut wav = if short {
+        // 미리 듣기와 단발 팝업은 두 박자만 재생하고 마지막 20ms를 감쇠한다.
+        let n = SAMPLE_RATE * cue.duration_ms() / 1000 * 4;
+        let mut clip = source[..44 + n as usize].to_vec();
+        clip[4..8].copy_from_slice(&(n + 36).to_le_bytes());
+        clip[40..44].copy_from_slice(&n.to_le_bytes());
+        clip
+    } else {
+        source.to_vec()
+    };
+    if !short && volume == Volume::Normal {
+        return wav;
+    }
+    let gain = match volume {
+        Volume::Low => 0.35,
+        Volume::Normal => 1.,
+        Volume::High => 1.4,
+    };
+    for (i, sample) in wav[44..]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .rev()
+        .enumerate()
+    {
+        let fade = if short {
+            ((i / 2) as f32 / 882.).min(1.)
+        } else {
+            1.
+        };
+        *sample =
+            ((f32::from(i16::from_le_bytes(*sample)) * gain * fade).round() as i16).to_le_bytes();
+    }
+    wav
+}
+
+/// 44.1 kHz, 16-bit PCM. 합성음은 모노, CODE 102 원음은 스테레오다.
 #[cfg(any(windows, target_os = "macos", test))]
 pub fn synthesize_cue_wav(cue: SoundCue) -> Vec<u8> {
     synthesize_at(cue, Volume::Normal)
@@ -120,6 +186,12 @@ fn synthesize_at(cue: SoundCue, volume: Volume) -> Vec<u8> {
     struct Pulse(u32, u32, f64, f64, f64, f64, f64);
     // 저역의 공명 비율과 어택 질감을 분리해 작은 스피커에서도 리듬과 음정으로 구별한다.
     let (body, index, click, pulses): (f64, f64, f64, &[Pulse]) = match cue {
+        SoundCue::Code102 | SoundCue::Code102Loop => {
+            return code102_source().map_or_else(
+                || synthesize_at(SoundCue::Siren, volume),
+                |src| code102_wav(src, cue, volume),
+            );
+        }
         SoundCue::Ding => (0., 0., 0., &[Pulse(0, 260, 1175., 1175., 1., 69., 0.60)]),
         SoundCue::Siren => (
             0.5,
@@ -320,7 +392,7 @@ enum AudioRequest {
     // 알림창의 현재 상태만 읽고 반복 재생은 큐에 쌓지 않는다.
     Refresh,
 }
-static SIREN: Mutex<Option<Volume>> = Mutex::new(None);
+static SIREN: Mutex<Option<(SoundCue, Volume)>> = Mutex::new(None);
 static AUDIO_TX: LazyLock<SyncSender<AudioRequest>> = LazyLock::new(|| {
     let (tx, rx) = sync_channel(8);
     let _ = std::thread::Builder::new()
@@ -351,21 +423,23 @@ static AUDIO_TX: LazyLock<SyncSender<AudioRequest>> = LazyLock::new(|| {
     tx
 });
 
-pub fn set_siren(volume: Option<Volume>) {
+pub fn set_siren(sound: Option<(SoundCue, Volume)>) {
     let mut current = SIREN.lock().unwrap();
-    if *current != volume {
-        *current = volume;
+    if *current != sound {
+        *current = sound;
         // 큐가 가득 차도 작업자가 다음 요청 처리 전에 최신 상태를 확인한다.
         let _ = AUDIO_TX.try_send(AudioRequest::Refresh);
     }
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
-type Cache<T> = [[OnceLock<Vec<T>>; 3]; 7];
+const CUE_COUNT: usize = SoundCue::Code102Loop as usize + 1;
+#[cfg(any(windows, target_os = "macos", test))]
+type Cache<T> = [[OnceLock<Vec<T>>; 3]; CUE_COUNT];
 
 #[cfg(any(windows, test))]
 fn cached_wav_u16(cue: SoundCue, volume: Volume) -> &'static [u16] {
-    static SLOTS: Cache<u16> = [const { [const { OnceLock::new() }; 3] }; 7];
+    static SLOTS: Cache<u16> = [const { [const { OnceLock::new() }; 3] }; CUE_COUNT];
     SLOTS[cue as usize][volume as usize].get_or_init(|| {
         synthesize_at(cue, volume)
             .as_chunks::<2>()
@@ -403,35 +477,23 @@ fn play_blocking(cue: SoundCue, volume: Volume) {
 
 #[cfg(windows)]
 fn siren_until_request(
-    volume: Volume,
+    (cue, volume): (SoundCue, Volume),
     rx: &Receiver<AudioRequest>,
 ) -> Result<AudioRequest, RecvError> {
     use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_LOOP, SND_SYNC};
     use windows::core::PCWSTR;
-    let played = play_windows(SoundCue::Siren, volume, SND_ASYNC | SND_LOOP);
-    log_request(
-        log_path().as_deref(),
-        SoundCue::Siren,
-        true,
-        played,
-        "loop_start",
-    );
+    let played = play_windows(cue, volume, SND_ASYNC | SND_LOOP);
+    log_request(log_path().as_deref(), cue, true, played, "loop_start");
     let next = rx.recv();
     // SAFETY: null은 이 프로세스의 PlaySound 재생 중지를 뜻한다.
     let stopped = unsafe { PlaySoundW(PCWSTR::null(), None, SND_SYNC).as_bool() };
-    log_request(
-        log_path().as_deref(),
-        SoundCue::Siren,
-        false,
-        stopped,
-        "loop_stop",
-    );
+    log_request(log_path().as_deref(), cue, false, stopped, "loop_stop");
     next
 }
 
 #[cfg(any(target_os = "macos", test))]
 fn cached_wav_bytes(cue: SoundCue, volume: Volume) -> &'static [u8] {
-    static SLOTS: Cache<u8> = [const { [const { OnceLock::new() }; 3] }; 7];
+    static SLOTS: Cache<u8> = [const { [const { OnceLock::new() }; 3] }; CUE_COUNT];
     SLOTS[cue as usize][volume as usize].get_or_init(|| synthesize_at(cue, volume))
 }
 
@@ -457,11 +519,11 @@ fn play_blocking(cue: SoundCue, volume: Volume) {
 
 #[cfg(target_os = "macos")]
 fn siren_until_request(
-    volume: Volume,
+    (cue, volume): (SoundCue, Volume),
     rx: &Receiver<AudioRequest>,
 ) -> Result<AudioRequest, RecvError> {
     use std::sync::mpsc::RecvTimeoutError;
-    let Ok(tmp) = sound_file(SoundCue::Siren, volume) else {
+    let Ok(tmp) = sound_file(cue, volume) else {
         return rx.recv();
     };
     while let Ok(mut child) = std::process::Command::new("/usr/bin/afplay")
@@ -490,7 +552,10 @@ fn siren_until_request(
 fn play_blocking(_: SoundCue, _: Volume) {}
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn siren_until_request(_: Volume, rx: &Receiver<AudioRequest>) -> Result<AudioRequest, RecvError> {
+fn siren_until_request(
+    _: (SoundCue, Volume),
+    rx: &Receiver<AudioRequest>,
+) -> Result<AudioRequest, RecvError> {
     rx.recv()
 }
 
@@ -579,6 +644,49 @@ mod tests {
             assert!(energy(cue, to, to + 40) > 0);
         }
         assert!(energy(SoundCue::Approval, 0, 180) * 2 < energy(SoundCue::Alarm, 0, 180));
+    }
+
+    #[test]
+    fn code102_keeps_stereo_source_and_limits_the_preview() {
+        let loop_cue = SoundCue::Code102Loop;
+        let Some(source) = code102_source() else {
+            assert!(
+                synthesize_at(loop_cue, Volume::Normal)
+                    == synthesize_at(SoundCue::Siren, Volume::Normal)
+            );
+            return;
+        };
+        assert_eq!(u16::from_le_bytes(source[22..24].try_into().unwrap()), 2);
+        assert_eq!(
+            u32::from_le_bytes(source[24..28].try_into().unwrap()),
+            SAMPLE_RATE
+        );
+        assert_eq!(source.len(), 44 + 465920 * 4);
+        assert!(synthesize_at(loop_cue, Volume::Normal) == source);
+        assert!(
+            cached_wav_u16(loop_cue, Volume::Normal)
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .eq(source.iter().copied())
+        );
+        let clip = synthesize_at(SoundCue::Code102, Volume::Normal);
+        assert_eq!(clip.len(), 44 + 58212 * 4);
+        assert_eq!(
+            u32::from_le_bytes(clip[40..44].try_into().unwrap()),
+            58212 * 4
+        );
+        assert!(clip[44..44 + 57330 * 4] == source[44..44 + 57330 * 4]);
+        assert_eq!(&clip[clip.len() - 4..], &[0; 4]);
+        let peaks = [Volume::Low, Volume::Normal, Volume::High].map(|volume| {
+            cached_wav_bytes(loop_cue, volume)[44..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b).unsigned_abs())
+                .max()
+                .unwrap()
+        });
+        assert_eq!(peaks, [4307, 12306, 17228]);
     }
 
     #[test]

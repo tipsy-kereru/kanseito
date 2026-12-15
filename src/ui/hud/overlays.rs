@@ -260,7 +260,10 @@ impl Render for BannerView {
                                             .truncate()
                                             .text_color(t.ink_soft)
                                             .hud_type(HudType::Caption)
-                                            .child(tr::notice_body(&self.notice)),
+                                            .child(mixed(
+                                                tr::notice_body(&self.notice).to_owned(),
+                                                HudType::Caption,
+                                            )),
                                     ),
                             )
                             .child(
@@ -284,17 +287,27 @@ impl Render for BannerView {
 
 pub struct EdgeGlowView {
     red: bool,
-    opacity: f32,
+    code102: bool,
+    message: Option<String>,
+    elapsed_ms: u64,
     _task: Option<Task<()>>,
 }
 
 impl EdgeGlowView {
-    pub fn new(red: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        red: bool,
+        code102: bool,
+        message: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let reduce = cx.reduce_motion();
         if reduce && red {
             return Self {
                 red,
-                opacity: 1.,
+                code102,
+                message,
+                elapsed_ms: 0,
                 _task: None,
             };
         }
@@ -308,7 +321,13 @@ impl EdgeGlowView {
             })
         } else {
             let started = Instant::now();
-            let tick = if red { 66 } else { EDGE_GLOW_TICK_MS };
+            let tick = if code102 {
+                40
+            } else if red {
+                66
+            } else {
+                EDGE_GLOW_TICK_MS
+            };
             cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor()
@@ -319,10 +338,9 @@ impl EdgeGlowView {
                         let _ = wh.update(cx, |_, w, _| w.remove_window());
                         break;
                     }
-                    let op = edge_glow_opacity(ms, false);
                     if this
                         .update(cx, |v, cx| {
-                            v.opacity = op;
+                            v.elapsed_ms = ms;
                             cx.notify();
                         })
                         .is_err()
@@ -334,19 +352,232 @@ impl EdgeGlowView {
         };
         EdgeGlowView {
             red,
-            opacity: edge_glow_opacity(0, reduce),
+            code102,
+            message,
+            elapsed_ms: 0,
             _task: Some(task),
         }
     }
 }
 
 impl Render for EdgeGlowView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        Self::layer(self.red, self.opacity, false)
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if self.code102 {
+            let size = window.viewport_size();
+            Self::code102(
+                size.width.as_f32(),
+                size.height.as_f32(),
+                self.elapsed_ms,
+                false,
+                self.message.as_deref(),
+            )
+            .into_any_element()
+        } else {
+            let t = HudTheme::normal();
+            div()
+                .relative()
+                .size_full()
+                .child(Self::layer(
+                    self.red,
+                    edge_glow_opacity(self.elapsed_ms, false),
+                    false,
+                ))
+                .when_some(self.message.as_ref(), |d, text| {
+                    let ty = if self.red {
+                        HudType::Section
+                    } else {
+                        HudType::Sub
+                    };
+                    let ink = if self.red { t.danger } else { t.done };
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(32.))
+                            .left(px(24.))
+                            .right(px(24.))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .max_w(px(900.))
+                                    .bg(t.ground)
+                                    .border_2()
+                                    .border_color(ink)
+                                    .px(px(20.))
+                                    .py(px(10.))
+                                    .text_color(ink)
+                                    .hud_type(ty)
+                                    .truncate()
+                                    .child(mixed(text.clone(), ty)),
+                            ),
+                    )
+                })
+                .into_any_element()
+        }
     }
 }
 
 impl EdgeGlowView {
+    /// 중앙의 경보 창과 조작 영역을 피해 위·아래에만 경고 띠를 배치한다.
+    pub fn code102(
+        width: f32,
+        height: f32,
+        elapsed: u64,
+        mini: bool,
+        message: Option<&str>,
+    ) -> Div {
+        use super::parts::{hazard, hazard_mirrored};
+        let ink: Hsla = gpui::rgb(0xff9811).into();
+        let red: Hsla = gpui::rgb(0xf22510).into();
+        let black: Hsla = gpui::rgb(0x0b0808).into();
+        let h = if mini {
+            18.
+        } else {
+            (height * 0.13)
+                .clamp(64., 168.)
+                .min(((height - super::logic::ALERT_H) * 0.5 - 12.).max(24.))
+        };
+        let compact = h < 56.;
+        let stripe = if compact { h } else { h * 0.46 };
+        // 원음의 첫 강세와 16번의 파동에 맞추고 반복마다 누적 오차를 없앤다.
+        let period = crate::ui::sound::SoundCue::Code102Loop.duration_ms();
+        let ms = (elapsed % u64::from(period)) as f32;
+        let beat = ((ms - 220.) / 648.).min(15.5);
+        let intensity = 0.84 + 0.16 * (std::f32::consts::TAU * beat).cos();
+        let rail = |bottom: bool| {
+            let message = if bottom { None } else { message };
+            let tape = div()
+                .w_full()
+                .h(px(stripe))
+                .flex_none()
+                .flex()
+                .items_center()
+                .opacity(intensity)
+                .child(hazard(stripe * 0.72, stripe * 1.44, ink).h_full().flex_1())
+                .child(
+                    div()
+                        .flex_none()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_2()
+                        .border_color(red)
+                        .px(px(stripe * 0.62))
+                        .hud_type(if compact {
+                            HudType::EnBold
+                        } else {
+                            HudType::Hero
+                        })
+                        .text_size(px(stripe * 0.72))
+                        .line_height(px(stripe * 0.84))
+                        .text_color(ink)
+                        .whitespace_nowrap()
+                        .when_some(message, |d, text| {
+                            d.max_w(px(width * 0.82)).child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .hud_type(HudType::Section)
+                                    .text_size(px((stripe * 0.68).min(42.)))
+                                    .line_height(px(stripe * 0.92))
+                                    .child(text.to_owned()),
+                            )
+                        })
+                        .when(message.is_none(), |d| {
+                            d.child(if compact {
+                                "EMERGENCY"
+                            } else {
+                                tr::emergency_102()
+                            })
+                        }),
+                )
+                .child(
+                    hazard_mirrored(stripe * 0.72, stripe * 1.44, ink)
+                        .h_full()
+                        .flex_1(),
+                );
+            let mut band = div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .h(px(h))
+                .when(bottom, |d| d.bottom_0().flex_col_reverse())
+                .when(!bottom, |d| d.top_0().flex_col())
+                .bg(black)
+                .flex()
+                .overflow_hidden()
+                .child(tape);
+            if !compact {
+                let size = h * 0.39;
+                let pitch = size * 8.9;
+                let shift = pitch * (elapsed % 3240) as f32 / 3240.;
+                let start = if bottom { shift - pitch } else { -shift };
+                let copies = (width / pitch).ceil() as usize + 2;
+                let ticker = div()
+                    .absolute()
+                    .left(px(start))
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .opacity(intensity)
+                    .children((0..copies).map(|_| {
+                        div()
+                            .w(px(pitch))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(size * 0.24))
+                            .text_color(ink)
+                            .whitespace_nowrap()
+                            .child(
+                                div()
+                                    .hud_type(HudType::Verdict)
+                                    .text_size(px(size))
+                                    .line_height(px(size * 1.1))
+                                    .child("EMERGENCY"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .hud_type(HudType::EnBold)
+                                    .text_size(px(size * 0.30))
+                                    .line_height(px(size * 0.35))
+                                    .child("CONDITION:RED")
+                                    .child("CODE:102"),
+                            )
+                    }));
+                band = band.child(
+                    div()
+                        .w_full()
+                        .flex_1()
+                        .relative()
+                        .overflow_hidden()
+                        .border_t_2()
+                        .border_b_2()
+                        .border_color(red)
+                        .child(ticker),
+                );
+            }
+            band
+        };
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .child(div().absolute().inset_0().child(Self::layer(
+                true,
+                edge_glow_opacity(elapsed, false),
+                mini,
+            )))
+            .child(rail(false))
+            .child(rail(true))
+    }
+
     pub fn layer(red: bool, opacity: f32, preview: bool) -> impl IntoElement {
         let t = HudTheme::normal();
         let (edge, glow_from, depth) = if red {

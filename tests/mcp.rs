@@ -102,7 +102,7 @@ fn cli_list(home: &TempDir) -> Value {
 }
 
 #[test]
-fn tools_are_exactly_the_eight_and_have_no_approve() {
+fn tools_include_alert_control_and_have_no_approve() {
     let h = tempfile::tempdir().unwrap();
     let mut m = Mcp::start(&h);
     let r = m.request("tools/list", json!({}));
@@ -111,6 +111,7 @@ fn tools_are_exactly_the_eight_and_have_no_approve() {
     let want: BTreeSet<&str> = [
         "timer_add",
         "timer_list",
+        "timer_notify",
         "timer_show",
         "timer_remove",
         "timer_pause",
@@ -275,4 +276,79 @@ fn stdin_eof_exits_cleanly() {
         .unwrap();
     assert_eq!(code, Some(0), "stderr: {err}");
     assert!(!err.contains("panic"), "{err}");
+}
+
+#[test]
+fn alert_control_shared_with_cli_cannot_change_commands() {
+    let h = tempfile::tempdir().unwrap();
+    let mut m = Mcp::start(&h);
+    let tools = m.request("tools/list", json!({}));
+    for name in ["timer_add", "timer_notify"] {
+        let t = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == name)
+            .unwrap();
+        let props = keys(&t["inputSchema"]["properties"]);
+        for field in ["message", "tone", "sound", "screen", "volume", "methods"] {
+            assert!(props.contains(field), "{name}.{field}");
+        }
+        assert!(t["inputSchema"].to_string().contains("code102"));
+    }
+    let (err, t) = m.call(
+        "timer_add",
+        json!({
+            "title": "알람", "at": "09:00", "tone": "code102", "sound": false,
+            "volume": "low", "cmd": "echo pending", "message": "오전 회의"
+        }),
+    );
+    assert_eq!(t["message"], "오전 회의");
+    assert!(!err, "{t}");
+    assert_eq!(t["notify"]["effectiveScreen"], "red");
+    assert_eq!(t["notify"]["sound"], false);
+    assert_eq!(t["phase"], "pending");
+    assert_eq!(cli_list(&h)[0], t);
+    let (err, updated) = m.call(
+        "timer_notify",
+        json!({"id":"t1","tone":"siren","screen":"popup","volume":"high","message":"준비 완료"}),
+    );
+    assert!(!err, "{updated}");
+    assert_eq!(updated["message"], "준비 완료");
+    assert_eq!(updated["notify"]["tone"], "siren");
+    assert_eq!(updated["notify"]["sound"], false);
+    assert_eq!(updated["notify"]["effectiveScreen"], "popup");
+    assert_eq!(updated["notify"]["volume"], "high");
+    assert_eq!(updated["command"], t["command"]);
+    assert_eq!(updated["approved"], false);
+    assert_eq!(updated["phase"], "pending");
+    for args in [
+        json!({"id":"t1","message":"A".repeat(201)}),
+        json!({"id":"t1","reset":true,"sound":true}),
+        json!({"id":"t1","screen":"red","methods":["os_toast"]}),
+    ] {
+        let (err, e) = m.call("timer_notify", args);
+        assert!(err);
+        assert_eq!(e["error"]["kind"], "input");
+    }
+    for args in [
+        json!({"id":"t1","tone":"ding","cmd":"echo changed","approved":true}),
+        json!({"id":"t1","tone":"other"}),
+    ] {
+        let r = m.request(
+            "tools/call",
+            json!({"name":"timer_notify","arguments":args}),
+        );
+        assert!(
+            r["error"].is_object() || r["result"]["isError"] == true,
+            "{r}"
+        );
+    }
+    assert_eq!(m.call("timer_show", json!({"id":"t1"})).1, updated);
+    let (err, reset) = m.call("timer_notify", json!({"id":"t1","reset":true}));
+    assert!(!err, "{reset}");
+    assert_eq!(reset["notify"]["custom"], false);
+    assert_eq!(reset["phase"], "pending");
+    assert_eq!(reset["message"], "준비 완료");
+    assert_eq!(cli_list(&h)[0], reset);
 }
