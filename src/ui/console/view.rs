@@ -3592,9 +3592,11 @@ impl Render for ConsoleView {
                     cx,
                     |v, w, cx| v.open_modal(Modal::Stop, w, cx),
                 );
+                // 위험 버튼은 하위 화면의 `← 관제로`(맨 오른쪽)와 겹치지 않게 맨 왼쪽에 둔다:
+                // 저장 뒤 자동 복귀 직후의 클릭이 서버 중지로 가는 일을 막는다.
                 (
                     None,
-                    vec![add, agent, link, stop],
+                    vec![stop, add, agent, link],
                     self.console(window, cx).into_any_element(),
                 )
             }
