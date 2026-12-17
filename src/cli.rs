@@ -3,6 +3,7 @@
 //!
 //! exit code: 0 성공 · 1 사용자 입력 오류 · 2 상태 때문에 거부 · 3 내부 오류.
 
+use crate::mode::Mode;
 use crate::settings::{
     self, AlertScreen, AlertStyle, AlertTone, KindNotify, NotifyMethod, NotifyOverride, Settings,
     Volume,
@@ -12,6 +13,7 @@ use jiff::civil::Time;
 use jiff::{Timestamp, Zoned};
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 
 use crate::model::{Event, Outcome, PauseReason, Phase};
 use crate::runner::{self, FireResult};
@@ -86,6 +88,16 @@ pub enum Cmd {
     },
     /// stdio MCP 서버(하네스가 spawn). 승인·명령 편집 도구는 없다.
     Mcp,
+    /// 서버 관리 CLI(`seal-timer server --help`). 작동 모드가 server인 앱의 관리 채널로만 동작한다.
+    #[command(disable_help_flag = true, disable_version_flag = true)]
+    Server {
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "ARGS"
+        )]
+        args: Vec<OsString>,
+    },
     /// 로그인 자동 시작 등록(Windows: HKCU Run, macOS: LaunchAgent). 사용자가 직접 실행할 때만 바뀐다.
     Autostart {
         #[command(subcommand)]
@@ -145,7 +157,7 @@ pub struct AlertArgs {
     /// 경보에 표시할 메시지 (한 줄, 최대 200자). 빈 문자열로 삭제.
     #[arg(long)]
     pub message: Option<String>,
-    /// 알림음. code102는 최대 경보. 화면을 생략하면 자동으로 연결.
+    /// 알림음. ding은 띵, standard는 기본음, code102는 최대 경보 사이렌. 화면을 생략하면 자동으로 연결.
     #[arg(long, value_enum)]
     pub tone: Option<AlertTone>,
     /// 앱 알림음 크기.
@@ -246,6 +258,11 @@ fn input(m: impl Into<String>) -> CliError {
 
 /// 서브커맨드 실행. 반환값이 프로세스 exit code다.
 pub fn run(cmd: Cmd) -> i32 {
+    // 서버 관리 CLI는 저장소를 열지 않는다(모드가 server가 아니면 아무것도 만들지 않는다).
+    let cmd = match cmd {
+        Cmd::Server { args } => return server(args),
+        other => other,
+    };
     match dispatch(cmd) {
         Ok(()) => 0,
         Err(e) => {
@@ -254,6 +271,20 @@ pub fn run(cmd: Cmd) -> i32 {
             e.code()
         }
     }
+}
+
+/// `seal-timer server <인자…>`: 서버 관리 CLI(`network::admin`)에 위임한다. 출력·종료 코드는 그쪽 계약이고,
+/// 적용 모드(`settings::effective_mode`)가 server일 때만 관리 채널에 연결한다.
+fn server(args: Vec<OsString>) -> i32 {
+    let home = match crate::home() {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("{e}");
+            return 3;
+        }
+    };
+    let (mode, _) = settings::effective_mode(&home, &settings::load(&home));
+    crate::network::admin::cli(&home.join("server"), args, mode == Mode::Server)
 }
 
 fn dispatch(cmd: Cmd) -> Res {
@@ -361,7 +392,9 @@ fn dispatch(cmd: Cmd) -> Res {
                 }
             }
         }
-        Cmd::Mcp | Cmd::GenGif | Cmd::Autostart { .. } => unreachable!("위에서 처리"),
+        Cmd::Mcp | Cmd::GenGif | Cmd::Autostart { .. } | Cmd::Server { .. } => {
+            unreachable!("위에서 처리")
+        }
     }
     Ok(())
 }
@@ -532,8 +565,12 @@ pub fn svc_resume(store: &Store, id: &str, now: &Zoned) -> Res<Timer> {
 }
 
 /// 지금 실행. 명령 타이머는 최대 타임아웃(600초)까지 돌려주지 않는다.
+/// 로컬 PIN 타이머는 상태 거부(exit 2): 확인창 없이 회차를 소비하지 않는다.
 pub fn svc_fire(store: &Store, id: &str) -> Res<Fired> {
     find(store, id)?;
+    if crate::local_pin::guarded(store, id)? {
+        return Err(CliError::State(crate::local_pin::ERR_FIRE.into()));
+    }
     match runner::fire(store, id)? {
         FireResult::Ran(e) => Ok(Fired::Ran(e)),
         FireResult::Notified => Ok(Fired::Notified),
@@ -848,7 +885,11 @@ fn view<'a>(id: &'a str, t: &'a Timer, now: &Zoned, cfg: &Settings) -> TimerView
         command: t.command.as_ref(),
         approved: t.state.approved.is_some(),
         approved_at: t.approved_at,
-        next_due: if live { next_due(t, now) } else { None },
+        next_due: if live && !t.pin_held() {
+            next_due(t, now)
+        } else {
+            None
+        },
         last_outcome: t.state.last,
         created_at: t.created_at,
         message: t.notify.message.as_deref(),
@@ -925,7 +966,9 @@ fn line(id: &str, t: &Timer, now: &Zoned, cfg: &Settings) -> String {
     let alert = row.notify;
     let next = next_due.map_or(String::new(), |n| format!("  다음 {}", local(n, now)));
     // F14: 단발은 한 번 발화하면 활성인 채로 다음 회차가 없다. 사람에게는 "완료"로 보인다.
-    let phase = if t.state.phase == Phase::Active && next_due.is_none() {
+    let phase = if t.state.phase == Phase::Active && t.pin_held() {
+        "PIN 추가 필요".into()
+    } else if t.state.phase == Phase::Active && next_due.is_none() {
         "완료".into()
     } else {
         phase_ko(&t.state.phase)

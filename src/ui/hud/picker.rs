@@ -13,21 +13,11 @@ use seal_timer::cli::{parse_at, parse_duration};
 pub const DURATION_PRESETS: [u64; 6] = [60, 300, 600, 900, 1800, 3600];
 
 /// 카운트다운·반복 시간 피커 드래프트(시 0–23, 분 0–59, 초 0–59).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DurationDraft {
     pub hours: u8,
     pub mins: u8,
     pub secs: u8,
-}
-
-impl Default for DurationDraft {
-    fn default() -> Self {
-        Self {
-            hours: 0,
-            mins: 10,
-            secs: 0,
-        }
-    }
 }
 
 impl DurationDraft {
@@ -76,11 +66,7 @@ impl DurationDraft {
             || s.eq_ignore_ascii_case("0m")
             || s.eq_ignore_ascii_case("0h")
         {
-            return Some(Self {
-                hours: 0,
-                mins: 0,
-                secs: 0,
-            });
+            return Some(Self::default());
         }
         let secs = parse_duration(s).ok()?;
         Some(Self::from_secs(secs))
@@ -318,6 +304,16 @@ mod tests {
         assert!(!m.is_pm());
         assert_eq!(m.display_hour(), 12);
         assert_eq!(m.hour_wheel(), (11, 12, 1));
+    }
+
+    #[test]
+    fn new_duration_starts_at_zero_until_a_time_is_selected() {
+        let mut p = PickerSession::default();
+        p.open_with("", false);
+        assert_eq!(p.duration.total_secs(), 0);
+        assert_eq!(p.commit(false), None);
+        p.duration.step_mins(1);
+        assert_eq!(p.commit(false).as_deref(), Some("1m"));
     }
 
     #[test]

@@ -8,6 +8,10 @@
 //!   `save`하면 읽을 수 없던 원본을 `settings.json.bad-<unix ms>`로 옮긴 뒤 쓴다(데이터 손실 없음).
 //! - 저장은 `timers.json`과 같은 임시 파일 → fsync → rename(`store::write_atomic`). 쓰는 쪽은 단일
 //!   인스턴스 GUI 하나라 store 락은 쓰지 않는다.
+//! - 작동 모드(`mode`, D1)는 파일에 명시된 값만 `Settings::mode`에 담는다(없으면 `None`, 저장하지 않음).
+//!   실제로 적용할 모드는 `effective_mode`가 정한다: 명시 값이 항상 이기고, 없으면 데이터 폴더의 파일로
+//!   추론한다(추론은 아무것도 쓰지 않는다). 알 수 없는 모드 값은 다른 파싱 실패와 같이 처리한다
+//!   (기본값 + `Loaded::error`, 모드 `local`, 파일 그대로).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -18,6 +22,7 @@ use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::mode::Mode;
 use crate::schedule::{Schedule, ScheduleKind};
 use crate::store::{Result, Timer, write_atomic};
 
@@ -91,9 +96,8 @@ pub enum AlertTone {
     Ding,
     #[default]
     Standard,
-    Siren,
-    #[value(name = "code102")]
-    #[serde(rename = "code102")]
+    #[value(name = "code102", alias = "siren")]
+    #[serde(rename = "code102", alias = "siren")]
     Code102,
 }
 
@@ -159,7 +163,7 @@ impl AlertStyle {
         match (self.screen, self.tone) {
             (AlertScreen::Auto, AlertTone::Ding) => AlertScreen::Popup,
             (AlertScreen::Auto, AlertTone::Standard) => AlertScreen::Channels,
-            (AlertScreen::Auto, AlertTone::Siren | AlertTone::Code102) => AlertScreen::Red,
+            (AlertScreen::Auto, AlertTone::Code102) => AlertScreen::Red,
             (screen, _) => screen,
         }
     }
@@ -285,6 +289,9 @@ pub struct Settings {
     /// GUI만 읽는다. 끄더라도 메인 창 목록의 수동 승인은 그대로다(승인 게이트 자체는 바뀌지 않음).
     #[serde(default = "default_true", alias = "auto_approval_popup")]
     pub auto_approval_popup: bool,
+    /// 파일에 명시된 작동 모드. 적용할 모드는 `effective_mode`로 구한다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Mode>,
     /// 알 수 없는 최상위 필드(보존).
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -298,6 +305,7 @@ impl Default for Settings {
             reuse_finished: true,
             notify: KindDefaults::default(),
             auto_approval_popup: true,
+            mode: None,
             extra: Map::new(),
         }
     }
@@ -324,6 +332,30 @@ pub struct Loaded {
 
 pub fn path(dir: &Path) -> PathBuf {
     dir.join(FILE_NAME)
+}
+
+/// 적용할 작동 모드와 경고. 명시된 값이 항상 이긴다. 설정을 읽지 못했으면 `local`(오류는
+/// `Loaded::error`가 이미 전한다). 값이 없으면 `managed.sqlite` → `client`, `server/server.sqlite` →
+/// `server`, 둘 다 있으면 `local` + 경고(자동으로 고르지 않는다), 없으면 `local`.
+pub fn effective_mode(dir: &Path, loaded: &Loaded) -> (Mode, Option<String>) {
+    if loaded.error.is_some() {
+        return (Mode::Local, None);
+    }
+    if let Some(m) = loaded.settings.mode {
+        return (m, None);
+    }
+    match (
+        dir.join("managed.sqlite").is_file(),
+        dir.join("server").join("server.sqlite").is_file(),
+    ) {
+        (true, true) => (
+            Mode::Local,
+            Some("클라이언트와 서버 데이터가 모두 있어 모드를 정할 수 없음: local로 시작함(설정에서 선택)".into()),
+        ),
+        (true, false) => (Mode::Client, None),
+        (false, true) => (Mode::Server, None),
+        (false, false) => (Mode::Local, None),
+    }
 }
 
 fn read(dir: &Path) -> std::result::Result<Option<Settings>, String> {

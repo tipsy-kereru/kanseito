@@ -15,6 +15,7 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
 use jiff::{Timestamp, Zoned};
+use seal_timer::mode::{self, Mode, SwitchError, Verdict};
 use seal_timer::schedule::ScheduleKind;
 use seal_timer::scheduler::Notice;
 use seal_timer::settings::{
@@ -175,6 +176,8 @@ pub struct FormSubmitOutcome {
     pub id: String,
     /// 명령 타이머에서 알림 설정만 바꿔 승인이 유지됐는지(UC-21).
     pub notify_only_kept_approval: bool,
+    /// 로컬 PIN을 고른 새 타이머: 아직 저장하지 않았다. PIN 설정 모달이 PIN과 함께 등록한다(`id`는 빈 값).
+    pub pin_draft: Option<seal_timer::local_pin::Draft>,
 }
 
 /// UC-04 + UC-21 + F9/F11 편집 저장 계획(순수 함수 출력).
@@ -274,7 +277,7 @@ fn when_placeholder(kind: Kind) -> &'static str {
     if kind == Kind::Alarm {
         tr::alarm_hint()
     } else {
-        tr::duration_example()
+        tr::duration_placeholder()
     }
 }
 
@@ -313,6 +316,9 @@ pub struct HudFormView {
     picker_apply_focus: FocusHandle,
     day_focus: [FocusHandle; 7],
     notify_mode_focus: [FocusHandle; 2],
+    /// 새 알림 전용 타이머의 로컬 PIN 확인(계획 §2).
+    local_pin: bool,
+    pin_mode_focus: [FocusHandle; 2],
     alert_editor: AlertEditor,
     cancel_focus: FocusHandle,
     save_focus: FocusHandle,
@@ -392,6 +398,7 @@ impl HudFormView {
         let picker_apply_focus = cx.focus_handle().tab_stop(true);
         let day_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let notify_mode_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        let pin_mode_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
 
         let cancel_focus = cx.focus_handle().tab_stop(true);
         let save_focus = cx.focus_handle().tab_stop(true);
@@ -429,6 +436,8 @@ impl HudFormView {
             picker_apply_focus,
             day_focus,
             notify_mode_focus,
+            local_pin: false,
+            pin_mode_focus,
             alert_editor: AlertEditor::new(cx),
             cancel_focus,
             save_focus,
@@ -582,9 +591,14 @@ impl HudFormView {
         if self.notify_custom {
             self.alert_editor.focus_order(self.notify.alert, &mut out);
         }
-        out.push(self.command.read(cx).focus_handle(cx));
-        out.push(self.cwd.read(cx).focus_handle(cx));
-        out.push(self.timeout.read(cx).focus_handle(cx));
+        if self.edit.is_none() {
+            out.extend(self.pin_mode_focus.iter().cloned());
+        }
+        if !self.local_pin {
+            out.push(self.command.read(cx).focus_handle(cx));
+            out.push(self.cwd.read(cx).focus_handle(cx));
+            out.push(self.timeout.read(cx).focus_handle(cx));
+        }
         out.push(self.cancel_focus.clone());
         out.push(self.save_focus.clone());
         out
@@ -622,6 +636,7 @@ impl HudFormView {
                         .map(|saved| FormSubmitOutcome {
                             id: id.clone(),
                             notify_only_kept_approval: notify_only_kept_approval(&saved),
+                            pin_draft: None,
                         })
                         .map_err(FormError::store),
                     EditPlan::CommandAndNotify { spec, notify } => {
@@ -632,6 +647,7 @@ impl HudFormView {
                         Ok(FormSubmitOutcome {
                             id: id.clone(),
                             notify_only_kept_approval: false,
+                            pin_draft: None,
                         })
                     }
                 })
@@ -641,22 +657,49 @@ impl HudFormView {
                     .filter(|d| self.days[usize::from(*d) - 1])
                     .collect();
                 let (title, when) = (v(&self.title, cx), v(&self.when, cx));
+                // 로컬 PIN은 알림 전용: 명령 칸은 무시하지 않고 비어 있어야 한다.
+                let pin = self.local_pin;
                 model::build_add(&model::AddInput {
                     title: &title,
                     kind: self.kind,
                     when: &when,
                     days,
-                    command: &command,
-                    cwd: &cwd,
-                    timeout: &timeout,
+                    command: if pin { "" } else { &command },
+                    cwd: if pin { "" } else { &cwd },
+                    timeout: if pin { "" } else { &timeout },
                 })
                 .and_then(|(title, sched, spec)| {
+                    if pin {
+                        if !command.trim().is_empty() {
+                            // 명령 칸은 숨겨져 있으니 포커스를 옮기지 않는 일반 오류로 알린다.
+                            return Err(FormError(
+                                FormErrorField::General,
+                                tr::pin_no_command().into(),
+                            ));
+                        }
+                        if !seal_timer::local_pin::eligible(&sched, false) {
+                            return Err(FormError(
+                                FormErrorField::When,
+                                tr::pin_err_ineligible().into(),
+                            ));
+                        }
+                        return Ok(FormSubmitOutcome {
+                            id: String::new(),
+                            notify_only_kept_approval: false,
+                            pin_draft: Some(seal_timer::local_pin::Draft {
+                                title,
+                                schedule: sched,
+                                notify: ov,
+                            }),
+                        });
+                    }
                     let id = store
                         .add_with_notify(&title, sched, spec, ov, now)
                         .map_err(FormError::store)?;
                     Ok(FormSubmitOutcome {
                         id,
                         notify_only_kept_approval: false,
+                        pin_draft: None,
                     })
                 })
             }
@@ -1039,6 +1082,60 @@ impl Render for HudFormView {
             );
         }
         body = body.child(form_field_row(tr::notify(), "NOTIFY", true, notify_box, &t));
+
+        // 확인 방식: 새 타이머만. 로컬 PIN이면 명령 칸을 숨긴다(알림 전용).
+        if self.edit.is_none() {
+            let pin_box = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(dim::S2))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(dim::S2))
+                        .child(
+                            HudOption::new("form-pin-off", tr::pin_plain())
+                                .compact()
+                                .on(!self.local_pin)
+                                .theme(t)
+                                .track_focus(&self.pin_mode_focus[0])
+                                .accessibility_id("form-pin-off")
+                                .on_click(cx.listener(|f, _, _, cx| {
+                                    f.local_pin = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            HudOption::new("form-pin-on", tr::pin_toggle())
+                                .compact()
+                                .on(self.local_pin)
+                                .theme(t)
+                                .track_focus(&self.pin_mode_focus[1])
+                                .accessibility_id("form-pin-on")
+                                .on_click(cx.listener(|f, _, _, cx| {
+                                    f.local_pin = true;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_color(t.ink_soft)
+                        .hud_type(HudType::Note)
+                        .child(tr::pin_toggle_hint()),
+                );
+            body = body.child(form_field_row(tr::pin_check(), "CHECK", true, pin_box, &t));
+        }
+        if self.local_pin {
+            if err_target == Some(FormErrorField::General)
+                && let Some(msg) = err_str
+            {
+                body = body.child(error_caption(msg, &t));
+            }
+            return body;
+        }
 
         // 명령
         let cmd_bad = err_target == Some(FormErrorField::Command);
@@ -1869,7 +1966,7 @@ fn alert_monitor(kn: &KindNotify, reduce: bool) -> Div {
 struct AlertEditor {
     sound: FocusHandle,
     preview: FocusHandle,
-    choices: [FocusHandle; 11],
+    choices: [FocusHandle; 10],
     methods: [FocusHandle; 4],
     preview_serial: Rc<std::cell::Cell<usize>>,
 }
@@ -1955,7 +2052,6 @@ impl AlertEditor {
                             .aria_label(tr::preview_sound(match style.tone {
                                 AlertTone::Ding => tr::ding(),
                                 AlertTone::Standard => tr::standard_tone(),
-                                AlertTone::Siren => tr::siren(),
                                 AlertTone::Code102 => tr::max_alert(),
                             }))
                             .on_click(cx.listener(move |_, _, _, cx| {
@@ -1995,7 +2091,6 @@ impl AlertEditor {
         let options = [
             ("ding", tr::ding(), tone(AlertTone::Ding)),
             ("standard", tr::standard_tone(), tone(AlertTone::Standard)),
-            ("siren", tr::siren(), tone(AlertTone::Siren)),
             ("code102", tr::max_alert(), tone(AlertTone::Code102)),
             ("low", tr::volume_low(), volume(Volume::Low)),
             ("normal", tr::volume_normal(), volume(Volume::Normal)),
@@ -2010,15 +2105,15 @@ impl AlertEditor {
             ),
         ];
         for (label, range) in [
-            (tr::tone_label(), 0..4),
-            (tr::volume_label(), 4..7),
-            (tr::screen_label(), 7..11),
+            (tr::tone_label(), 0..3),
+            (tr::volume_label(), 3..6),
+            (tr::screen_label(), 6..10),
         ] {
             let choices = range.map(|idx| {
                 let (key, name, next) = options[idx];
                 let ink = if key == "code102" {
                     t.amber
-                } else if key == "red" || key == "siren" {
+                } else if key == "red" {
                     t.danger
                 } else {
                     t.done
@@ -2101,9 +2196,7 @@ impl AlertEditor {
             AlertScreen::Red if cue == SoundCue::Code102 && kn.sound => tr::code102_hold(),
             AlertScreen::Red if cue == SoundCue::Code102 => tr::code102_silent(),
             AlertScreen::Popup if cue == SoundCue::Code102 && kn.sound => tr::code102_once(),
-            AlertScreen::Red if cue == SoundCue::Siren && kn.sound => tr::siren_until_close(),
             AlertScreen::Red => tr::alert_until_close(),
-            AlertScreen::Popup if cue == SoundCue::Siren && kn.sound => tr::siren_once(),
             AlertScreen::Popup => tr::popup_once(),
             _ if kn.methods.is_empty() && !kn.sound => tr::notify_off(),
             _ => return panel,
@@ -2132,6 +2225,31 @@ pub struct SettingsDialogView {
     last_preview: Option<(SoundCue, usize)>,
     cancel_focus: FocusHandle,
     save_focus: FocusHandle,
+    // 작동 모드(NET-02). 판정은 `mode::verdict`/`mode::switch`가 하고 이 화면은 보여 주기만 한다.
+    home: PathBuf,
+    mode_state: Result<mode::State, String>,
+    mode_pick: Mode,
+    /// 서버 이탈 확인 단계가 열려 있다.
+    mode_confirm: bool,
+    mode_msg: Option<(bool, String)>,
+    mode_focus: [FocusHandle; 3],
+    mode_apply_focus: FocusHandle,
+    mode_confirm_focus: [FocusHandle; 2],
+}
+
+const MODES: [(Mode, &str); 3] = [
+    (Mode::Local, "local"),
+    (Mode::Client, "client"),
+    (Mode::Server, "server"),
+];
+
+/// 선택한 모드 카드 아래에 보여 줄 안내(거부 사유 또는 서버 이탈 확인 안내). 적용할 수 있으면 없다.
+fn mode_reason(v: Verdict, s: &mode::State) -> Option<String> {
+    match v {
+        Verdict::Current | Verdict::Allowed => None,
+        Verdict::ConfirmServerStop => Some(tr::mode_needs_confirm().into()),
+        Verdict::Rejected(r) => Some(tr::mode_reject(r, s.pending)),
+    }
 }
 
 fn notify_methods() -> [(NotifyMethod, &'static str, &'static str); 4] {
@@ -2147,9 +2265,12 @@ impl SettingsDialogView {
     pub fn new(
         current: Settings,
         load_error: Option<String>,
+        home: &std::path::Path,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mode_state = mode::current(home);
+        let mode_pick = mode_state.as_ref().map_or(Mode::Local, |s| s.mode);
         let close_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let reuse_focus = cx.focus_handle().tab_stop(true);
         let auto_approval_focus = cx.focus_handle().tab_stop(true);
@@ -2175,6 +2296,14 @@ impl SettingsDialogView {
             last_preview: None,
             cancel_focus,
             save_focus,
+            home: home.to_path_buf(),
+            mode_state,
+            mode_pick,
+            mode_confirm: false,
+            mode_msg: None,
+            mode_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            mode_apply_focus: cx.focus_handle().tab_stop(true),
+            mode_confirm_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
         }
     }
 
@@ -2196,13 +2325,292 @@ impl SettingsDialogView {
         out.extend(self.close_focus.iter().cloned());
         out.push(self.reuse_focus.clone());
         out.push(self.auto_approval_focus.clone());
+        if self.mode_state.is_ok() {
+            out.extend(self.mode_focus.iter().cloned());
+            if self.mode_confirm {
+                out.extend(self.mode_confirm_focus.iter().cloned());
+            } else if self.mode_apply_enabled() {
+                out.push(self.mode_apply_focus.clone());
+            }
+        }
         out.push(self.cancel_focus.clone());
         out.push(self.save_focus.clone());
         out
     }
 
+    /// 작동 모드 영역: 켜진 모드·저장된 모드, 카드 3개, 거부 사유, 적용(서버 이탈은 확인 단계).
+    fn mode_section(&self, t: &HudTheme, cx: &Context<Self>) -> Div {
+        let t = *t;
+        let mut sec = div().w_full().flex().flex_col().gap(px(dim::S2)).child(
+            div()
+                .flex()
+                .items_baseline()
+                .gap(px(dim::S2))
+                .child(
+                    div()
+                        .text_color(t.ink)
+                        .hud_type(HudType::Sub)
+                        .child(tr::mode_title()),
+                )
+                .children(tr::secondary(|| {
+                    div()
+                        .text_color(t.ink_soft)
+                        .hud_type(HudType::EnMicro)
+                        .child("OPERATING MODE")
+                })),
+        );
+        let state = match &self.mode_state {
+            Ok(s) => *s,
+            Err(e) => return sec.child(error_caption(&tr::mode_load_failed(e), &t)),
+        };
+        let active = cx.global::<crate::ui::runtime::Runtime>().active();
+        let verdict = mode::verdict(&state, self.mode_pick);
+        sec = sec.child(
+            div()
+                .text_color(t.ink)
+                .hud_type(HudType::Ui)
+                .child(tr::mode_status(
+                    tr::mode_name(active),
+                    tr::mode_name(state.mode),
+                )),
+        );
+        if active != state.mode {
+            sec = sec.child(
+                div()
+                    .text_color(t.amber)
+                    .hud_type(HudType::Note)
+                    .child(tr::mode_restart()),
+            );
+        }
+        let cards = MODES.into_iter().enumerate().map(|(i, (m, slug))| {
+            let rejected = matches!(mode::verdict(&state, m), Verdict::Rejected(_));
+            let picked = self.mode_pick == m;
+            let name = tr::mode_name(m);
+            let tags = div()
+                .flex()
+                .items_baseline()
+                .gap(px(dim::S2))
+                .children(tr::secondary(|| {
+                    div()
+                        .text_color(t.ink_soft)
+                        .hud_type(HudType::EnMicro)
+                        .child(tr::mode_caption(m))
+                }))
+                .when(active == m, |d| {
+                    d.child(
+                        div()
+                            .text_color(t.done)
+                            .hud_type(HudType::Note)
+                            .child(tr::mode_tag_active()),
+                    )
+                })
+                .when(state.mode == m, |d| {
+                    d.child(
+                        div()
+                            .text_color(t.ink)
+                            .hud_type(HudType::Note)
+                            .child(tr::mode_tag_saved()),
+                    )
+                });
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(dim::S1))
+                .px(px(dim::S3))
+                .py(px(dim::S2))
+                .border_1()
+                .border_color(if picked { t.ink } else { t.line_sub })
+                .rounded(px(dim::RADIUS))
+                .when(rejected, |d| d.opacity(opacity::DISABLED))
+                .child(
+                    HudOption::new(("settings-mode", i), name)
+                        .language(tr::lang())
+                        .on(picked)
+                        .theme(t)
+                        .track_focus(&self.mode_focus[i])
+                        .accessibility_id(format!("settings-mode-{slug}"))
+                        .aria_label(format!("{name} — {}", tr::mode_desc(m)))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.mode_pick = m;
+                            v.mode_confirm = false;
+                            v.mode_msg = None;
+                            cx.notify();
+                        })),
+                )
+                .child(tags)
+                .child(
+                    div()
+                        .text_color(t.ink_soft)
+                        .hud_type(HudType::Note)
+                        .child(tr::mode_desc(m)),
+                )
+        });
+        sec = sec.child(div().w_full().flex().gap(px(dim::S2)).children(cards));
+        let note = match &self.mode_msg {
+            Some((ok, text)) => Some((text.clone(), if *ok { t.done } else { t.danger })),
+            None => mode_reason(verdict, &state).map(|text| {
+                let c = if matches!(verdict, Verdict::Rejected(_)) {
+                    t.danger
+                } else {
+                    t.ink_soft
+                };
+                (text, c)
+            }),
+        };
+        if let Some((text, color)) = note {
+            sec = sec.child(
+                div()
+                    .id("settings-mode-note")
+                    .role(Role::Status)
+                    .aria_label(text.clone())
+                    .text_color(color)
+                    .hud_type(HudType::Note)
+                    .child(text),
+            );
+        }
+        if self.mode_confirm {
+            sec.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_stretch()
+                    .gap(px(dim::S3))
+                    .py(px(10.))
+                    .pl(px(10.))
+                    .pr(px(dim::S3))
+                    .border_2()
+                    .border_color(t.danger)
+                    .rounded(px(dim::RADIUS))
+                    .child(hazard(7.0, 14.0, t.danger).w(px(22.)).flex_none())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(dim::S2))
+                            .child(
+                                div()
+                                    .text_color(t.ink)
+                                    .hud_type(HudType::Sub)
+                                    .child(tr::server_stop_q()),
+                            )
+                            .child(
+                                div()
+                                    .text_color(t.ink_soft)
+                                    .hud_type(HudType::Note)
+                                    .child(tr::server_stop_warn(tr::mode_name(self.mode_pick))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(dim::S2))
+                                    .child(
+                                        HudButton::new(
+                                            "settings-mode-confirm-cancel",
+                                            tr::cancel(),
+                                            "CANCEL",
+                                        )
+                                        .small()
+                                        .theme(t)
+                                        .track_focus(&self.mode_confirm_focus[0])
+                                        .accessibility_id("settings-mode-confirm-cancel")
+                                        .on_click(
+                                            cx.listener(|v, _, _, cx| {
+                                                v.mode_confirm = false;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        HudButton::new(
+                                            "settings-mode-confirm",
+                                            tr::server_stop_confirm(),
+                                            "CONFIRM",
+                                        )
+                                        .small()
+                                        .danger()
+                                        .click_only()
+                                        .theme(t)
+                                        .track_focus(&self.mode_confirm_focus[1])
+                                        .accessibility_id("settings-mode-confirm")
+                                        .on_click(
+                                            cx.listener(|v, _, _, cx| {
+                                                v.mode_switch(true, cx);
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    ),
+            )
+        } else {
+            sec.child(
+                div().flex().child(
+                    HudButton::new("settings-mode-apply", tr::mode_apply(), "APPLY")
+                        .small()
+                        .go()
+                        .disabled(!self.mode_apply_enabled())
+                        .theme(t)
+                        .track_focus(&self.mode_apply_focus)
+                        .accessibility_id("settings-mode-apply")
+                        .on_click(cx.listener(|v, _, w, cx| v.mode_apply(w, cx))),
+                ),
+            )
+        }
+    }
+
+    fn mode_verdict(&self) -> Option<Verdict> {
+        self.mode_state
+            .as_ref()
+            .ok()
+            .map(|s| mode::verdict(s, self.mode_pick))
+    }
+
+    fn mode_apply_enabled(&self) -> bool {
+        matches!(
+            self.mode_verdict(),
+            Some(Verdict::Allowed | Verdict::ConfirmServerStop)
+        )
+    }
+
+    /// 적용 버튼. 서버 이탈이면 먼저 확인 단계를 연다. 규칙·저장은 `mode::switch`만 거친다.
+    fn mode_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.mode_verdict() {
+            Some(Verdict::Allowed) => self.mode_switch(false, cx),
+            Some(Verdict::ConfirmServerStop) => {
+                self.mode_confirm = true;
+                self.mode_msg = None;
+                let f = self.mode_confirm_focus[0].clone();
+                window.on_next_frame(move |w, cx| f.focus(w, cx));
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn mode_switch(&mut self, server_stop_ack: bool, cx: &mut Context<Self>) {
+        self.mode_msg = Some(
+            match mode::switch(&self.home, self.mode_pick, server_stop_ack) {
+                Ok(m) => (true, tr::mode_applied(tr::mode_name(m))),
+                Err(SwitchError::Rejected(r, pending)) => (false, tr::mode_reject(r, pending)),
+                Err(SwitchError::Storage(e)) => (false, tr::mode_save_failed(e)),
+            },
+        );
+        self.mode_confirm = false;
+        self.mode_state = mode::current(&self.home);
+        cx.notify();
+    }
+
     /// `settings::save` 원자적 저장. 성공 시 저장된 `Settings`를 돌려준다.
     pub fn save(&mut self, dir: &std::path::Path, cx: &mut Context<Self>) -> Option<Settings> {
+        // 작동 모드는 `mode::switch`로만 바뀐다. 열어 둔 사이 바뀐 값을 이 저장이 되돌리지 않게 디스크 값을 따른다.
+        let on_disk = settings::load(dir);
+        if on_disk.error.is_none() {
+            self.draft.mode = on_disk.settings.mode;
+        }
         match settings::save(dir, &self.draft) {
             Ok(()) => {
                 self.save_error = None;
@@ -2615,6 +3023,7 @@ impl Render for SettingsDialogView {
                             .child(tr::popup_hint()),
                     ),
             )
+            .child(self.mode_section(&t, cx))
             .when_some(self.save_error.as_deref(), |d, err| {
                 d.child(error_caption(err, &t))
             })
@@ -3040,6 +3449,94 @@ pub fn render_clear_done_dialog(
     )
     .hazard(c.command_count > 0)
     .aria_label(tr::clear_confirm())
+    .actions(actions)
+    .theme(t)
+}
+
+// ───── 서버 모드 앱 종료 확인 대화상자 (종료하면 서버가 꺼져 기기가 오프라인이 된다) ─────
+
+pub struct QuitConfirmState {
+    pub cancel_focus: FocusHandle,
+    pub ok_focus: FocusHandle,
+}
+
+impl QuitConfirmState {
+    pub fn new(window: &mut Window, cx: &mut App) -> Self {
+        let cancel_focus = cx.focus_handle().tab_stop(true);
+        let ok_focus = cx.focus_handle().tab_stop(true);
+        // 첫 포커스는 중립 "취소"(N5-R1-03).
+        cancel_focus.focus(window, cx);
+        let cf = cancel_focus.clone();
+        window.on_next_frame(move |w, cx| cf.focus(w, cx));
+        QuitConfirmState {
+            cancel_focus,
+            ok_focus,
+        }
+    }
+
+    pub fn focus_order(&self) -> Vec<FocusHandle> {
+        vec![self.cancel_focus.clone(), self.ok_focus.clone()]
+    }
+}
+
+pub fn render_quit_dialog(
+    state: &QuitConfirmState,
+    on_cancel: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    on_confirm: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> HudDialogFrame {
+    let t = HudTheme::normal();
+    let body = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(dim::S3))
+        .child(
+            div()
+                .id("quit-server-warn")
+                .role(Role::Status)
+                .accessibility_id("quit-server-warn")
+                .aria_label(tr::quit_server_warn())
+                .text_color(t.ink)
+                .hud_type(HudType::Body)
+                .child(tr::quit_server_warn()),
+        )
+        .child(
+            div()
+                .text_color(t.ink_soft)
+                .hud_type(HudType::Note)
+                .child(tr::pointer_hint()),
+        );
+
+    let actions = vec![
+        HudButton::new("quit-server-cancel", tr::cancel(), "CANCEL")
+            .theme(t)
+            .track_focus(&state.cancel_focus)
+            .accessibility_id("quit-server-cancel")
+            .on_click(on_cancel)
+            .into_any_element(),
+        HudButton::new(
+            "quit-server-ok",
+            tr::quit_server_confirm(),
+            "STOP SERVER AND QUIT",
+        )
+        .danger()
+        .click_only()
+        .theme(t)
+        .track_focus(&state.ok_focus)
+        .accessibility_id("quit-server-ok")
+        .on_click(on_confirm)
+        .into_any_element(),
+    ];
+
+    HudDialogFrame::new(
+        "quit-server-dialog",
+        tr::quit_server_q(),
+        "QUIT APP · SERVER STOPS",
+        520.0,
+        body,
+    )
+    .hazard(true)
+    .aria_label(tr::quit_server_q())
     .actions(actions)
     .theme(t)
 }
@@ -4173,6 +4670,41 @@ impl Render for PopupView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mode_cards_show_a_pending_rejection_with_the_count_and_the_one_escape() {
+        use seal_timer::mode::State;
+        let client = |pending| State {
+            mode: Mode::Client,
+            pending,
+            ..Default::default()
+        };
+        let server = State {
+            mode: Mode::Server,
+            ..Default::default()
+        };
+        for (language, _, _) in tr::LANGUAGES {
+            tr::activate(language);
+            let busy = client(3);
+            let reason = mode_reason(mode::verdict(&busy, Mode::Local), &busy).unwrap();
+            assert!(reason.contains('3'), "{reason}");
+            let escape =
+                ["관리 연결 폐기", "接続を解除", "移除管理", "Decommission"][language as usize];
+            assert!(reason.contains(escape), "{reason}");
+            assert_eq!(
+                mode_reason(mode::verdict(&client(0), Mode::Server), &client(0)),
+                None
+            );
+            assert_eq!(mode_reason(mode::verdict(&busy, Mode::Client), &busy), None);
+            let confirm = mode_reason(mode::verdict(&server, Mode::Local), &server).unwrap();
+            assert_eq!(confirm, tr::mode_needs_confirm());
+            assert!(
+                tr::server_stop_warn(tr::mode_name(Mode::Local))
+                    .contains(tr::mode_name(Mode::Local))
+            );
+        }
+        tr::activate(tr::UiLang::Ko);
+    }
     use jiff::SignedDuration;
     use seal_timer::model::Phase;
     use seal_timer::schedule::Schedule;

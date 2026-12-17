@@ -315,7 +315,7 @@ fn alert_control_shared_with_cli_cannot_change_commands() {
     );
     assert!(!err, "{updated}");
     assert_eq!(updated["message"], "준비 완료");
-    assert_eq!(updated["notify"]["tone"], "siren");
+    assert_eq!(updated["notify"]["tone"], "code102");
     assert_eq!(updated["notify"]["sound"], false);
     assert_eq!(updated["notify"]["effectiveScreen"], "popup");
     assert_eq!(updated["notify"]["volume"], "high");

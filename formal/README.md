@@ -7,8 +7,10 @@
 | `SealTimer/Model.lean` | 상태·이벤트, `step`, 불변식 `Inv`와 그 판정 함수 `State.valid`, 로드 정규화 `State.normalize`, 도달 가능성 `Reachable` |
 | `SealTimer/Theorems.lean` | 정리 I1~I4, 크래시 복구·로드 검증 정리, 비공허성 `example` |
 | `SealTimer/Traces.lean` | 시나리오 생성과 JSON 직렬화 |
+| `SealTimer/Mode.lean` | 모드 전환 규칙(NET-02, D3): 모델 `modeStep`, 정리, 비공허성(mutant), `mode.json` 생성 |
 | `Main.lean` | `gen-traces` 실행 파일 |
 | `fixtures/traces.json` | 생성된 정답지(직접 수정 금지, 다시 생성) |
+| `fixtures/mode.json` | 모드 전환 정답지(NET-02). 같은 방식으로 생성 |
 
 ## 빌드와 생성
 
@@ -140,6 +142,39 @@ State = {"phase", "command", "approved", "running", "failures", "retryWait", "la
 - 깊이 k 이하 모든 이벤트 열을 그대로 쓰면 깊이 6에서 2 × 12⁶ ≈ 600만 trace로 5MB를 크게 넘는다. 대신 상태로 몫을 취한 전수 탐색을 쓴다. 초기 상태에서 너비 우선 탐색을 하되 처음 도달한 상태만 확장하고, 도달 가능한 상태마다 최단 경로 + 이벤트 하나로 trace 하나를 만든다. 결과(N12): 도달 가능 상태 254개 전부(`reuse`의 결과는 모두 이미 도달 가능한 상태라 수 불변, 탐색이 닫히는 깊이 = 최단 경로 최대 14), trace 254 × 13 = 3,302개, 이름 있는 시나리오 19개, 로드 검사 16개, 파일 3,903,825바이트(≤ 5MB).
 - 근거: `step`은 관찰 가능한 상태만의 함수다. Rust `transition()`이 같은 상태만의 순수 함수이고 모든 도달 가능 (상태, 이벤트) 쌍에서 일치하면, 이 알파벳 위의 어떤 길이의 이벤트 열에서도 모델과 일치한다. 따라서 깊이 제한보다 강한 덮음이다. 전제: Rust 상태에 비교되지 않는 숨은 필드가 전이에 영향을 주면 이 논증은 깨진다.
 - 이름 있는 시나리오: `success-path`, `notify-only`, `i1-fire-before-approval`, `i1-stale-approval-after-edit`, `i1-tampered-store-fire-refused`, `i2-concurrent-fire-skipped`, `i2-edit-during-run-blocks-restart`, `i2-fire-during-backoff-dropped`, `i3-backoff-then-paused`, `i3-success-resets-failures`, `i4-edit-from-every-phase`, `pause-during-run`, `crash-recover-running`, `crash-recover-orphan`, `spawn-failure`, `reuse-notify-only`, `reuse-command-needs-reapproval`, `reuse-refused-unless-active`, `reuse-keeps-orphan-run`.
+
+## 모드 전환 모델과 fixture (`SealTimer/Mode.lean`, `fixtures/mode.json`, schema 1)
+
+NET-02 계획 D3의 모드 전환 규칙이 원천이다. 타이머 상태 머신과는 별개이며 Rust는 `mode` 모듈의 순수 함수 하나로 구현하고 이 fixture와 대조한다.
+
+- 상태: `mode`(`"local"|"client"|"server"`), `pending`(미결 관리 의무 수, 모델에는 상한 없음), `abandoned`(비상 폐기된 의무가 있었다는 표시, 한 번 켜지면 꺼지지 않음, 확인으로 집계하지 않음), `serverStopAck`(서버 중지 확인).
+- 이벤트: `{"switch": 모드}`, `"arrive"`(관리 회차 표시, `client`만), `"confirm"`(pending −1, `client`만), `"ackServerStop"`(`server`만), `"abandon"`(`client`만, pending → 0, `abandoned` = true).
+- 전이 `step(state, event)` = `ok` + 다음 상태, 또는 `rejected` + 사유. 거부되면 상태는 그대로다. 규칙 순서(위에서부터 처음 맞는 것):
+  - `switch t`: `t == mode` → ok, 상태 변화 없음. `mode == client && pending != 0` → `pendingObligations`. `mode == server && !serverStopAck` → `serverStopUnconfirmed`. 그 외 → ok, `mode = t`, `serverStopAck = false`.
+  - `arrive`: `mode != client` → `notClient`, 아니면 ok(`pending + 1`). `confirm`: `mode != client` → `notClient`, `pending == 0` → `nothingPending`, 아니면 ok(`pending − 1`). `abandon`: 같은 거부 둘, 아니면 ok(`pending = 0`, `abandoned = true`). `ackServerStop`: `mode != server` → `notServer`, 아니면 ok(`serverStopAck = true`).
+- 실행 런타임 `runs(mode)` = (server, client): `server` → (true, false), `client` → (false, true), `local` → (false, false). 동시에 켜지는 조합은 없다.
+
+```text
+{
+  "schema": 1,
+  "cap": 2,                                         // 탐색용 pending 상한(규칙에는 상한 없음)
+  "modes": ["local", "client", "server"],
+  "runs": [{"mode", "server": Bool, "client": Bool}, ...],
+  "alphabet": [Event, ...],                         // 이벤트 7개
+  "rejects": [사유 코드, ...],                      // pendingObligations, serverStopUnconfirmed, notClient, notServer, nothingPending
+  "init": State,                                    // 첫 실행 상태 local, pending 0
+  "states": [State, ...],                           // init에서 pending <= cap 경로로 도달 가능한 12개(너비 우선 순서)
+  "transitions": [Transition, ...]                  // states × alphabet 전부(84개), states 순서 × alphabet 순서
+}
+State      = {"mode", "pending", "abandoned", "serverStopAck"}
+Event      = {"switch": 모드} | "arrive" | "confirm" | "ackServerStop" | "abandon"
+Transition = {"state", "event", "result": "ok", "next": State, "beyondCap": Bool}
+           | {"state", "event", "result": "rejected", "reject": 사유 코드}
+```
+
+재생: 각 `transitions` 항목에서 구현의 `apply(state, event)`가 `ok`이면 `next`와 같고, 거부이면 `reject` 코드와 같아야 한다. `beyondCap`은 `arrive`로 `pending`이 `cap`을 넘은 경우(`next.pending == cap + 1`)이며 `next`는 `states`에 없다(정상 전이). 파일은 한 줄이고 객체 키는 사전순이다.
+
+정리(`Mode.lean`, 모두 `sorry` 없음, 표준 공리만): I1 `i1_client_leave_rejected`·`i1_client_leave_iff`(client 이탈은 pending = 0일 때만)·`i1_abandon_unblocks`(abandon만 우회하며 `abandoned` 표시, `i1_abandoned_sticky`), I2 `i2_no_pending_outside_client`(도달 가능한 비-client 상태는 pending = 0), I3 `i3_never_both`·`i3_runs_exact`, I4 `i4_rejected_unchanged`, I5 `i5_server_leave_rejected`·`i5_server_leave_iff`·`i5_switch_resets_ack`·`i5_ack_only_in_server`, 그리고 같은 모드 no-op(`mode_same_noop`), local 이탈 항상 허용(`mode_local_always_allowed`), 모드는 `switch`로만 바뀜(`mode_changes_only_by_switch`). 비공허성: 세 모드가 모두 활성화되는 `example`과, 가드를 뺀 mutant 둘(`mutant_leaky_breaks_i2`, `mutant_noack_breaks_i5`).
 
 ## 한계
 

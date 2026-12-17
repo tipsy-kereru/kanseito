@@ -4,6 +4,7 @@ use std::fs;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use seal_timer::mode::Mode;
 use seal_timer::model::Phase;
 use seal_timer::schedule::Schedule;
 use seal_timer::settings::{
@@ -438,7 +439,7 @@ fn notify_override_does_not_touch_approval_and_resolves_over_kind_default() {
     assert_eq!(cfg.notify_for(&t).methods, [NotifyMethod::EdgeGlow].into());
     let red = NotifyOverride {
         alert: Some(seal_timer::settings::AlertStyle {
-            tone: seal_timer::settings::AlertTone::Siren,
+            tone: seal_timer::settings::AlertTone::Code102,
             ..Default::default()
         }),
         ..t.notify
@@ -465,7 +466,16 @@ fn alert_presets_preserve_legacy_methods_and_roundtrip_independent_choices() {
     let old: KindNotify = from_str(r#"{"sound":true,"methods":["banner"]}"#).unwrap();
     assert_eq!(old.alert.effective_screen(), AlertScreen::Channels);
     let mut base = old.clone();
-    base.alert.tone = AlertTone::Siren;
+    assert_eq!(
+        <AlertTone as clap::ValueEnum>::value_variants(),
+        &[AlertTone::Ding, AlertTone::Standard, AlertTone::Code102]
+    );
+    base.alert.tone = from_str(r#""siren""#).unwrap();
+    assert_eq!(base.alert.tone, AlertTone::Code102);
+    assert_eq!(
+        serde_json::to_string(&base.alert.tone).unwrap(),
+        r#""code102""#
+    );
     assert_eq!(base.alert.effective_screen(), AlertScreen::Red);
     let muted: NotifyOverride = from_str(r#"{"sound":false}"#).unwrap();
     assert!(!muted.resolve(&base).sound);
@@ -490,4 +500,98 @@ fn alert_presets_preserve_legacy_methods_and_roundtrip_independent_choices() {
         assert_eq!(saved.resolve(&base).alert, style);
         assert_eq!(style.effective_screen(), screen);
     }
+}
+
+fn touch(d: &std::path::Path, rel: &str) {
+    let p = d.join(rel);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, b"").unwrap();
+}
+
+fn effective(d: &std::path::Path) -> (Mode, Option<String>) {
+    settings::effective_mode(d, &settings::load(d))
+}
+
+#[test]
+fn legacy_settings_infer_the_mode_from_data_files_without_writing() {
+    let d = dir();
+    let legacy = br#"{"closeAction":"quit","future":{"x":1}}"#;
+    let p = settings::path(d.path());
+    fs::write(&p, legacy).unwrap();
+    let loaded = settings::load(d.path());
+    assert_eq!(loaded.error, None);
+    assert_eq!(
+        loaded.settings.mode, None,
+        "명시되지 않은 모드는 저장 모델에 없음"
+    );
+    assert_eq!(loaded.settings.close_action, CloseAction::Quit);
+    assert_eq!(loaded.settings.extra.get("future"), Some(&json!({"x":1})));
+
+    assert_eq!(effective(d.path()), (Mode::Local, None));
+    touch(d.path(), "managed.sqlite");
+    assert_eq!(effective(d.path()), (Mode::Client, None));
+    fs::remove_file(d.path().join("managed.sqlite")).unwrap();
+    touch(d.path(), "server/server.sqlite");
+    assert_eq!(effective(d.path()), (Mode::Server, None));
+    touch(d.path(), "managed.sqlite");
+    let (mode, warning) = effective(d.path());
+    assert_eq!(mode, Mode::Local, "둘 다 있으면 자동으로 고르지 않음");
+    assert!(warning.is_some());
+
+    assert_eq!(
+        fs::read(&p).unwrap(),
+        legacy,
+        "추론은 설정 파일을 쓰지 않음"
+    );
+    assert_eq!(
+        files(d.path()),
+        ["managed.sqlite", "server", "settings.json"]
+    );
+}
+
+#[test]
+fn explicit_mode_wins_and_round_trips_with_unknown_fields() {
+    let d = dir();
+    touch(d.path(), "managed.sqlite");
+    touch(d.path(), "server/server.sqlite");
+    let p = settings::path(d.path());
+    fs::write(&p, r#"{"mode":"client","future":1}"#).unwrap();
+    assert_eq!(
+        effective(d.path()),
+        (Mode::Client, None),
+        "명시 값은 경고 없이 이김"
+    );
+    fs::remove_file(d.path().join("managed.sqlite")).unwrap();
+    assert_eq!(effective(d.path()).0, Mode::Client, "파일이 없어도 명시 값");
+
+    let mut s = settings::load(d.path()).settings;
+    s.mode = Some(Mode::Server);
+    settings::save(d.path(), &s).unwrap();
+    let v: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+    assert_eq!(v["mode"], "server");
+    assert_eq!(v["future"], 1);
+    assert_eq!(effective(d.path()), (Mode::Server, None));
+}
+
+#[test]
+fn unknown_mode_value_is_local_with_error_and_file_untouched_until_save() {
+    let d = dir();
+    touch(d.path(), "managed.sqlite");
+    let p = settings::path(d.path());
+    let bad = br#"{"mode":"hybrid","language":"en"}"#;
+    fs::write(&p, bad).unwrap();
+    let loaded = settings::load(d.path());
+    assert!(loaded.error.is_some());
+    assert_eq!(
+        settings::effective_mode(d.path(), &loaded),
+        (Mode::Local, None),
+        "managed.sqlite가 있어도 알 수 없는 값은 local"
+    );
+    assert_eq!(fs::read(&p).unwrap(), bad);
+    settings::save(d.path(), &loaded.settings).unwrap();
+    let backup = files(d.path())
+        .into_iter()
+        .find(|n| n.starts_with("settings.json.bad-"))
+        .expect("원본은 .bad-<ms>로 보존");
+    assert_eq!(fs::read(d.path().join(backup)).unwrap(), bad);
 }

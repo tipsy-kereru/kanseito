@@ -133,7 +133,7 @@ impl SealMcp {
         description = "Add a timer or alarm (countdown `in`, repeating `every`, or `at` HH:MM with optional `days`). \
 Returns the timer JSON (same schema as `seal-timer list --json`). With `cmd` the timer is created `pending`: \
 명령이 있는 타이머는 사용자가 GUI에서 승인해야 실행된다. Changing a command later also requires re-approval. \
-Notification-only timers are active immediately. Optional message is displayed at alert time. For full desktop emergency alerts use tone=code102. \
+Notification-only timers are active immediately. Optional message is displayed at alert time. Use tone=ding, standard, or code102 (full desktop siren). \
 For a single popup use screen=popup. Sound follows the user setting unless specified. Starts the app hidden if needed."
     )]
     async fn timer_add(&self, Parameters(p): Parameters<AddParams>) -> CallToolResult {
@@ -157,7 +157,7 @@ For a single popup use screen=popup. Sound follows the user setting unless speci
     }
 
     #[tool(
-        description = "Update the message or alert on one timer. Use an empty message to clear it. Use tone=code102 for full desktop emergency, \
+        description = "Update the message or alert on one timer. Use an empty message to clear it. Use tone=code102 for the full desktop siren, \
 screen=popup for one popup, sound=false to mute, or reset=true alone for defaults. Changing tone selects auto screen \
 unless screen or methods is supplied. Does not change schedule, command or approval. Returns the updated timer."
     )]

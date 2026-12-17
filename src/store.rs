@@ -4,6 +4,7 @@
 //! - `run/<id>.lock`: 타이머별 run 락(`runner.rs`)
 //! - `history.jsonl`: 실행 이력(한 줄 한 레코드, 추가만)
 //! - `next_id`: 다음 타이머 번호. 지운 id를 다시 쓰지 않아 run 락·이력이 섞이지 않는다
+//! - `local_pin.json`: 로컬 PIN 장부(`local_pin.rs`). 같은 store 락 안에서만 읽고 쓴다
 //!
 //! 모든 `load → transition → save`는 `Store::lock`이 돌려준 `Locked` 하나 안에서 한다
 //! (Lean `step` 1회 = store 락 1구간, `formal/README.md`).
@@ -82,6 +83,9 @@ pub struct Timer {
     pub retry_at: Option<Timestamp>,
     /// 현재 명령을 승인한 시각(결정 14: GUI가 항상 표시).
     pub approved_at: Option<Timestamp>,
+    /// 조회 전용. 회차 계산·저장은 PIN 장부 원본을 사용한다.
+    #[serde(skip)]
+    pub pin_left: Option<usize>,
     /// 타이머별 알림 오버라이드(N12 요구 6). 없으면 종류 기본값(`settings.json`)을 따른다. 승인 해시에
     /// 들어가지 않고(F15는 명령·cwd·타임아웃만) 비어 있으면 저장하지 않는다(이전 파일 호환).
     #[serde(default, skip_serializing_if = "NotifyOverride::is_empty")]
@@ -89,6 +93,9 @@ pub struct Timer {
 }
 
 impl Timer {
+    pub fn pin_held(&self) -> bool {
+        self.pin_left == Some(0) && !self.schedule.one_shot()
+    }
     /// 모델 전이 하나와 그에 딸린 부가 정보 갱신. 모든 상태 변경은 여기를 지난다.
     pub fn apply(&mut self, event: &Event, now: Timestamp) {
         let before = self.state.approved.clone();
@@ -247,7 +254,23 @@ impl Store {
         }
         let l = self.lock()?;
         let mut timers = l.load(now)?;
-        let counter = self.dir.join("next_id");
+        let id = Self::insert(&l, &mut timers, title, schedule, command, notify, now)?;
+        l.save(&timers)?;
+        Ok(id)
+    }
+
+    /// store 락 안에서 새 id를 받아 `timers`에 넣는다(저장은 호출자). `local_pin::add_timer`가 PIN 장부와
+    /// 같은 락 구간에 등록하려고 쓴다.
+    pub(crate) fn insert(
+        l: &Locked,
+        timers: &mut Timers,
+        title: &str,
+        schedule: Schedule,
+        command: Option<CommandSpec>,
+        notify: NotifyOverride,
+        now: Timestamp,
+    ) -> Result<String> {
+        let counter = l.store.dir.join("next_id");
         let stored = fs::read_to_string(&counter)
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
@@ -272,18 +295,23 @@ impl Store {
                 last_due: None,
                 retry_at: None,
                 approved_at: None,
+                pin_left: None,
                 notify,
             },
         );
-        l.save(&timers)?;
         Ok(id)
     }
 
     /// 명령·cwd·타임아웃 변경 = `editCommand`(I4: 항상 Pending, 재승인 필요).
+    /// 로컬 PIN 타이머에는 명령을 붙이지 않는다(PIN은 알림 전용, 계획 §1).
     pub fn set_command(&self, id: &str, spec: CommandSpec, now: Timestamp) -> Result<Timer> {
         spec.validate()?;
         let hash = spec.hash();
-        self.update(id, now, |t| {
+        let l = self.lock()?;
+        if crate::local_pin::guarded_in(&l, id)? {
+            return Err(crate::local_pin::ERR_COMMAND.into());
+        }
+        Self::update_in(&l, id, now, |t| {
             t.command = Some(spec);
             t.apply(&Event::EditCommand(hash), now);
         })
@@ -322,6 +350,7 @@ impl Store {
             e.note = Some(format!("대기 중 지나간 회차 {slot}: 실행 없이 완료"));
             l.append(&e)?;
         }
+        t.pin_left = crate::local_pin::Book::load(&l)?.remaining(id, ts);
         let t = t.clone();
         l.save(&timers)?;
         Ok(t)
@@ -331,10 +360,23 @@ impl Store {
     /// 끝남(`schedule::finished`: F14 완료 또는 F22 missed)이 아니면 오류다. 같은 설정으로 지금 다시
     /// 만든 것과 같다: 모델 `reuse`(명령 타이머는 Pending·승인 해제, 알림 전용은 Active), 스케줄 기준점
     /// `created_at`을 `now`로, `last_due` 없음. 이력(`history.jsonl`)은 그대로 두고 `reuse` 레코드를 덧붙인다.
+    /// 로컬 PIN 타이머는 새 PIN이 필요하므로 `local_pin::reuse`로만 다시 시작한다.
     pub fn reuse(&self, id: &str, now: &Zoned) -> Result<Timer> {
-        let ts = now.timestamp();
         let l = self.lock()?;
-        let mut timers = l.load(ts)?;
+        if crate::local_pin::guarded_in(&l, id)? {
+            return Err(crate::local_pin::ERR_REUSE.into());
+        }
+        let mut timers = l.load(now.timestamp())?;
+        let e = Self::reuse_in(&mut timers, id, now)?;
+        let t = timers[id].clone();
+        l.save(&timers)?;
+        l.append(&e)?;
+        Ok(t)
+    }
+
+    /// store 락 안의 재사용 전이. 저장과 이력 추가는 호출자가 한다.
+    pub(crate) fn reuse_in(timers: &mut Timers, id: &str, now: &Zoned) -> Result<HistoryEntry> {
+        let ts = now.timestamp();
         let t = timers
             .get_mut(id)
             .ok_or_else(|| format!("타이머 없음: {id}"))?;
@@ -357,10 +399,7 @@ impl Store {
         t.approved_at = None;
         t.created_at = ts;
         t.last_due = None;
-        let t = t.clone();
-        l.save(&timers)?;
-        l.append(&e)?;
-        Ok(t)
+        Ok(e)
     }
 
     /// 타이머별 알림 오버라이드 설정(GUI). 상태 전이가 아니고 승인·명령 해시에 영향이 없다.
@@ -368,31 +407,48 @@ impl Store {
         self.update(id, now, |t| t.notify = notify)
     }
 
-    /// 삭제(F11·F20). 실행 중 프로세스는 계속 돌고 그 결과는 이력에만 남는다.
+    /// 삭제(F11·F20). 실행 중 프로세스는 계속 돌고 그 결과는 이력에만 남는다. 로컬 PIN은 남은 회차만
+    /// 지우고 열린 확인은 그대로 둔다. 타이머를 먼저 지워 보호 없이 남는 순간이 없게 한다.
     pub fn remove(&self, id: &str, now: Timestamp) -> Result<bool> {
         let l = self.lock()?;
         let mut timers = l.load(now)?;
         let found = timers.remove(id).is_some();
         l.save(&timers)?;
+        crate::local_pin::forget(&l, id)?;
         Ok(found)
     }
 
     /// 타이머 전체(읽기 보조, GUI 목록). `get`과 같은 로드 검증을 거친다.
     pub fn list(&self, now: Timestamp) -> Result<Timers> {
-        self.lock()?.load(now)
+        let l = self.lock()?;
+        let mut timers = l.load(now)?;
+        let book = crate::local_pin::Book::load(&l)?;
+        for (id, t) in &mut timers {
+            t.pin_left = book.remaining(id, now);
+        }
+        Ok(timers)
     }
 
     pub fn get(&self, id: &str, now: Timestamp) -> Result<Option<Timer>> {
-        Ok(self.lock()?.load(now)?.remove(id))
+        Ok(self.list(now)?.remove(id))
     }
 
     fn update(&self, id: &str, now: Timestamp, f: impl FnOnce(&mut Timer)) -> Result<Timer> {
-        let l = self.lock()?;
+        Self::update_in(&self.lock()?, id, now, f)
+    }
+
+    fn update_in(
+        l: &Locked,
+        id: &str,
+        now: Timestamp,
+        f: impl FnOnce(&mut Timer),
+    ) -> Result<Timer> {
         let mut timers = l.load(now)?;
         let t = timers
             .get_mut(id)
             .ok_or_else(|| format!("타이머 없음: {id}"))?;
         f(t);
+        t.pin_left = crate::local_pin::Book::load(l)?.remaining(id, now);
         let t = t.clone();
         l.save(&timers)?;
         Ok(t)

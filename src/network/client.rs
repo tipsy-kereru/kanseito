@@ -1,0 +1,533 @@
+//! Local disk is the source of truth while the server sleeps. Never hold the cache lock across I/O to a peer.
+use super::*;
+use serde_json::json;
+#[cfg(test)]
+mod tests;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, Weak},
+    thread,
+    time::Duration,
+};
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Enrollment {
+    id: String,
+    name: String,
+    modes: Vec<Ack>,
+    source: String,
+}
+#[derive(Default, Serialize, Deserialize)]
+struct Sync {
+    cursor: u64,
+    last: Option<Timestamp>,
+    error: Option<String>,
+}
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct Alert {
+    pub slot: Slot,
+    pub shown: bool,
+    pub muted: bool,
+    pub failed: bool,
+}
+#[derive(Default, Clone, PartialEq)]
+pub struct Status {
+    pub device: String,
+    pub name: String,
+    pub source: String,
+    pub last: Option<Timestamp>,
+    pub online: bool,
+    pub error: Option<String>,
+    pub pending: Vec<Alert>,
+    pub next: Vec<Slot>,
+    pub modes: Vec<Ack>,
+    pub version: u64,
+}
+pub struct Client {
+    home: PathBuf,
+    db: Mutex<Connection>,
+    enrolling: Mutex<()>,
+}
+fn enqueue(
+    db: &Connection,
+    id: &str,
+    version: u64,
+    kind: &str,
+    decision: Option<String>,
+    at: Timestamp,
+) -> Result<()> {
+    let r = Report {
+        event_id: super::id(),
+        id: id.into(),
+        version,
+        kind: kind.into(),
+        at,
+        decision,
+    };
+    db.execute(
+        "INSERT INTO outbox(v) VALUES(?)",
+        [serde_json::to_string(&r).db()?],
+    )
+    .db()?;
+    Ok(())
+}
+fn queue(db: &Connection, slot: &Slot) -> Result<()> {
+    db.execute(
+        "INSERT OR IGNORE INTO future VALUES(?,?,?,?)",
+        params![
+            slot.id,
+            slot.assignment_id,
+            slot.at.as_millisecond(),
+            serde_json::to_string(slot).db()?
+        ],
+    )
+    .db()?;
+    Ok(())
+}
+fn due(db: &Connection, now: Timestamp) -> Result<()> {
+    let mut q = db
+        .prepare_cached("SELECT v FROM future WHERE due<=? ORDER BY due DESC")
+        .db()?;
+    let mut seen = std::collections::HashSet::new();
+    let mut n: usize = db
+        .query_row("SELECT count(*) FROM kv WHERE kind='alert'", [], |r| {
+            r.get(0)
+        })
+        .db()?;
+    let slots = q
+        .query_map([now.as_millisecond()], |r| r.get::<_, String>(0))
+        .db()?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .db()?;
+    for value in slots {
+        let s: Slot = serde_json::from_str(&value).db()?;
+        if n >= MAX_PENDING {
+            break;
+        }
+        if get::<bool>(db, "consumed", &s.id)?.is_none() {
+            if !seen.insert(s.assignment_id.clone())
+                || (s.immediate && now.as_second() - s.at.as_second() > 60)
+            {
+                enqueue(db, &s.id, s.version, "skipped", None, now)?;
+            } else {
+                let alert = Alert {
+                    slot: s.clone(),
+                    shown: false,
+                    muted: false,
+                    failed: false,
+                };
+                put(db, "alert", &s.id, &alert)?;
+                n += 1;
+            }
+            put(db, "consumed", &s.id, &true)?;
+        }
+        db.execute("DELETE FROM future WHERE id=?", [&s.id]).db()?;
+    }
+    Ok(())
+}
+fn enrolled(db: &Connection) -> Result<Enrollment> {
+    get(db, "config", "enrollment")?.ok_or_else(|| "UNPAIRED".into())
+}
+fn synced(db: &Connection) -> Result<Sync> {
+    Ok(get(db, "config", "sync")?.unwrap_or_default())
+}
+fn apply(db: &Connection, packet: Snapshot, now: Timestamp) -> Result<()> {
+    let e = enrolled(db)?;
+    require(
+        packet.device_id == e.id && packet.slots.len() <= 65536,
+        DENIED,
+    )?;
+    let state = synced(db)?;
+    require(packet.cursor >= state.cursor, STALE)?;
+    due(db, now)?;
+    if packet.cursor != state.cursor {
+        db.execute("DELETE FROM future", []).db()?;
+        for s in packet.slots {
+            s.validate(&e.id, &e.modes)?;
+            if get::<bool>(db, "consumed", &s.id)?.is_none() {
+                queue(db, &s)?;
+            }
+        }
+        for decision in packet.decisions {
+            if let Some(alert) = get::<Alert>(db, "alert", &decision.id)? {
+                require(
+                    alert.shown
+                        && alert.slot.version == decision.version
+                        && matches!(alert.slot.ack, Ack::Server | Ack::Pin)
+                        && identifier(&decision.token),
+                    DENIED,
+                )?;
+                remove(db, "alert", &decision.id)?;
+                enqueue(
+                    db,
+                    &decision.id,
+                    decision.version,
+                    "decision_applied",
+                    Some(decision.token),
+                    now,
+                )?;
+            }
+        }
+        for id in packet.reminders {
+            if let Some(mut a) = get::<Alert>(db, "alert", &id)?
+                && a.shown
+                && !a.slot.reminded
+            {
+                a.slot.reminded = true;
+                put(db, "alert", &id, &a)?;
+            }
+        }
+        enqueue(db, &e.id, packet.cursor, "applied", None, now)?;
+    }
+    put(
+        db,
+        "config",
+        "sync",
+        &Sync {
+            cursor: packet.cursor,
+            last: Some(now),
+            error: None,
+        },
+    )
+}
+/// D3 ②가 지키는 미결 관리 의무: 아직 확인하지 않은 회차(`alert`; 표시 전·후 모두)와 서버에 전달하지
+/// 못한 확인 결과(`user_confirmed`·`decision_applied`)의 합. 확인하면 `alert`가 같은 트랜잭션에서
+/// outbox 행으로 바뀌므로 이중으로 세지 않는다. 표시·건너뜀·동기화 보고는 의무가 아니다.
+fn obligations(db: &Connection) -> Result<usize> {
+    db.query_row(
+        "SELECT (SELECT count(*) FROM kv WHERE kind='alert') + (SELECT count(*) FROM outbox WHERE json_extract(v,'$.kind') IN ('user_confirmed','decision_applied'))",
+        [],
+        |r| r.get(0),
+    )
+    .db()
+}
+/// 의무를 비상 폐기(`forget`)한 흔적: 미확인으로 분류된 회차가 남아 있다.
+fn has_abandoned(db: &Connection) -> Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM kv WHERE kind='unacknowledged')",
+        [],
+        |r| r.get(0),
+    )
+    .db()
+}
+/// 데이터 폴더의 클라이언트 캐시(`managed.sqlite`)에서 `mode::State`를 읽는다. 읽기 전용으로 열고
+/// 서버에 연결하지 않으며 클라이언트 스레드가 없어도 된다(`server`·`local` 모드의 GUI도 쓴다).
+/// 캐시가 없으면 의무 0이다. `mode`·`server_stop_ack`는 호출자(설정과 화면)가 안다.
+pub fn mode_state(
+    home: &Path,
+    mode: crate::mode::Mode,
+    server_stop_ack: bool,
+) -> Result<crate::mode::State> {
+    let file = home.join("managed.sqlite");
+    let (pending, abandoned) = if file.is_file() {
+        let db = Connection::open_with_flags(
+            file,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .db()?;
+        (obligations(&db)?, has_abandoned(&db)?)
+    } else {
+        (0, false)
+    };
+    Ok(crate::mode::State {
+        mode,
+        pending,
+        abandoned,
+        server_stop_ack,
+    })
+}
+impl Client {
+    /// 실행 중인 클라이언트가 보는 미결 의무 수(`mode_state`와 같은 정의).
+    pub fn obligations(&self) -> Result<usize> {
+        obligations(&*self.db.lock().db()?)
+    }
+    pub fn open(home: &Path) -> Result<Arc<Self>> {
+        let db = connect(home, "managed.sqlite")?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS future(id TEXT PRIMARY KEY,aid TEXT,due INTEGER,v TEXT, UNIQUE(aid,due)); CREATE INDEX IF NOT EXISTS due_time ON future(due); CREATE TABLE IF NOT EXISTS outbox(n INTEGER PRIMARY KEY AUTOINCREMENT,v TEXT);") .db()?;
+        let me = Arc::new(Self {
+            home: home.join("peer"),
+            db: Mutex::new(db),
+            enrolling: Mutex::new(()),
+        });
+        if get::<Enrollment>(&*me.db.lock().db()?, "config", "enrollment")?.is_some() {
+            me.spawn();
+        }
+        Ok(me)
+    }
+    pub fn enroll(self: &Arc<Self>, invite: &str, name: &str, modes: Vec<Ack>) -> Result<String> {
+        let _guard = self.enrolling.lock().db()?;
+        require(
+            valid(name) && !modes.is_empty() && !modes.contains(&Ack::LocalPin),
+            INVALID,
+        )?;
+        require(
+            get::<Enrollment>(&*self.db.lock().db()?, "config", "enrollment")?.is_none(),
+            "ALREADY_PAIRED",
+        )?;
+        let zone = jiff::tz::TimeZone::system();
+        let names: Vec<String> = parse(json!(modes))?;
+        let id = link::Peer::enroll(
+            &self.home,
+            invite,
+            name,
+            &names,
+            zone.iana_name().unwrap_or("UTC"),
+        )?;
+        let binding = Enrollment {
+            id: id.clone(),
+            name: name.into(),
+            modes,
+            source: link::server_identity(invite)?,
+        };
+        put(&*self.db.lock().db()?, "config", "enrollment", &binding)?;
+        self.spawn();
+        Ok(id)
+    }
+    pub fn forget(&self, expected: &str) -> Result<()> {
+        let _guard = self.enrolling.lock().db()?;
+        let mut db = self.db.lock().db()?;
+        let tx = db.transaction().db()?;
+        require(enrolled(&tx)?.id == expected, STALE)?;
+        tx.execute_batch("UPDATE kv SET kind='unacknowledged' WHERE kind='alert'; DELETE FROM kv WHERE kind IN ('config','consumed'); DELETE FROM future; DELETE FROM outbox;").db()?;
+        link::Peer::forget(&self.home)?;
+        tx.commit().db()
+    }
+    fn spawn(self: &Arc<Self>) {
+        for poll in [false, true] {
+            let weak = Arc::downgrade(self);
+            thread::spawn(move || worker(weak, poll));
+        }
+    }
+    pub fn tick(&self) -> Result<Status> {
+        let mut db = self.db.lock().db()?;
+        let tx = db.transaction().db()?;
+        let Some(e) = get::<Enrollment>(&tx, "config", "enrollment")? else {
+            return Ok(Status::default());
+        };
+        let now = Timestamp::now();
+        due(&tx, now)?;
+        let s = synced(&tx)?;
+        let next = {
+            let mut q = tx
+                .prepare_cached(
+                    "SELECT v FROM future GROUP BY aid HAVING due=min(due) ORDER BY due",
+                )
+                .db()?;
+            q.query_map([], |r| r.get::<_, String>(0))
+                .db()?
+                .map(|r| serde_json::from_str(&r.db()?).db())
+                .collect::<Result<Vec<Slot>>>()?
+        };
+        let pending = list(&tx, "alert")?;
+        let online =
+            s.error.is_none() && s.last.is_some_and(|t| now.as_second() - t.as_second() < 60);
+        tx.commit().db()?;
+        Ok(Status {
+            device: e.id,
+            name: e.name,
+            source: e.source,
+            last: s.last,
+            online,
+            error: s.error,
+            pending,
+            next,
+            modes: e.modes,
+            version: s.cursor,
+        })
+    }
+    pub fn shown(&self, id: &str, success: bool) -> Result<()> {
+        let mut db = self.db.lock().db()?;
+        let tx = db.transaction().db()?;
+        let mut a = get::<Alert>(&tx, "alert", id)?.ok_or(NOT_PENDING)?;
+        if !a.shown && (success || !a.failed) {
+            a.shown = success;
+            a.failed = !success;
+            put(&tx, "alert", id, &a)?;
+            enqueue(
+                &tx,
+                id,
+                a.slot.version,
+                if success {
+                    "displayed"
+                } else {
+                    "display_failed"
+                },
+                None,
+                Timestamp::now(),
+            )?;
+        }
+        tx.commit().db()
+    }
+    pub fn mute(&self, id: &str) -> Result<()> {
+        let db = self.db.lock().db()?;
+        let mut a = get::<Alert>(&db, "alert", id)?.ok_or(NOT_PENDING)?;
+        a.muted = true;
+        put(&db, "alert", id, &a)
+    }
+    pub fn confirm(&self, id: &str, pin: &str) -> Result<()> {
+        let version = {
+            let mut db = self.db.lock().db()?;
+            let tx = db.transaction().db()?;
+            let a = get::<Alert>(&tx, "alert", id)?.ok_or(NOT_PENDING)?;
+            require(a.shown, NOT_PENDING)?;
+            if a.slot.ack == Ack::Normal {
+                remove(&tx, "alert", id)?;
+                enqueue(
+                    &tx,
+                    id,
+                    a.slot.version,
+                    "user_confirmed",
+                    None,
+                    Timestamp::now(),
+                )?;
+                return tx.commit().db();
+            }
+            require(a.slot.ack == Ack::Pin, DENIED)?;
+            require(
+                pin.len() == 4 && pin.bytes().all(|b| b.is_ascii_digit()),
+                INVALID,
+            )?;
+            let s = synced(&tx)?;
+            require(
+                s.error.is_none()
+                    && s.last
+                        .is_some_and(|t| Timestamp::now().as_second() - t.as_second() < 60),
+                "OFFLINE",
+            )?;
+            a.slot.version
+        };
+        let peer = link::Peer::load(&self.home)?;
+        let reply = peer.call("pin", json!({"id":id,"version":version,"pin":pin}))?;
+        if reply["accepted"] == true {
+            Ok(())
+        } else if reply["retry"].as_i64().unwrap_or_default() > Timestamp::now().as_second() {
+            Err(RATE.into())
+        } else {
+            Err("WRONG_PIN".into())
+        }
+    }
+    fn send(&self, peer: &link::Peer, id: &str) -> Result<bool> {
+        let row: Option<(i64, String)> = self
+            .db
+            .lock()
+            .db()?
+            .query_row("SELECT n,v FROM outbox ORDER BY n LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .db()?;
+        if let Some((n, v)) = row {
+            let reply = peer.call("events", serde_json::from_str(&v).db()?)?;
+            require(reply["ok"] == true, DENIED)?;
+            let db = self.db.lock().db()?;
+            require(enrolled(&db)?.id == id, STALE)?;
+            db.execute("DELETE FROM outbox WHERE n=?", [n]).db()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    fn receive(&self, peer: &link::Peer, id: &str) -> Result<()> {
+        let cursor = {
+            let db = self.db.lock().db()?;
+            if db
+                .query_row("SELECT EXISTS(SELECT 1 FROM outbox)", [], |r| {
+                    r.get::<_, bool>(0)
+                })
+                .db()?
+            {
+                return Ok(());
+            }
+            synced(&db)?.cursor
+        };
+        let data = peer.call("sync", json!({"after":cursor}))?;
+        let mut db = self.db.lock().db()?;
+        let tx = db.transaction().db()?;
+        require(enrolled(&tx)?.id == id, STALE)?;
+        let now = Timestamp::now();
+        if data.is_null() {
+            put(
+                &tx,
+                "config",
+                "sync",
+                &Sync {
+                    cursor,
+                    last: Some(now),
+                    error: None,
+                },
+            )?;
+        } else {
+            apply(&tx, parse(data)?, now)?;
+        }
+        tx.commit().db()
+    }
+}
+fn worker(weak: Weak<Client>, poll: bool) {
+    let Some(device) = weak
+        .upgrade()
+        .and_then(|me| enrolled(&*me.db.lock().ok()?).ok())
+    else {
+        return;
+    };
+    let mut peer = None;
+    let mut delay = 1u64;
+    while let Some(me) = weak.upgrade() {
+        if !me
+            .db
+            .lock()
+            .is_ok_and(|db| enrolled(&db).is_ok_and(|e| e.id == device.id))
+        {
+            break;
+        }
+        let result: Result<bool> = (|| {
+            if peer.is_none() {
+                let _guard = me.enrolling.lock().db()?;
+                peer = Some(link::Peer::load(&me.home)?);
+            }
+            let p = peer.as_ref().ok_or(STORAGE)?;
+            if poll {
+                me.receive(p, &device.id)?;
+                Ok(false)
+            } else {
+                me.send(p, &device.id)
+            }
+        })();
+        let wait = match result {
+            Ok(true) => continue,
+            Ok(false) => {
+                delay = 1;
+                Duration::from_millis(400)
+            }
+            Err(err) => {
+                peer = None;
+                if let Ok(db) = me.db.lock()
+                    && enrolled(&db).is_ok_and(|e| e.id == device.id)
+                    && let Ok(mut s) = synced(&db)
+                {
+                    s.error = Some(
+                        if matches!(
+                            err.as_str(),
+                            "PENDING"
+                                | "REJECTED"
+                                | "EXPIRED"
+                                | "REVOKED"
+                                | "FORBIDDEN"
+                                | "STORAGE_ERROR"
+                        ) {
+                            err
+                        } else {
+                            "OFFLINE".into()
+                        },
+                    );
+                    if put(&db, "config", "sync", &s).is_err() {
+                        break;
+                    }
+                }
+                let wait = Duration::from_millis(delay * 1000 + u64::from(rand::random::<u8>()));
+                delay = (delay * 2).min(30);
+                wait
+            }
+        };
+        drop(me);
+        thread::sleep(wait);
+    }
+}

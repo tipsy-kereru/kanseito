@@ -1,0 +1,265 @@
+use super::*;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
+};
+mod commands;
+mod delivery;
+mod rules;
+use delivery::*;
+use rules::*;
+
+fn digest(value: &impl Serialize) -> Result<String> {
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(value).db()?)
+    ))
+}
+
+pub struct Server {
+    home: PathBuf,
+    db: Mutex<Connection>,
+    host: Mutex<Option<link::Host>>,
+    changed: Condvar,
+    _lock: std::fs::File,
+}
+impl Server {
+    pub fn open(home: &Path) -> Result<Arc<Self>> {
+        std::fs::create_dir_all(home).db()?;
+        let lock = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(home.join("server.lock"))
+            .db()?;
+        lock.try_lock().map_err(|_| "SERVER_ALREADY_RUNNING")?;
+        let db = connect(home, "server.sqlite")?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS slots(id TEXT PRIMARY KEY,dev TEXT,aid TEXT,due INTEGER,state TEXT,v TEXT);
+            CREATE INDEX IF NOT EXISTS device_slots ON slots(dev,state,due);
+            CREATE INDEX IF NOT EXISTS assignment_slots ON slots(aid,due);
+            CREATE TABLE IF NOT EXISTS codes(id TEXT PRIMARY KEY,dev TEXT,aid TEXT,due INTEGER,tag BLOB,active INTEGER);
+            CREATE TABLE IF NOT EXISTS events(cursor INTEGER PRIMARY KEY AUTOINCREMENT,dev TEXT,v TEXT);
+            CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY,actor TEXT,t INTEGER,dev TEXT,v TEXT);
+            CREATE INDEX IF NOT EXISTS hourly ON audit(actor,t);").db()?;
+        Ok(Arc::new(Self {
+            home: home.into(),
+            db: Mutex::new(db),
+            host: Mutex::new(None),
+            changed: Condvar::new(),
+            _lock: lock,
+        }))
+    }
+    pub fn start(self: &Arc<Self>) -> Result<()> {
+        let server = self.clone();
+        admin::serve(
+            &self.home,
+            Arc::new(move |actor, req| server.command(Some(actor), req, Timestamp::now())),
+        )?;
+        let addr = get::<String>(&*self.db.lock().db()?, "config", "bind")?;
+        if let Some(addr) = addr {
+            self.bind(&addr)?;
+        }
+        Ok(())
+    }
+    fn bind(self: &Arc<Self>, addr: &str) -> Result<()> {
+        let mut host = self.host.lock().db()?;
+        let server = Arc::downgrade(self);
+        let next = link::Host::start(
+            &self.home,
+            addr,
+            Arc::new(move |dev, op, body| {
+                server
+                    .upgrade()
+                    .ok_or("SERVER_UNAVAILABLE")?
+                    .incoming(dev, op, body)
+            }),
+        )?;
+        put(&*self.db.lock().db()?, "config", "bind", &addr)?;
+        *host = Some(next);
+        Ok(())
+    }
+    fn incoming(&self, d: &str, op: &str, payload: Value) -> Result<Value> {
+        let mut db = self.db.lock().db()?;
+        if op == "sync"
+            && let Some(after) = payload["after"].as_u64()
+        {
+            let dev = device(&db, d)?;
+            if after == dev.version {
+                let (guard, _) = self
+                    .changed
+                    .wait_timeout_while(db, Duration::from_secs(25), |db| {
+                        device(db, d).is_ok_and(|v| v.version == after)
+                    })
+                    .db()?;
+                db = guard;
+            }
+        }
+        let tx = db.transaction().db()?;
+        let out = deliver(&tx, &self.home, d, op, payload, Timestamp::now())?;
+        tx.commit().db()?;
+        if op != "sync" {
+            self.changed.notify_all();
+        }
+        Ok(out)
+    }
+    /// Only the in-process operator surface can reach credential or approval operations.
+    pub fn operator(self: &Arc<Self>, body: Value) -> Result<Value> {
+        let now = Timestamp::now();
+        let op = body["op"].as_str().ok_or(INVALID)?;
+        match op {
+            "bind" => self.bind(body["name"].as_str().ok_or(INVALID)?)?,
+            "invite" => {
+                return Ok(
+                    json!({"invite":self.host.lock().db()?.as_ref().ok_or("NOT_LISTENING")?.invite()?}),
+                );
+            }
+            "approve" | "decline" | "revoke" => {
+                let key = body["id"].as_str().ok_or(INVALID)?;
+                let host = self.host.lock().db()?;
+                let host = host.as_ref().ok_or("NOT_LISTENING")?;
+                let mut db = self.db.lock().db()?;
+                let tx = db.transaction().db()?;
+                match op {
+                    "approve" => {
+                        let p = host
+                            .pending()?
+                            .into_iter()
+                            .find(|p| p["id"] == key)
+                            .ok_or(NOT_PENDING)?;
+                        let modes: Vec<Ack> = parse(p["modes"].clone())?;
+                        let name = p["name"].as_str().ok_or(INVALID)?;
+                        let tz = p["tz"].as_str().ok_or(INVALID)?;
+                        require(
+                            valid(name)
+                                && identifier(key)
+                                && !modes.is_empty()
+                                && !modes.contains(&Ack::LocalPin)
+                                && jiff::tz::TimeZone::get(tz).is_ok(),
+                            INVALID,
+                        )?;
+                        put(
+                            &tx,
+                            "device",
+                            key,
+                            &Device {
+                                id: key.into(),
+                                name: name.into(),
+                                tz: tz.into(),
+                                modes,
+                                version: 1,
+                                applied: 0,
+                                last_seen: None,
+                                suspended: false,
+                                skew: 0,
+                                cached_until: None,
+                            },
+                        )?;
+                        host.approve(key, true)?;
+                    }
+                    "decline" => host.approve(key, false)?,
+                    _ => {
+                        host.revoke(key)?;
+                        remove(&tx, "device", key)?;
+                    }
+                }
+                audit(&tx, "operator", &parse(body.clone())?, key, now, "ok")?;
+                tx.commit().db()?;
+                self.changed.notify_all();
+            }
+            "profile.issue" | "profile.revoke" => {
+                let req: Request = parse(body)?;
+                let mut db = self.db.lock().db()?;
+                let tx = db.transaction().db()?;
+                if let Some(p) = req
+                    .profile_spec
+                    .as_ref()
+                    .filter(|_| req.op == "profile.issue")
+                {
+                    p.validate(&tx, now)?;
+                    require(
+                        get::<Profile>(&tx, "profile", &p.name)?.is_none()
+                            && get::<bool>(&tx, "revoked", &p.name)?.is_none(),
+                        "PROFILE_EXISTS",
+                    )?;
+                    admin::issue(&self.home, &p.name)?;
+                    put(&tx, "profile", &p.name, p)?;
+                } else {
+                    require(req.op == "profile.revoke" && identifier(&req.id), INVALID)?;
+                    require(get::<Profile>(&tx, "profile", &req.id)?.is_some(), DENIED)?;
+                    commands::stop_unissued(&tx, Some(&req.id), now)?;
+                    admin::revoke(&self.home, &req.id)?;
+                    remove(&tx, "profile", &req.id)?;
+                    put(&tx, "revoked", &req.id, &true)?;
+                }
+                audit(&tx, "operator", &req, "", now, "ok")?;
+                tx.commit().db()?;
+                self.changed.notify_all();
+            }
+            "console" => {
+                let guard = self.host.lock().db()?;
+                let mut view = self.command(None, body, now)?;
+                view["pending"] = json!(match guard.as_ref() {
+                    Some(host) => host.pending()?,
+                    None => vec![],
+                });
+                if guard.is_none() {
+                    view["bind"] = json!("");
+                }
+                return Ok(view);
+            }
+            _ => return self.command(None, body, now),
+        }
+        Ok(json!({"ok":true}))
+    }
+    fn command(&self, actor: Option<&str>, body: Value, now: Timestamp) -> Result<Value> {
+        let req: Request = parse(body)?;
+        let mut db = self.db.lock().db()?;
+        let tx = db.transaction().db()?;
+        let result = commands::execute(&tx, &self.home, actor, &req, now);
+        match result {
+            Ok(data) if !req.dry_run => {
+                tx.commit().db()?;
+                if req.policy()?.1 {
+                    self.changed.notify_all();
+                }
+                Ok(data)
+            }
+            Ok(data) => {
+                tx.rollback().db()?;
+                Ok(json!({"dryRun":true,"preview":data}))
+            }
+            Err(code) => {
+                tx.rollback().db()?;
+                if let Some(actor) = actor
+                    && req.policy().is_ok_and(|(_, write)| write)
+                {
+                    audit(&db, actor, &req, &req.device, now, &code)?;
+                }
+                Err(code)
+            }
+        }
+    }
+}
+fn audit(
+    db: &Connection,
+    actor: &str,
+    r: &Request,
+    d: &str,
+    now: Timestamp,
+    outcome: &str,
+) -> Result<()> {
+    let log = json!({"by":actor,"at":now,"deviceId":d,"op":r.op,"requestId":r.request_id,"id":r.id,"reason":r.reason,"ifVersion":r.if_version,"result":outcome});
+    db.execute(
+        "INSERT INTO audit(actor,t,dev,v) VALUES(?,?,?,?)",
+        params![actor, now.as_second(), d, log.to_string()],
+    )
+    .db()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

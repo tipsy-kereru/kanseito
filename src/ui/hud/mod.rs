@@ -11,6 +11,7 @@ pub mod logic;
 pub mod overlays;
 pub mod parts;
 pub mod picker;
+pub mod pin;
 pub mod theme;
 pub mod views;
 

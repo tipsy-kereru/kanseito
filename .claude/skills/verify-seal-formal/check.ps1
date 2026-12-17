@@ -42,6 +42,16 @@ $hashes = foreach ($i in 1, 2) {
 }
 Write-Host "gen-traces SHA-256: $($hashes -join ' / ')"
 if ($hashes[0] -ne $hashes[1]) { Fail 'gen-traces가 비결정적' }
+# mode.json(NET-02 모드 전환 fixture)도 두 번 생성해 같고 비어 있지 않아야 한다.
+$modeHashes = foreach ($i in 1, 2) {
+    Remove-Item 'fixtures/mode.json' -ErrorAction SilentlyContinue
+    lake exe gen-traces | Out-Host
+    if ($LASTEXITCODE -ne 0) { Fail "gen-traces 실행 $i (mode.json)" }
+    if (-not (Test-Path 'fixtures/mode.json') -or (Get-Item 'fixtures/mode.json').Length -eq 0) { Fail 'fixtures/mode.json이 없거나 비어 있음' }
+    (Get-FileHash 'fixtures/mode.json' -Algorithm SHA256).Hash
+}
+Write-Host "mode.json SHA-256: $($modeHashes -join ' / ')"
+if ($modeHashes[0] -ne $modeHashes[1]) { Fail 'mode.json이 비결정적' }
 git diff --quiet -- 'fixtures/traces.json'
 if ($LASTEXITCODE -ne 0) { Fail 'fixtures/traces.json이 커밋본과 다름(의도한 모델 변경이면 커밋 후 다시 실행)' }
 Pop-Location

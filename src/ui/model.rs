@@ -82,6 +82,9 @@ pub fn next_text(t: &Timer, now: &Zoned) -> String {
         Done::Missed => return tr::missed_explain().into(),
         Done::No => {}
     }
+    if t.pin_held() {
+        return tr::pin_refill().into();
+    }
     match next_due(t, now).filter(|_| live(t.state.phase)) {
         Some(n) => tr::next(left(n, ts), local(n, now)),
         None => tr::no_next().into(),
@@ -284,6 +287,7 @@ mod tests {
             last_due: None,
             retry_at: None,
             approved_at: None,
+            pin_left: None,
             notify: Default::default(),
         }
     }

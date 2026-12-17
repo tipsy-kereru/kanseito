@@ -1,0 +1,236 @@
+//! Two isolated peers and a real CLI subprocess. No installed apps, real user data or loud alerts.
+use seal_timer::network::{Ack, Server, client::Client, link::Peer};
+use serde_json::{Value, json};
+use std::{path::Path, process::Command};
+
+fn seal_timer(root: &Path) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_seal-timer"));
+    c.env("SEAL_TIMER_HOME", root)
+        .env("SEAL_TIMER_NO_LAUNCH", "1");
+    c
+}
+fn cli(root: &Path, args: &[&str], status: i32) -> Value {
+    let out = seal_timer(root)
+        .arg("server")
+        .args(args)
+        .args(["--profile", "dinner", "--json"])
+        .output()
+        .unwrap();
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+        panic!(
+            "CLI stdout not JSON; exit={:?}, stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    assert_eq!(out.status.code(), Some(status), "{result}");
+    assert_eq!(result["ok"], status == 0);
+    result
+}
+#[test]
+fn server_subcommand_refuses_outside_server_mode_without_touching_anything() {
+    let root = tempfile::tempdir().unwrap();
+    let out = seal_timer(root.path())
+        .args(["server", "device", "list", "--profile", "dinner", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["error"]["code"], "SERVER_UNAVAILABLE");
+    assert_eq!(result["error"]["kind"], "unavailable");
+    assert_eq!(result["error"]["retryable"], true);
+    // 모드 거부는 stdout JSON 메시지만으로 일반 연결 실패와 구분된다.
+    let message = result["error"]["message"].as_str().unwrap();
+    assert!(message.contains("server"), "{message}");
+    assert_ne!(message, "서버 관리 채널에 연결할 수 없음");
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    // 입력 오류는 모드와 무관하게 1.
+    let out = seal_timer(root.path())
+        .args(["server", "device", "list", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"]["code"],
+        "INVALID_INPUT"
+    );
+}
+#[test]
+fn server_help_and_version_work_in_any_mode_and_name_the_subcommand() {
+    let root = tempfile::tempdir().unwrap();
+    for flag in ["--help", "--version"] {
+        let out = seal_timer(root.path())
+            .args(["server", flag])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{flag}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("seal-timer server"), "{text}");
+        assert!(!text.contains("seal-timer-server"), "{text}");
+    }
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+}
+#[test]
+fn operator_pairing_scoped_bot_and_real_device_receipts() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path();
+    let server = Server::open(&home.join("server")).unwrap();
+    server.start().unwrap();
+    let addr = std::env::var("SEAL_TEST_BIND").unwrap_or_else(|_| "127.0.0.1:0".into());
+    server.operator(json!({"op":"bind","name":addr})).unwrap();
+    let pair = |name: &str| {
+        let invite = server.operator(json!({"op":"invite"})).unwrap();
+        let invite = invite["invite"].as_str().unwrap();
+        let path = home.join(name);
+        let modes = vec!["normal".to_string()];
+        let id = Peer::enroll(&path, invite, name, &modes, "Asia/Seoul").unwrap();
+        assert!(Peer::enroll(&home.join("replay"), invite, "C", &modes, "Asia/Seoul").is_err());
+        assert_eq!(Peer::load(&path).err().unwrap(), "PENDING");
+        server.operator(json!({"op":"approve","id":id})).unwrap();
+        (id, Peer::load(&path).unwrap())
+    };
+    let (a, peer) = pair("A");
+    let (b, second) = pair("B");
+    server.operator(json!({"op":"profile.issue","profileSpec":{"name":"dinner","devices":[a],"rights":["read","schedule.write","notify.send"],"modes":["normal"],"start":0,"end":24,"limit":10,"expires":"2099-12-31T00:00:00Z","ownOnly":true}})).unwrap();
+    let devices = cli(home, &["device", "list"], 0);
+    assert_eq!(devices["data"].as_array().unwrap().len(), 1);
+    assert_eq!(devices["data"][0]["id"], a);
+    let add = [
+        "schedule",
+        "add",
+        "--device",
+        &a,
+        "--title",
+        "저녁 식사",
+        "--message",
+        "밥먹어",
+        "--at",
+        "18:00",
+        "--days",
+        "mon,tue,wed,thu,fri,sat,sun",
+        "--tz",
+        "Asia/Seoul",
+        "--ack",
+        "normal",
+        "--request-id",
+        "meal-a",
+    ];
+    let created = cli(home, &add, 0);
+    assert_eq!(created, cli(home, &add, 0));
+    let mut other = add;
+    other[3] = &b;
+    other[17] = "meal-b";
+    cli(home, &other, 2);
+    let snap = peer.call("sync", json!({"after":0})).unwrap();
+    let slot = &snap["slots"][0];
+    assert_eq!(slot["message"], "밥먹어");
+    assert_eq!(snap["slots"].as_array().unwrap().len(), 7);
+    assert_eq!(
+        second.call("sync", json!({"after":0})).unwrap()["slots"],
+        json!([])
+    );
+    let event = json!({"eventId":"test-displayed","id":slot["id"],"version":slot["version"],"at":slot["at"],"kind":"displayed"});
+    assert!(second.call("events", event.clone()).is_err());
+    peer.call("events", event.clone()).unwrap();
+    peer.call("events", event).unwrap();
+    let events = cli(home, &["events", "list", "--device", &a], 0);
+    assert_eq!(
+        events["data"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| x["type"] == "occurrence.displayed")
+            .count(),
+        1
+    );
+    assert!(!events.to_string().contains("밥먹어"));
+    server
+        .operator(json!({"op":"profile.revoke","id":"dinner"}))
+        .unwrap();
+    cli(home, &["device", "list"], 2);
+    server.operator(json!({"op":"revoke","id":a})).unwrap();
+    assert!(peer.call("sync", json!({"after":0})).is_err());
+}
+fn eventually(mut condition: impl FnMut() -> bool) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    while !condition() {
+        assert!(std::time::Instant::now() < until, "receipt timed out");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+}
+#[test]
+fn client_cache_and_operator_complete_all_three_modes_over_tls() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::open(&root.path().join("server")).unwrap();
+    server
+        .operator(json!({"op":"bind","name":"127.0.0.1:0"}))
+        .unwrap();
+    let invite = server.operator(json!({"op":"invite"})).unwrap();
+    let client = Client::open(&root.path().join("client")).unwrap();
+    let modes = vec![Ack::Normal, Ack::Pin, Ack::Server];
+    let device = client
+        .enroll(invite["invite"].as_str().unwrap(), "A", modes.clone())
+        .unwrap();
+    server
+        .operator(json!({"op":"approve","id":device}))
+        .unwrap();
+    for ack in modes {
+        server
+            .operator(json!({"op":"notify.send","title":"밥먹어","device":device,"ack":ack}))
+            .unwrap();
+    }
+    eventually(|| client.tick().unwrap().pending.len() == 3);
+    let pending = client.tick().unwrap().pending;
+    for alert in &pending {
+        client.shown(&alert.slot.id, true).unwrap();
+    }
+    for alert in &pending {
+        let s = &alert.slot;
+        let request = |op: &str| json!({"op":op,"id":s.id,"device":device,"ifVersion":s.version});
+        eventually(|| server.operator(request("occurrence.show")).unwrap()["state"] == "displayed");
+        match s.ack {
+            Ack::Normal => client.confirm(&s.id, "").unwrap(),
+            Ack::Pin => {
+                let answer = server.operator(request("reveal")).unwrap();
+                client
+                    .confirm(&s.id, answer["pin"].as_str().unwrap())
+                    .unwrap();
+            }
+            Ack::Server => {
+                assert!(client.confirm(&s.id, "").is_err());
+                let mut release = request("occurrence.release");
+                release["reason"] = json!("담당자 확인");
+                server.operator(release).unwrap();
+            }
+            Ack::LocalPin => unreachable!(),
+        }
+    }
+    eventually(|| client.tick().unwrap().pending.is_empty());
+    eventually(|| {
+        pending.iter().all(|a| {
+            server
+                .operator(json!({"op":"occurrence.show","id":a.slot.id}))
+                .unwrap()["state"]
+                == "closed"
+        })
+    });
+    let log = server.operator(json!({"op":"events.list"})).unwrap();
+    for result in [
+        "confirmed_by_user",
+        "confirmed_by_server_pin",
+        "released_by_operator",
+    ] {
+        assert_eq!(
+            log["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["result"] == result)
+                .count(),
+            1
+        );
+    }
+    client.forget(&device).unwrap();
+    assert!(client.tick().unwrap().device.is_empty());
+}

@@ -1,12 +1,15 @@
 //! seal-timer 코어: Lean 모델 대응(`model`), 저장(`store`), 스케줄(`schedule`), 러너(`runner`),
 //! 앱 스케줄러(`scheduler`), CLI(`cli`), MCP(`mcp`), 단일 인스턴스(`instance`), 자동 시작(`autostart`),
-//! 앱 설정(`settings`).
+//! 앱 설정(`settings`), 작동 모드(`mode`), 서버·클라이언트 네트워크(`network`).
 pub mod autostart;
 pub mod cli;
 pub mod gif;
 pub mod instance;
+pub mod local_pin;
 pub mod mcp;
+pub mod mode;
 pub mod model;
+pub mod network;
 pub mod runner;
 pub mod schedule;
 pub mod scheduler;

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 use jiff::{SignedDuration, Timestamp, Zoned};
+use seal_timer::mode::Mode;
 use seal_timer::model::{Hash, MAX_RETRIES, Outcome, PauseReason, Phase};
 use seal_timer::schedule::{Schedule, ScheduleKind, next_due};
 use seal_timer::scheduler::{self, Notice, NoticeKind};
@@ -447,7 +448,7 @@ pub fn timer_display(id: &str, t: &Timer, now: &Zoned) -> TimerDisplay {
                 done: Done::No,
             }
         }
-        Phase::Active => match next_due(t, now) {
+        Phase::Active => match next_due(t, now).filter(|_| !t.pin_held()) {
             Some(n) => {
                 let ms = n.duration_since(ts).as_millis().max(0) as u64;
                 let s = ms / 1000;
@@ -469,7 +470,11 @@ pub fn timer_display(id: &str, t: &Timer, now: &Zoned) -> TimerDisplay {
                     hot,
                     needs_1s: ms <= 300_000,
                     next_hms: fmt_hms(n),
-                    sub_line: format!("{id} · {sched} · {next_part}"),
+                    sub_line: if t.pin_left == Some(1) && !t.schedule.one_shot() {
+                        format!("{id} · {} · {next_part}", tr::pin_last())
+                    } else {
+                        format!("{id} · {sched} · {next_part}")
+                    },
                     status_tab,
                     done: Done::No,
                 }
@@ -482,7 +487,14 @@ pub fn timer_display(id: &str, t: &Timer, now: &Zoned) -> TimerDisplay {
                 hot: false,
                 needs_1s: false,
                 next_hms: "--:--:--".into(),
-                sub_line: format!("{id} · {sched} · {}", tr::no_next()),
+                sub_line: format!(
+                    "{id} · {sched} · {}",
+                    if t.pin_held() {
+                        tr::pin_refill()
+                    } else {
+                        tr::no_next()
+                    }
+                ),
                 status_tab,
                 done: Done::No,
             },
@@ -639,15 +651,8 @@ impl NotifyDispatch {
     }
 
     pub fn loop_sound(self) -> Option<(SoundCue, Volume)> {
-        if !self.red || !self.app_popup {
-            return None;
-        }
-        let cue = match self.sound_event {
-            Some((SoundCue::Siren, true)) => SoundCue::Siren,
-            Some((SoundCue::Code102, true)) => SoundCue::Code102Loop,
-            _ => return None,
-        };
-        Some((cue, self.volume))
+        (self.code102() && self.app_popup && matches!(self.sound_event, Some((_, true))))
+            .then_some((SoundCue::Code102Loop, self.volume))
     }
 }
 
@@ -873,7 +878,6 @@ fn sound_summary(kn: &KindNotify, muted: &str) -> String {
     let tone = match kn.alert.tone {
         AlertTone::Ding => tr::ding(),
         AlertTone::Standard => tr::sound_on(),
-        AlertTone::Siren => tr::siren(),
         AlertTone::Code102 => tr::max_alert(),
     };
     match kn.alert.volume {
@@ -981,7 +985,11 @@ pub fn row_meta_summary(
     now: &Zoned,
 ) -> String {
     let sched = model::describe(&timer.schedule);
-    let kind_part = if timer.command.is_some() {
+    let kind_part = if timer.pin_held() {
+        tr::pin_refill().to_string()
+    } else if timer.pin_left == Some(1) && !timer.schedule.one_shot() {
+        tr::pin_last().to_string()
+    } else if timer.command.is_some() {
         match state {
             RowVisualState::Awaiting => tr::blocked().to_string(),
             RowVisualState::Failed => tr::exhausted_hint().to_string(),
@@ -1313,7 +1321,7 @@ pub fn select_minibar_target(timers: &Timers, now: &Zoned) -> Option<MiniBarTarg
     let ts = now.timestamp();
     let mut candidates: Vec<(Timestamp, &String, &Timer)> = Vec::new();
     for (id, t) in timers {
-        if model::done(t, now) != Done::No {
+        if t.pin_held() || model::done(t, now) != Done::No {
             continue;
         }
         let due = match t.state.phase {
@@ -1449,6 +1457,12 @@ pub fn resolve_close_action(action: CloseAction) -> CloseOutcome {
             quit_app: true,
         },
     }
+}
+
+/// 앱 프로세스를 끝내는 모든 경로(헤더 종료·트레이 종료·닫기=종료)의 공통 정책.
+/// 종료하면 서버도 꺼져 관리 기기가 오프라인이 되므로, 켜진(저장이 아닌) 모드가 `server`일 때만 먼저 확인한다.
+pub fn needs_quit_confirm(active: Mode) -> bool {
+    active == Mode::Server
 }
 
 // ───── N14 Option A: 외부 CLI/MCP 명령 타이머 자동 승인 팝업 큐·중복 방지 상태 머신 ─────
@@ -1950,6 +1964,7 @@ mod tests {
                 last_due: None,
                 retry_at: None,
                 approved_at: None,
+                pin_left: None,
                 notify: Default::default(),
             }
         };
@@ -2421,8 +2436,18 @@ mod tests {
         };
         for (tone, screen, expected, red) in [
             (AlertTone::Ding, AlertScreen::Auto, SoundCue::Ding, false),
-            (AlertTone::Siren, AlertScreen::Auto, SoundCue::Siren, true),
-            (AlertTone::Siren, AlertScreen::Popup, SoundCue::Siren, false),
+            (
+                AlertTone::Code102,
+                AlertScreen::Auto,
+                SoundCue::Code102,
+                true,
+            ),
+            (
+                AlertTone::Code102,
+                AlertScreen::Popup,
+                SoundCue::Code102,
+                false,
+            ),
             (AlertTone::Standard, AlertScreen::Red, SoundCue::Alarm, true),
         ] {
             for on in [false, true] {
@@ -2438,8 +2463,8 @@ mod tests {
                 assert_eq!(d.red, red);
                 assert_eq!(
                     d.loop_sound(),
-                    (on && red && tone == AlertTone::Siren)
-                        .then_some((SoundCue::Siren, Volume::Low))
+                    (on && red && tone == AlertTone::Code102)
+                        .then_some((SoundCue::Code102Loop, Volume::Low))
                 );
                 assert!(d.app_popup && !d.os_toast && !d.banner && !d.edge_glow);
                 let summary = notify_only_detail_summary(
@@ -2603,6 +2628,7 @@ mod tests {
             last_due: Some(now),
             retry_at: None,
             approved_at: None,
+            pin_left: None,
             notify: Default::default(),
         };
         let list = vec![
@@ -2695,6 +2721,7 @@ mod tests {
                 created_at: now.timestamp() - SignedDuration::from_secs(10),
                 last_due: None,
                 retry_at: None,
+                pin_left: None,
                 approved_at: if cmd && phase != Phase::Pending {
                     Some(now.timestamp())
                 } else {
@@ -2798,6 +2825,7 @@ mod tests {
             last_due: None,
             retry_at: None,
             approved_at: None,
+            pin_left: None,
             notify: Default::default(),
         };
 
@@ -2877,6 +2905,17 @@ mod tests {
     }
 
     #[test]
+    fn only_a_running_server_asks_before_the_app_quits() {
+        assert!(needs_quit_confirm(Mode::Server));
+        assert!(!needs_quit_confirm(Mode::Local));
+        assert!(!needs_quit_confirm(Mode::Client));
+        // 서버 런타임이 도는 모드와 정확히 같아야 한다(종료로 서버가 꺼지는 모드에서만 확인).
+        for m in [Mode::Local, Mode::Client, Mode::Server] {
+            assert_eq!(needs_quit_confirm(m), m.runs().0);
+        }
+    }
+
+    #[test]
     fn resolve_close_action_distinguishes_tray_and_quit() {
         assert_eq!(
             resolve_close_action(CloseAction::Tray),
@@ -2909,6 +2948,7 @@ mod tests {
             last_due: last_due_off_s.map(|s| base + SignedDuration::from_secs(s)),
             retry_at: None,
             approved_at: None,
+            pin_left: None,
             notify: Default::default(),
         };
 
@@ -2960,6 +3000,7 @@ mod tests {
             created_at,
             last_due: None,
             retry_at: None,
+            pin_left: None,
             approved_at: if phase != Phase::Pending {
                 Some(created_at)
             } else {
@@ -3421,6 +3462,7 @@ mod tests {
             last_due: None,
             retry_at: None,
             approved_at: None,
+            pin_left: None,
             notify: Default::default(),
         };
         for (language, _, _) in tr::LANGUAGES {

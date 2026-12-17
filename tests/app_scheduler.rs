@@ -65,7 +65,7 @@ fn fired_notice_carries_schedule_kind_and_notify_override() {
         sound: Some(false),
         methods: Some([NotifyMethod::Banner, NotifyMethod::EdgeGlow].into()),
         alert: Some(AlertStyle {
-            tone: AlertTone::Siren,
+            tone: AlertTone::Code102,
             ..Default::default()
         }),
     };

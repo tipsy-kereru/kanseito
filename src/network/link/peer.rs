@@ -1,0 +1,346 @@
+//! 기기 측 연결: 초대로 등록 요청, 승인 후 인증서 수령, 상호 TLS 요청. 동기 API(전용 스레드에서 호출).
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rustls::ClientConfig;
+use rustls::pki_types::ServerName;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{
+    PEER_FILE, b64d, b64e, decode_invite, device_id, enrollment_ok, file, now, peer_addr, pin32,
+    pki, random, read_json, write_json,
+};
+use crate::network::secret;
+
+// A late poll must not recreate a removed credential or replace a new enrollment.
+static PEER_WRITE: Mutex<()> = Mutex::new(());
+const KEY_PURPOSE: &str = "link-device-key";
+const CLAIM_PURPOSE: &str = "link-enroll-claim";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_TIMEOUT: Duration = Duration::from_secs(45);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HEAD: usize = 16 * 1024;
+const MAX_REPLY: usize = 4 * 1024 * 1024;
+
+/// `<home>/link/peer.json`. `cert`가 없으면 승인 대기.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Saved {
+    id: String,
+    addrs: Vec<String>,
+    pin: String,
+    key: String,
+    claim: String,
+    #[serde(default)]
+    cert: Option<String>,
+}
+
+/// 승인된 기기 연결.
+pub struct Peer {
+    home: PathBuf,
+    cfg: Arc<ClientConfig>,
+    saved: Mutex<Saved>,
+}
+
+impl Peer {
+    /// 초대로 등록을 요청하고 대기 ID를 바로 돌려준다. 서버 지문 확인 전에는 초대를 보내지 않는다.
+    pub fn enroll(
+        home: &Path,
+        invite: &str,
+        name: &str,
+        modes: &[String],
+        tz: &str,
+    ) -> Result<String, String> {
+        let path = file(home, PEER_FILE);
+        if read_json::<Saved>(&path)?.is_some() {
+            return Err("ALREADY_ENROLLED".into());
+        }
+        if !enrollment_ok(name, modes, tz) {
+            return Err("INVALID_REQUEST".into());
+        }
+        let inv = decode_invite(invite)?;
+        if inv.e <= now() {
+            return Err("INVITE_EXPIRED".into());
+        }
+        let pin = pin32(&inv.p)?;
+        let (key, public) = pki::new_device_key()?;
+        let claim = random::<32>();
+        let id = device_id(&public);
+        // 봉인을 먼저 해 OS 키 오류로 초대를 헛되이 쓰지 않는다.
+        let sealed_key = secret::seal(home, KEY_PURPOSE, &key)?;
+        let sealed_claim = secret::seal(home, CLAIM_PURPOSE, &claim)?;
+        let body = json!({
+            "invite": inv.s,
+            "key": b64e(&public),
+            "claim": b64e(&claim),
+            "name": name,
+            "modes": modes,
+            "tz": tz,
+        });
+        let reply = request(
+            &pki::client_config(pin, None)?,
+            &inv.a,
+            "POST",
+            "/v1/enrollments",
+            Some(&body),
+        )?;
+        let addrs = reply.addrs.clone().unwrap_or(inv.a);
+        if reply.json()?.get("id").and_then(Value::as_str) != Some(id.as_str()) {
+            return Err("ID_MISMATCH".into());
+        }
+        let saved = Saved {
+            id: id.clone(),
+            addrs,
+            pin: inv.p,
+            key: b64e(&sealed_key),
+            claim: b64e(&sealed_claim),
+            cert: None,
+        };
+        write_json(&path, &saved)?;
+        Ok(id)
+    }
+
+    /// 저장된 연결을 연다. 승인 대기면 서버에 한 번 묻고 아직이면 `Err("PENDING")`, 거절·만료면 `Err("REJECTED")`.
+    pub fn load(home: &Path) -> Result<Self, String> {
+        let path = file(home, PEER_FILE);
+        let mut s: Saved = read_json(&path)?.ok_or("NOT_ENROLLED")?;
+        let pin = pin32(&s.pin)?;
+        if s.cert.is_none() {
+            let claim = secret::open(home, CLAIM_PURPOSE, &b64d(&s.claim)?)?;
+            let body = json!({ "id": s.id, "claim": b64e(&claim) });
+            let reply = request(
+                &pki::client_config(pin, None)?,
+                &s.addrs,
+                "POST",
+                "/v1/enrollments/poll",
+                Some(&body),
+            )?;
+            let addrs = reply.addrs.clone();
+            let v = reply.json()?;
+            match v.get("status").and_then(Value::as_str) {
+                Some("pending") => return Err("PENDING".into()),
+                Some("approved") => {
+                    let cert = v
+                        .get("cert")
+                        .and_then(Value::as_str)
+                        .ok_or("INVALID_RESPONSE")?;
+                    b64d(cert)?;
+                    s.cert = Some(cert.to_string());
+                    if let Some(a) = addrs {
+                        s.addrs = a;
+                    }
+                    write_json(&path, &s)?;
+                }
+                _ => return Err("REJECTED".into()),
+            }
+        }
+        let cert = b64d(s.cert.as_deref().ok_or("NOT_ENROLLED")?)?;
+        let key = secret::open(home, KEY_PURPOSE, &b64d(&s.key)?)?;
+        let cfg = pki::client_config(pin, Some((cert, key)))?;
+        Ok(Peer {
+            home: home.to_path_buf(),
+            cfg,
+            saved: Mutex::new(s),
+        })
+    }
+
+    /// `op`: "sync"(`{after:u64}`), "events", "pin"(`id` 포함). 성공 시 서버 처리기의 JSON, 실패 시 오류 코드.
+    pub fn call(&self, op: &str, payload: Value) -> Result<Value, String> {
+        let (method, path, body) = match op {
+            "sync" => {
+                let after = payload
+                    .get("after")
+                    .and_then(Value::as_u64)
+                    .ok_or("INVALID_REQUEST")?;
+                ("GET", format!("/v1/sync?after={after}"), None)
+            }
+            "events" => ("POST", "/v1/events".to_string(), Some(payload)),
+            "pin" => {
+                let id = payload
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|i| path_safe(i))
+                    .ok_or("INVALID_REQUEST")?;
+                (
+                    "POST",
+                    format!("/v1/occurrences/{id}/verify-pin"),
+                    Some(payload),
+                )
+            }
+            _ => return Err("UNKNOWN_OP".into()),
+        };
+        let addrs = self.lock()?.addrs.clone();
+        let reply = request(&self.cfg, &addrs, method, &path, body.as_ref())?;
+        if let Some(a) = reply.addrs.as_ref().filter(|a| **a != addrs) {
+            // 주소 변경은 고정 지문을 통과한 서버 응답에서만 받는다.
+            let mut s = self.lock()?;
+            s.addrs = a.clone();
+            let _guard = PEER_WRITE.lock().map_err(|_| "STORAGE_ERROR")?;
+            let path = file(&self.home, PEER_FILE);
+            if read_json::<Saved>(&path)?.is_some_and(|current| current.id == s.id) {
+                write_json(&path, &*s)?;
+            }
+        }
+        reply.json()
+    }
+
+    /// 이 기기의 연결 정보를 지운다(서버 기록은 서버에서 폐기).
+    pub fn forget(home: &Path) -> Result<(), String> {
+        let _guard = PEER_WRITE.lock().map_err(|_| "STORAGE_ERROR")?;
+        let path = file(home, PEER_FILE);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("{} 삭제 실패: {e}", path.display())),
+        }
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Saved>, String> {
+        self.saved
+            .lock()
+            .map_err(|_| "연결 정보 잠금 실패".to_string())
+    }
+}
+
+fn path_safe(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub(super) struct Reply {
+    pub(super) status: u16,
+    pub(super) addrs: Option<Vec<String>>,
+    pub(super) body: Vec<u8>,
+}
+
+impl Reply {
+    /// 2xx면 JSON 본문, 아니면 서버 오류 코드(없으면 `HTTP <상태>`).
+    pub(super) fn json(&self) -> Result<Value, String> {
+        if (200..300).contains(&self.status) {
+            return serde_json::from_slice(&self.body).map_err(|_| "INVALID_RESPONSE".into());
+        }
+        let code = serde_json::from_slice::<Value>(&self.body)
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned));
+        Err(code.unwrap_or_else(|| format!("HTTP {}", self.status)))
+    }
+}
+
+/// 주소를 차례로 시도해 TCP 연결이 되는 첫 서버에 요청 하나를 보낸다(연결당 요청 1개).
+pub(super) fn request(
+    cfg: &Arc<ClientConfig>,
+    addrs: &[String],
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<Reply, String> {
+    let body = match body {
+        Some(v) => serde_json::to_vec(v).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    let mut last = "UNREACHABLE".to_string();
+    for a in addrs {
+        let sa: SocketAddr = peer_addr(a)?;
+        match TcpStream::connect_timeout(&sa, CONNECT_TIMEOUT) {
+            Ok(tcp) => return exchange(cfg, tcp, method, path, &body),
+            Err(e) => last = format!("UNREACHABLE {a}: {e}"),
+        }
+    }
+    Err(last)
+}
+
+fn exchange(
+    cfg: &Arc<ClientConfig>,
+    tcp: TcpStream,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<Reply, String> {
+    let io = |e: std::io::Error| format!("LINK_IO: {e}");
+    tcp.set_read_timeout(Some(READ_TIMEOUT)).map_err(io)?;
+    tcp.set_write_timeout(Some(WRITE_TIMEOUT)).map_err(io)?;
+    let name = ServerName::try_from("seal-timer").map_err(|e| e.to_string())?;
+    let conn = rustls::ClientConnection::new(cfg.clone(), name).map_err(|e| e.to_string())?;
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: seal-timer\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if !body.is_empty() {
+        head.push_str("Content-Type: application/json\r\n");
+    }
+    head.push_str("\r\n");
+    tls.write_all(head.as_bytes()).map_err(io)?;
+    tls.write_all(body).map_err(io)?;
+    tls.flush().map_err(io)?;
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let (start, len, status, addrs) = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let (status, len, addrs) = parse_head(&buf[..i])?;
+            break (i + 4, len, status, addrs);
+        }
+        if buf.len() > MAX_HEAD {
+            return Err("INVALID_RESPONSE".into());
+        }
+        let n = tls.read(&mut chunk).map_err(io)?;
+        if n == 0 {
+            return Err("LINK_CLOSED".into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    if len > MAX_REPLY {
+        return Err("RESPONSE_TOO_LARGE".into());
+    }
+    while buf.len() < start + len {
+        let n = tls.read(&mut chunk).map_err(io)?;
+        if n == 0 {
+            return Err("LINK_CLOSED".into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    buf.truncate(start + len);
+    Ok(Reply {
+        status,
+        addrs,
+        body: buf.split_off(start),
+    })
+}
+
+/// 상태 줄과 `Content-Length`(필수), `x-seal-addrs`(선택). 청크 전송은 받지 않는다.
+fn parse_head(head: &[u8]) -> Result<(u16, usize, Option<Vec<String>>), String> {
+    let invalid = || "INVALID_RESPONSE".to_string();
+    let text = std::str::from_utf8(head).map_err(|_| invalid())?;
+    let mut lines = text.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|l| l.strip_prefix("HTTP/1.1 "))
+        .and_then(|l| l.get(..3))
+        .and_then(|c| c.parse::<u16>().ok())
+        .ok_or_else(invalid)?;
+    let (mut len, mut addrs) = (None, None);
+    for line in lines {
+        let (k, v) = line.split_once(':').ok_or_else(invalid)?;
+        let v = v.trim();
+        if k.eq_ignore_ascii_case("content-length") {
+            len = Some(v.parse::<usize>().map_err(|_| invalid())?);
+        } else if k.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(invalid());
+        } else if k.eq_ignore_ascii_case("x-seal-addrs") {
+            let list: Vec<String> = v.split(',').map(str::to_owned).collect();
+            if list.is_empty() || list.len() > 8 || list.iter().any(|a| peer_addr(a).is_err()) {
+                return Err(invalid());
+            }
+            addrs = Some(list);
+        }
+    }
+    Ok((status, len.ok_or_else(invalid)?, addrs))
+}

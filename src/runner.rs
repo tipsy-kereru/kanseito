@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use jiff::{Timestamp, Zoned};
 
+use crate::local_pin;
 use crate::model::{Event, ExitKind, Outcome, Phase, fire_record};
 use crate::schedule::next_due;
 use crate::store::{CommandSpec, HistoryEntry, Kind, Locked, Result, Store, Timer};
@@ -85,10 +86,15 @@ pub fn recover_all(store: &Store) -> Result<Vec<String>> {
 /// 스케줄 한 박자: 백오프가 끝난 타이머에 `retryDue`를 적용하고, 회차가 된 Active·Running·Retrying
 /// 타이머의 회차를 소비한다.
 /// 돌려준 id마다 호출자가 `fire`를 부른다(실행이 길 수 있어 store 락 밖에서).
+/// 로컬 PIN 타이머는 돌려주지 않는다: 같은 락 안에서 그 회차를 미확인으로 열고(`local_pin::fire_due`)
+/// 앱이 `local_pin::pending`으로 확인창을 띄운다. PIN이 없는 회차는 울리지 않고 소비만 한다.
 pub fn due(store: &Store, now: &Zoned) -> Result<Vec<String>> {
     let ts = now.timestamp();
     let l = store.lock()?;
     let mut timers = l.load(ts)?;
+    let mut book = local_pin::Book::load(&l)?;
+    let mut pinned = Vec::new();
+    let mut consumed = false;
     let mut ids = Vec::new();
     for (id, t) in timers.iter_mut() {
         // Pending·Paused는 회차를 소비하지도 돌려주지도 않는다(F13). 승인·재개 때 `schedule::rearm`.
@@ -102,22 +108,38 @@ pub fn due(store: &Store, now: &Zoned) -> Result<Vec<String>> {
         }
         if let Some(slot) = next_due(t, now).filter(|s| *s <= ts) {
             t.last_due = Some(slot);
+            if book.guards(id) {
+                consumed = true;
+                pinned.extend(local_pin::fire_due(&mut book, id, t, slot, ts));
+                continue;
+            }
             fire = true;
         }
         if fire {
             ids.push(id.clone());
         }
     }
-    if !ids.is_empty() {
+    // 장부(열린 회차)를 먼저 저장한다: 타이머만 저장되고 끊기면 회차가 조용히 사라진다.
+    if consumed {
+        book.save(&l)?;
+    }
+    if !ids.is_empty() || consumed {
         l.save(&timers)?;
+    }
+    for e in &pinned {
+        l.append(e)?;
     }
     Ok(ids)
 }
 
 /// `seal-timer fire <id>`(결정 8). 명령이 있으면 끝날 때까지(최대 타임아웃) 기다린다.
+/// 로컬 PIN 타이머는 거부한다(창 없이 회차를 소비하지 않게, 계획 §6).
 pub fn fire(store: &Store, id: &str) -> Result<FireResult> {
     let now = Timestamp::now();
     let l = store.lock()?;
+    if local_pin::guarded_in(&l, id)? {
+        return Err(local_pin::ERR_FIRE.into());
+    }
     let mut timers = l.load(now)?;
     let t = timers
         .get_mut(id)

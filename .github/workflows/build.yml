@@ -163,6 +163,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/seal-timer-home"
           echo "SEAL_TIMER_HOME=$RUNNER_TEMP/seal-timer-home" >> "$GITHUB_ENV"
 
+      - name: Verify macOS text rendering feature
+        run: |
+          set -euo pipefail
+          cargo tree --locked --color never -e normal -i gpui-pre-macos --depth 0 -f '{f}' |
+            grep -Eq '(^|,)font-kit(,|$)' || { echo "::error::macOS 글자 렌더링에 필요한 font-kit이 없습니다."; exit 1; }
+
       - name: cargo clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 

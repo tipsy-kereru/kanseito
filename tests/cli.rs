@@ -545,6 +545,10 @@ fn alert_control_matches_gui_settings_and_resets() {
     assert_eq!(n["effectiveScreen"], "red");
     assert_eq!(n["methods"], serde_json::json!(["app_popup"]));
     assert_eq!(run(&["show", "t1", "--json"])["notify"], *n);
+    assert_eq!(
+        run(&["notify", "t1", "--tone", "siren", "--json"])["notify"],
+        *n
+    );
     let updated = run(&[
         "notify", "t1", "--screen", "popup", "--sound", "true", "--volume", "high", "--json",
     ]);

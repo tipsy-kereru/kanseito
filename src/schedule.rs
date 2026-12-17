@@ -145,7 +145,12 @@ fn occurrence(d: Date, time: Time, tz: &TimeZone) -> Option<Timestamp> {
 }
 
 /// `base`보다 뒤인 첫 회차. 8일 안에 반드시 있다(요일 하나 이상).
-fn alarm_after(time: Time, days: &[u8], tz: &TimeZone, base: Timestamp) -> Option<Timestamp> {
+pub(crate) fn alarm_after(
+    time: Time,
+    days: &[u8],
+    tz: &TimeZone,
+    base: Timestamp,
+) -> Option<Timestamp> {
     let mut d = base.to_zoned(tz.clone()).date().yesterday().ok()?;
     for _ in 0..9 {
         if let Some(t) = occurrence(d, time, tz).filter(|t| matches(days, d) && *t > base) {

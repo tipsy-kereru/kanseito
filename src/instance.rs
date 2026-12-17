@@ -21,16 +21,44 @@ const READ_BUDGET: Duration = Duration::from_millis(500);
 
 // shortcut: 소프트웨어 ACL 없음(같은 사용자 프로세스는 창 보이기만 유발 가능), 경로는 소문자 비교라
 // 대소문자만 다른 두 폴더는 같은 소켓을 쓴다. 필요해지면 N5에서 ACL.
-fn ns_name(home: &Path) -> Result<Name<'static>, String> {
+fn socket_name(home: &Path) -> Result<String, String> {
     let _ = std::fs::create_dir_all(home);
     let p = std::fs::canonicalize(home)
         .or_else(|_| std::path::absolute(home))
         .map_err(|e| format!("데이터 폴더 경로 오류: {e}"))?;
     let digest = Sha256::digest(p.to_string_lossy().to_lowercase().as_bytes());
     let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    format!("seal-timer-{hex}.sock")
-        .to_ns_name::<GenericNamespaced>()
+    Ok(format!("seal-timer-{hex}.sock"))
+}
+
+fn ns_name(name: String) -> Result<Name<'static>, String> {
+    name.to_ns_name::<GenericNamespaced>()
         .map_err(|e| format!("소켓 이름 오류: {e}"))
+}
+
+// macOS에서는 프로세스가 끝나도 /tmp의 소켓 파일이 남는다.
+// 같은 홈의 동시 시작을 직렬화하고, 살아 있는 리스너는 절대 덮어쓰지 않는다.
+#[cfg(target_os = "macos")]
+fn mac_startup(home: &Path, name: &str) -> std::io::Result<std::fs::File> {
+    use std::os::unix::{
+        fs::{FileTypeExt, MetadataExt},
+        net::UnixStream,
+    };
+
+    let dir = std::fs::File::open(home)?;
+    dir.lock()?;
+    let path = Path::new("/tmp").join(name);
+    if let Ok(old) = path.symlink_metadata()
+        && old.file_type().is_socket()
+        && old.nlink() == 1
+        && old.uid() == dir.metadata()?.uid()
+        && UnixStream::connect(&path).is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
+        && let Ok(now) = path.symlink_metadata()
+        && (now.dev(), now.ino()) == (old.dev(), old.ino())
+    {
+        std::fs::remove_file(path)?;
+    }
+    Ok(dir)
 }
 
 /// 앱(첫 인스턴스)이 떠 있는가. 연결만 하고 아무것도 보내지 않으므로 창은 뜨지 않는다.
@@ -40,7 +68,8 @@ pub fn is_running() -> bool {
 
 /// `home`의 인스턴스 소켓에 연결(테스트·`is_running` 겸용).
 pub fn connect_at(home: &Path) -> Result<Stream, String> {
-    Stream::connect(ns_name(home)?).map_err(|e| e.to_string())
+    let name = socket_name(home)?;
+    Stream::connect(ns_name(name)?).map_err(|e| e.to_string())
 }
 
 /// 현재 `SEAL_TIMER_HOME`(또는 기본 폴더) 기준 `acquire_at`.
@@ -52,7 +81,10 @@ pub fn acquire(signal: bool) -> Result<Option<Receiver<()>>, String> {
 /// `Err` 소켓을 얻지도 신호를 보내지도 못함(재시도 소진).
 /// 서버 생성(bind)을 먼저 시도하므로 동시 실행에서도 정확히 하나만 서버가 된다.
 pub fn acquire_at(home: &Path, signal: bool) -> Result<Option<Receiver<()>>, String> {
-    let ns = ns_name(home)?;
+    let name = socket_name(home)?;
+    #[cfg(target_os = "macos")]
+    let _startup = mac_startup(home, &name).map_err(|e| e.to_string())?;
+    let ns = ns_name(name)?;
     // 재실행한 쪽이 포그라운드 권한을 가진다. connect 전에 넘겨 기존 프로세스의 SetForegroundWindow와 경합하지 않게 한다.
     #[cfg(windows)]
     if signal {
@@ -132,6 +164,36 @@ fn serve(listener: interprocess::local_socket::Listener) -> Receiver<()> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_startup_only_reclaims_an_abandoned_socket() {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let name = socket_name(home).unwrap();
+        let path = Path::new("/tmp").join(&name);
+        let bind = || mac_startup(home, &name).unwrap();
+        let file = std::fs::File::create_new(&path).unwrap();
+        drop(bind());
+        assert!(path.is_file());
+        drop(file);
+        std::fs::remove_file(&path).unwrap();
+
+        let target = home.join("target");
+        drop(UnixListener::bind(&target).unwrap());
+        symlink(&target, &path).unwrap();
+        drop(bind());
+        assert!(path.is_symlink() && target.exists());
+        std::fs::remove_file(&path).unwrap();
+
+        let live = UnixListener::bind(&path).unwrap();
+        drop(bind());
+        assert!(path.exists());
+        drop(live);
+        drop(bind());
+        assert!(!path.exists());
+    }
 
     #[test]
     fn only_exact_show_line_signals() {

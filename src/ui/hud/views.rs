@@ -46,6 +46,8 @@ pub enum MainAction {
     PauseOrResume(String),
     Delete(String),
     Reuse(String),
+    /// 알림 전용 타이머의 회차별 로컬 PIN 설정·보충.
+    Pin(String),
     DismissMissed(String),
     RequestClearDone,
     CloseSubView,
@@ -491,6 +493,17 @@ fn action_buttons(
             &focuses[0],
             format!("approve-{id}"),
             MainAction::Approve(id.to_string()),
+        ));
+    } else if timer.command.is_none()
+        && done == Done::No
+        && seal_timer::local_pin::eligible(&timer.schedule, false)
+    {
+        // 승인 버튼은 명령 타이머 전용이라 같은 포커스 칸을 쓴다.
+        out.push(mk(
+            HudButton::new(format!("btn-pin-{id}"), tr::pin_menu(), "PIN"),
+            &focuses[0],
+            format!("pin-{id}"),
+            MainAction::Pin(id.to_string()),
         ));
     }
     out.push(mk(
@@ -1923,12 +1936,16 @@ impl Render for DetailView {
                         .min_w_0()
                         .text_color(t.ink_soft)
                         .hud_type(HudType::Ui)
-                        .child(notify_only_detail_summary(
-                            timer.schedule.kind(),
-                            &timer.notify,
-                            &self.settings,
-                            has_state_gif(&self.have_gif, "fired"),
-                        )),
+                        .child(if timer.pin_held() {
+                            format!("{} · {}", tr::pin_refill(), tr::pin_end_body())
+                        } else {
+                            notify_only_detail_summary(
+                                timer.schedule.kind(),
+                                &timer.notify,
+                                &self.settings,
+                                has_state_gif(&self.have_gif, "fired"),
+                            )
+                        }),
                 ),
         };
 

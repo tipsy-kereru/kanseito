@@ -1,0 +1,414 @@
+use super::*;
+use jiff::SignedDuration;
+
+fn cache(path: &Path) -> Arc<Client> {
+    let c = Client::open(path).unwrap();
+    put(
+        &c.db.lock().unwrap(),
+        "config",
+        "enrollment",
+        &Enrollment {
+            id: "a".into(),
+            name: "A".into(),
+            modes: vec![Ack::Normal, Ack::Pin, Ack::Server],
+            source: "test".into(),
+        },
+    )
+    .unwrap();
+    c
+}
+fn slot(id: &str, assignment: &str, t: Timestamp, ack: Ack) -> Slot {
+    Slot {
+        id: id.into(),
+        assignment_id: assignment.into(),
+        device_id: "a".into(),
+        version: 1,
+        original: t,
+        at: t,
+        title: "저녁".into(),
+        message: "밥먹어".into(),
+        ack,
+        immediate: false,
+        reminded: false,
+    }
+}
+fn packet(cursor: u64, slots: Vec<Slot>) -> Snapshot {
+    Snapshot {
+        device_id: "a".into(),
+        cursor,
+        slots,
+        decisions: vec![],
+        reminders: vec![],
+    }
+}
+#[test]
+fn offline_tick_survives_restart_skips_older_and_reports_only_button_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = cache(dir.path());
+    let now = Timestamp::now();
+    let then = now.checked_sub(SignedDuration::from_secs(86400)).unwrap();
+    let slots = vec![
+        slot("day1", "dinner", then, Ack::Normal),
+        slot("day2", "dinner", now, Ack::Normal),
+        slot("other", "other", then, Ack::Server),
+    ];
+    apply(&c.db.lock().unwrap(), packet(1, slots.clone()), then).unwrap();
+    assert_eq!(c.tick().unwrap().pending.len(), 2);
+    assert!(c.confirm("day2", "").is_err());
+    c.shown("day2", true).unwrap();
+    c.shown("other", true).unwrap();
+    c.mute("other").unwrap();
+    assert!(c.confirm("other", "1234").is_err());
+    c.confirm("day2", "").unwrap();
+    assert!(c.confirm("day2", "").is_err());
+    apply(&c.db.lock().unwrap(), packet(2, slots), now).unwrap();
+    let n =
+        c.db.lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM outbox WHERE json_extract(v,'$.kind')='user_confirmed'",
+                [],
+                |r| r.get::<_, usize>(0),
+            )
+            .unwrap();
+    assert_eq!(n, 1);
+    drop(c);
+    let db = connect(dir.path(), "managed.sqlite").unwrap();
+    let open: Vec<Alert> = list(&db, "alert").unwrap();
+    assert_eq!(open.len(), 1);
+    assert!(open[0].muted && open[0].shown);
+    let mut release = packet(3, vec![]);
+    release.decisions.push(Decision {
+        id: "other".into(),
+        version: 1,
+        token: "decision-1".into(),
+    });
+    apply(&db, release, now).unwrap();
+    assert!(list::<Alert>(&db, "alert").unwrap().is_empty());
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM outbox WHERE json_extract(v,'$.kind')='decision_applied'",
+            [],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+#[test]
+fn pin_never_cached_and_unapproved_mode_cannot_replace_schedule() {
+    let h = tempfile::tempdir().unwrap();
+    let c = cache(h.path());
+    let now = Timestamp::now();
+    let db = c.db.lock().unwrap();
+    let s = slot("pin", "a", now, Ack::Pin);
+    apply(&db, packet(1, vec![s]), now).unwrap();
+    let mut state = synced(&db).unwrap();
+    state.error = Some("OFFLINE".into());
+    put(&db, "config", "sync", &state).unwrap();
+    drop(db);
+    c.tick().unwrap();
+    c.shown("pin", false).unwrap();
+    assert!(!c.tick().unwrap().pending[0].shown);
+    c.shown("pin", true).unwrap();
+    assert_eq!(c.confirm("pin", "0042").unwrap_err(), "OFFLINE");
+    for bad in ["１２３４", "123", "12345", " 001", "-111"] {
+        assert_eq!(c.confirm("pin", bad).unwrap_err(), INVALID);
+    }
+    let mut db = c.db.lock().unwrap();
+    for bad in [
+        slot("foreign", "b", now, Ack::LocalPin),
+        Slot {
+            device_id: "b".into(),
+            ..slot("foreign", "b", now, Ack::Normal)
+        },
+    ] {
+        let tx = db.transaction().unwrap();
+        assert!(apply(&tx, packet(2, vec![bad]), now).is_err());
+        tx.rollback().unwrap();
+    }
+    assert_eq!(synced(&db).unwrap().cursor, 1);
+    assert!(
+        !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM outbox WHERE json_type(v,'$.pin') IS NOT NULL)",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+    assert_eq!(list::<Alert>(&db, "alert").unwrap().len(), 1);
+}
+/// 지금 도래한 관리 회차 `ids`를 캐시에 넣고 알림으로 만든다(표시 전).
+fn arrive(c: &Client, ids: &[&str]) {
+    let now = Timestamp::now();
+    let slots = ids
+        .iter()
+        .map(|id| slot(id, id, now, Ack::Normal))
+        .collect();
+    apply(&c.db.lock().unwrap(), packet(1, slots), now).unwrap();
+    assert_eq!(c.tick().unwrap().pending.len(), ids.len());
+}
+/// `send`가 서버 수신을 확인한 뒤 하는 일: outbox 행 삭제.
+fn deliver_all(c: &Client) {
+    c.db.lock()
+        .unwrap()
+        .execute("DELETE FROM outbox", [])
+        .unwrap();
+}
+fn on_disk(dir: &Path) -> crate::mode::State {
+    mode_state(dir, crate::mode::Mode::Client, false).unwrap()
+}
+#[test]
+fn obligations_count_unconfirmed_occurrences_and_undelivered_confirmations() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = cache(dir.path());
+    assert_eq!(c.obligations().unwrap(), 0);
+    arrive(&c, &["a1", "a2"]);
+    assert_eq!(c.obligations().unwrap(), 2, "표시 전 회차도 의무");
+    c.shown("a1", true).unwrap();
+    assert_eq!(
+        c.obligations().unwrap(),
+        2,
+        "표시 보고는 의무가 아니고 회차는 그대로"
+    );
+    c.confirm("a1", "").unwrap();
+    assert_eq!(
+        c.obligations().unwrap(),
+        2,
+        "확인했지만 전달 전: 회차가 전달 대기로 바뀜(이중 집계 없음)"
+    );
+    assert_eq!(
+        on_disk(dir.path()).pending,
+        2,
+        "읽기 전용 디스크 판독도 같음"
+    );
+    deliver_all(&c);
+    assert_eq!(c.obligations().unwrap(), 1);
+    c.shown("a2", true).unwrap();
+    c.confirm("a2", "").unwrap();
+    deliver_all(&c);
+    assert_eq!(c.obligations().unwrap(), 0);
+    assert_eq!(on_disk(dir.path()).pending, 0);
+}
+#[test]
+fn leaving_client_is_refused_until_every_obligation_is_delivered() {
+    use crate::mode::{self, Event, Mode, Reject};
+    let dir = tempfile::tempdir().unwrap();
+    let c = cache(dir.path());
+    arrive(&c, &["a1"]);
+    c.shown("a1", true).unwrap();
+    let state = on_disk(dir.path());
+    assert_eq!(state.pending, 1);
+    assert_eq!(
+        mode::apply(&state, Event::Switch(Mode::Local)),
+        Err(Reject::PendingObligations)
+    );
+    c.confirm("a1", "").unwrap();
+    assert_eq!(
+        mode::apply(&on_disk(dir.path()), Event::Switch(Mode::Server)),
+        Err(Reject::PendingObligations),
+        "확인 이벤트가 전달 전이면 여전히 거부"
+    );
+    deliver_all(&c);
+    let free = on_disk(dir.path());
+    assert_eq!(
+        mode::apply(&free, Event::Switch(Mode::Local)),
+        Ok(mode::State {
+            mode: Mode::Local,
+            ..free
+        })
+    );
+}
+#[test]
+fn mode_state_reads_without_a_cache_and_marks_abandoned_alerts() {
+    let dir = tempfile::tempdir().unwrap();
+    let none = mode_state(dir.path(), crate::mode::Mode::Local, false).unwrap();
+    assert_eq!((none.pending, none.abandoned), (0, false));
+    assert!(
+        !dir.path().join("managed.sqlite").exists(),
+        "읽기는 캐시를 만들지 않음"
+    );
+    let c = cache(dir.path());
+    arrive(&c, &["a1"]);
+    // `forget`(관리 관계 파기·미확인)이 하는 일: 미확인 회차는 의무에서 빠지고 폐기 표시가 남는다.
+    c.db.lock()
+        .unwrap()
+        .execute("UPDATE kv SET kind='unacknowledged' WHERE kind='alert'", [])
+        .unwrap();
+    let s = on_disk(dir.path());
+    assert_eq!((s.pending, s.abandoned), (0, true));
+}
+
+// ───── 앱 시작·전환 경로(`mode::startup`·`mode::switch`·`mode::verdict`) ─────
+fn save_mode(dir: &Path, mode: Option<crate::mode::Mode>) -> Vec<u8> {
+    let s = crate::settings::Settings {
+        mode,
+        ..Default::default()
+    };
+    crate::settings::save(dir, &s).unwrap();
+    std::fs::read(crate::settings::path(dir)).unwrap()
+}
+#[test]
+fn startup_keeps_running_as_client_while_obligations_remain() {
+    use crate::mode::{self, Mode, Notice};
+    for configured in [Mode::Local, Mode::Server] {
+        let dir = tempfile::tempdir().unwrap();
+        let c = cache(dir.path());
+        arrive(&c, &["a1", "a2"]);
+        let saved = save_mode(dir.path(), Some(configured));
+        let st = mode::startup(dir.path());
+        assert_eq!((st.configured, st.active), (configured, Mode::Client));
+        assert_eq!(st.notice, Some(Notice::ForcedClient { pending: 2 }));
+        assert_eq!(
+            std::fs::read(crate::settings::path(dir.path())).unwrap(),
+            saved,
+            "저장된 모드는 사용자가 정한 그대로"
+        );
+        assert!(!dir.path().join("server").exists());
+    }
+    // 같은 이유로 모드 설정이 없고(추론) 설정 파일이 깨졌어도 의무가 있으면 client.
+    let dir = tempfile::tempdir().unwrap();
+    let c = cache(dir.path());
+    arrive(&c, &["a1"]);
+    std::fs::write(crate::settings::path(dir.path()), b"{").unwrap();
+    assert_eq!(mode::startup(dir.path()).active, Mode::Client);
+}
+#[test]
+fn startup_follows_the_saved_mode_once_obligations_are_settled_or_abandoned() {
+    use crate::mode::{self, Mode};
+    let dir = tempfile::tempdir().unwrap();
+    let c = cache(dir.path());
+    arrive(&c, &["a1"]);
+    save_mode(dir.path(), Some(Mode::Local));
+    assert_eq!(mode::startup(dir.path()).active, Mode::Client);
+    c.forget("a").unwrap();
+    let st = mode::startup(dir.path());
+    assert_eq!(
+        (st.configured, st.active, st.notice),
+        (Mode::Local, Mode::Local, None)
+    );
+    assert!(
+        mode::current(dir.path()).unwrap().abandoned,
+        "폐기는 미확인으로 남고 확인으로 집계되지 않음"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let c = cache(dir.path());
+    arrive(&c, &["a1"]);
+    save_mode(dir.path(), Some(Mode::Server));
+    c.shown("a1", true).unwrap();
+    c.confirm("a1", "").unwrap();
+    assert_eq!(mode::startup(dir.path()).active, Mode::Client, "전달 전");
+    deliver_all(&c);
+    assert_eq!(mode::startup(dir.path()).active, Mode::Server);
+}
+#[test]
+fn fresh_home_starts_local_and_creates_nothing() {
+    use crate::mode::{self, Mode};
+    let dir = tempfile::tempdir().unwrap();
+    let st = mode::startup(dir.path());
+    assert_eq!(
+        (st.configured, st.active, st.notice),
+        (Mode::Local, Mode::Local, None)
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+#[test]
+fn switch_goes_through_the_rules_and_a_refusal_writes_nothing() {
+    use crate::mode::{self, Mode, Reject, SwitchError, Verdict};
+    let dir = tempfile::tempdir().unwrap();
+    let c = cache(dir.path());
+    arrive(&c, &["a1", "a2"]);
+    let saved = save_mode(dir.path(), Some(Mode::Client));
+    let state = mode::current(dir.path()).unwrap();
+    assert_eq!(
+        mode::verdict(&state, Mode::Local),
+        Verdict::Rejected(Reject::PendingObligations)
+    );
+    assert_eq!(mode::verdict(&state, Mode::Client), Verdict::Current);
+    assert_eq!(
+        mode::switch(dir.path(), Mode::Server, true),
+        Err(SwitchError::Rejected(Reject::PendingObligations, 2))
+    );
+    assert_eq!(
+        std::fs::read(crate::settings::path(dir.path())).unwrap(),
+        saved,
+        "거부된 적용은 파일을 바꾸지 않음"
+    );
+    // 비상 폐기(forget) 뒤에는 허용되고, 폐기는 확인으로 세지 않는다.
+    c.forget("a").unwrap();
+    assert_eq!(
+        mode::switch(dir.path(), Mode::Local, false),
+        Ok(Mode::Local)
+    );
+    let after = crate::settings::load(dir.path());
+    assert_eq!(after.settings.mode, Some(Mode::Local));
+    assert!(mode::current(dir.path()).unwrap().abandoned);
+}
+#[test]
+fn leaving_server_needs_the_ack_and_same_mode_is_a_no_op() {
+    use crate::mode::{self, Mode, Reject, SwitchError, Verdict};
+    let dir = tempfile::tempdir().unwrap();
+    let saved = save_mode(dir.path(), Some(Mode::Server));
+    let state = mode::current(dir.path()).unwrap();
+    assert_eq!(
+        mode::verdict(&state, Mode::Local),
+        Verdict::ConfirmServerStop
+    );
+    assert_eq!(mode::verdict(&state, Mode::Server), Verdict::Current);
+    assert_eq!(
+        mode::switch(dir.path(), Mode::Local, false),
+        Err(SwitchError::Rejected(Reject::ServerStopUnconfirmed, 0))
+    );
+    assert_eq!(
+        mode::switch(dir.path(), Mode::Server, true),
+        Ok(Mode::Server)
+    );
+    assert_eq!(
+        std::fs::read(crate::settings::path(dir.path())).unwrap(),
+        saved
+    );
+    assert_eq!(
+        mode::switch(dir.path(), Mode::Client, true),
+        Ok(Mode::Client)
+    );
+    assert_eq!(
+        crate::settings::load(dir.path()).settings.mode,
+        Some(Mode::Client)
+    );
+    // 로컬에서는 확인 없이 어디로든(D3 ①), 파일이 없던 홈에는 설정 파일 하나만 생긴다.
+    let fresh = tempfile::tempdir().unwrap();
+    assert_eq!(
+        mode::switch(fresh.path(), Mode::Server, false),
+        Ok(Mode::Server)
+    );
+    let names: Vec<_> = std::fs::read_dir(fresh.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, [std::ffi::OsString::from("settings.json")]);
+}
+#[test]
+fn hosting_a_server_twice_fails_visibly_instead_of_falling_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = crate::mode::host_server(dir.path()).unwrap();
+    assert!(first.start_error.is_none());
+    assert!(dir.path().join("server").join("server.sqlite").is_file());
+    assert!(!dir.path().join("managed.sqlite").exists());
+    assert_eq!(
+        crate::mode::host_server(dir.path()).err().as_deref(),
+        Some("SERVER_ALREADY_RUNNING")
+    );
+}
+/// GUI 스모크용 픽스처 생성기(평소엔 실행하지 않음, `-- --ignored`): `SEAL_TIMER_SMOKE_HOME`에 미결 관리 의무가 1건 있는
+/// 클라이언트 캐시를 앱과 같은 경로(`Client::open`·`apply`·`shown`·`confirm`)로 만든다. 회차를 확인했지만 그 확인이 서버에
+/// 전달되지 않은 상태라 표시할 알림(창·소리)이 없다.
+#[test]
+#[ignore]
+fn smoke_fixture_with_one_obligation() {
+    let dir = std::env::var_os("SEAL_TIMER_SMOKE_HOME").expect("SEAL_TIMER_SMOKE_HOME");
+    let c = cache(Path::new(&dir));
+    arrive(&c, &["a1"]);
+    c.shown("a1", true).unwrap();
+    c.confirm("a1", "").unwrap();
+    assert_eq!(c.obligations().unwrap(), 1);
+}

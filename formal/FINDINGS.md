@@ -188,3 +188,9 @@
 - `store.rs`는 타이머를 읽을 때마다 `State.valid`(= `Inv`)를 검사한다. 위반 상태는 오류로 거부하지 않고 `State.normalize`대로 강등한다: 명령 타이머는 Pending(승인 해제), 알림 전용은 Active, `running = 0`, `failures = 0`, `retryWait = 0`. 강등은 실행 이력에 기록한다.
 - 예: `{phase: running, running: 0}`, `{phase: active, command: 2, approved: 1}`, `{phase: retrying 99}`는 모두 강등된다. fixture `loadChecks`가 Rust 구현을 대조한다.
 - 강등으로 `running = 0`이 되었는데 run 락이 실제로 잡혀 있으면(손상 직후에만 생김) F21의 동치가 깨진다. 이때 `fire`는 `try_lock` 실패를 overlap으로 호출자에게 보고하고 저장 상태를 바꾸지 않는다.
+
+## NET-02 모드 전환 모델의 해석 (`SealTimer/Mode.lean`)
+
+- `pending`은 모델에서 상한이 없고 상한 2는 fixture 탐색에만 쓴다(`mode.json`의 `cap`, `beyondCap`). 상한을 규칙에 넣으면 실제 앱이 세 번째 관리 회차를 거부하게 된다.
+- `abandon`은 모드를 바꾸지 않는 별도 이벤트다. 미결을 `abandoned` 표시로 옮기고 pending을 0으로 만든 뒤에야 `switch`가 통과한다. 표시는 지워지지 않으며 `confirm`은 pending만 줄이므로 폐기된 의무가 확인으로 집계되지 않는다. 미결이 없을 때의 `abandon`·`confirm`은 `nothingPending`으로 거부한다.
+- 같은 모드로의 `switch`는 상태 전체의 no-op이다. 따라서 `serverStopAck`가 켜진 `server`에서 `switch server`를 해도 확인은 남는다. 확인은 다른 모드로의 성공한 전환에서만 지워지고(`i5_switch_resets_ack`) `server` 밖에는 존재하지 않는다(`i5_ack_only_in_server`).

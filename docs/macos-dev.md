@@ -1,9 +1,12 @@
 # macOS 개발·실기 검증 가이드
 
-## 1. 현재 상태 (v0.2.0)
+## 1. 현재 상태 (v0.2.5)
 
-- **CI 통과:** [GitHub Actions 빌드](../.github/workflows/build.yml)의 `macos-15`(arm64)에서 `cargo clippy`, `cargo test`, `cargo build --release`, `Seal Timer.app` 생성, ad-hoc 서명(`codesign --force --deep --sign -`)과 엄격 검증(`--verify --deep --strict`)까지 통과했습니다.
-- **실기 검증 미완료(BLOCKED):** GUI, 미니 바, 트레이, OS 알림, 사운드, 로그인 자동 시작, Retina 렌더링은 실제 Mac에서 확인해야 합니다. 아래 체크리스트는 합격 기준이지 실행 결과가 아닙니다.
+- **글자 표시** — GPUI 0.3.16의 macOS 백엔드는 `font-kit`이 꺼지면 `NoopTextSystem`을 사용합니다. 이때 글꼴 등록이 성공해도 모든 글리프의 크기가 0입니다. [Cargo.toml](../Cargo.toml)에서 `gpui_platform`의 `font-kit`을 켰고 macOS 빌드에서 실제 의존성에 이 기능이 포함됐는지 검사합니다.
+- **실기 확인** — Apple Silicon과 macOS 27.2.1 환경에서 v0.2.4의 글자 누락을 재현한 뒤 v0.2.5 메인 창, 추가 창, 시간 선택기의 한글·영문·숫자 표시를 확인했습니다. 이 검증은 `gpui_platform/runtime_shaders`로 빌드했습니다.
+
+- **이전 버전(v0.2.0) CI** — [GitHub Actions 빌드](../.github/workflows/build.yml)의 `macos-15`(arm64)에서 `cargo clippy`, `cargo test`, `cargo build --release`, `Seal Timer.app` 생성, ad-hoc 서명(`codesign --force --deep --sign -`)과 엄격 검증(`--verify --deep --strict`)까지 통과했습니다.
+- **미검증(BLOCKED)** — 미니 바, 트레이, OS 알림, 사운드, 로그인 자동 시작과 전체 언어 전환은 이번 실기 검증 범위 밖입니다. 아래 체크리스트는 합격 기준이지 실행 결과가 아닙니다.
 
 ## 2. 개발 환경 준비 · 로컬 빌드 · 번들링
 
@@ -29,6 +32,8 @@ cargo build --release --locked
 ```
 
 `SEAL_TIMER_HOME`은 테스트 데이터를 격리하고 `SEAL_TIMER_NO_LAUNCH=1`은 CLI·MCP가 앱을 자동으로 띄우지 않게 합니다. 실기 확인 때도 같은 환경에서 앱을 직접 실행하세요.
+
+Metal 도구를 추가로 설치하지 않고 로컬 빌드하려면 위의 Metal 도구 확인·다운로드 단계를 건너뛰고 `cargo clippy`, `cargo test`, `cargo build`에 각각 `--features gpui_platform/runtime_shaders`를 추가하세요. 예를 들어 `cargo build --release --locked --features gpui_platform/runtime_shaders`를 사용합니다. 이 경우 앱 실행 시 Metal 셰이더를 컴파일합니다.
 
 **번들 생성:** 기존 `dist/Seal Timer.app`이 있으면 먼저 다른 곳으로 옮기세요. 아래 절차는 CI와 달리 기존 앱을 삭제하지 않습니다. `LSMinimumSystemVersion`은 GPUI Metal 셰이더의 최소 대상인 `12.0`입니다.
 

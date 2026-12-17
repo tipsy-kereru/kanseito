@@ -1,0 +1,789 @@
+use super::*;
+use crate::ui::hud::parts::{chamfer_double_frame, mirrored_hazard_band};
+use gpui_component::input::{Input, InputState};
+use seal_timer::network::{
+    Ack,
+    client::{Client, Status},
+};
+use seal_timer::schedule::ScheduleKind;
+use seal_timer::scheduler::NoticeKind;
+use std::sync::Arc;
+
+fn text(ko: &'static str, ja: &'static str, zh: &'static str, en: &'static str) -> &'static str {
+    [ko, ja, zh, en][tr::lang() as usize]
+}
+fn label(m: Ack) -> &'static str {
+    match m {
+        Ack::Normal => text("일반 확인", "確認", "确认", "Confirm"),
+        Ack::Pin | Ack::LocalPin => "PIN",
+        Ack::Server => text("서버 해제", "サーバー解除", "服务器解除", "Server release"),
+    }
+}
+fn reconnect() -> &'static str {
+    text(
+        "서버 연결 후 입력",
+        "再接続後に入力",
+        "重新连接后输入",
+        "Reconnect to enter PIN",
+    )
+}
+pub(super) fn title() -> &'static str {
+    text("서버 연결", "サーバー接続", "连接服务器", "Server link")
+}
+fn connection(s: &Status) -> String {
+    let state = if s.online {
+        text("연결됨", "接続中", "已连接", "Online")
+    } else if s.error.as_deref() == Some("PENDING") || (s.error.is_none() && s.last.is_none()) {
+        text(
+            "서버 승인 대기",
+            "承認待ち",
+            "等待批准",
+            "Awaiting approval",
+        )
+    } else {
+        text("연결 끊김", "接続なし", "离线", "Offline")
+    };
+    format!(
+        "{}   /   {}   {}",
+        s.name,
+        state,
+        s.error.as_deref().unwrap_or_default()
+    )
+}
+struct Hub {
+    path: PathBuf,
+    /// `client` 모드일 때만 켠다. 다른 모드에서는 `Client::open`(= `managed.sqlite` 생성)을 부르지 않는다.
+    enabled: bool,
+    client: Option<Arc<Client>>,
+    opening: bool,
+    show: bool,
+    settings: SharedSettings,
+    alerts: Rc<RefCell<RedAlerts>>,
+    view: Option<gpui::WeakEntity<Panel>>,
+    alarm: Option<gpui::WeakEntity<Panel>>,
+}
+#[derive(Clone)]
+struct Shared(Rc<RefCell<Hub>>);
+impl gpui::Global for Shared {}
+pub(super) fn init(
+    path: PathBuf,
+    settings: SharedSettings,
+    alerts: Rc<RefCell<RedAlerts>>,
+    enabled: bool,
+    cx: &mut App,
+) {
+    cx.set_global(Shared(Rc::new(RefCell::new(Hub {
+        path,
+        enabled,
+        client: None,
+        opening: false,
+        show: false,
+        settings,
+        alerts,
+        view: None,
+        alarm: None,
+    }))));
+    if enabled {
+        start(false, cx);
+    }
+}
+pub(super) fn start(show: bool, cx: &mut App) {
+    let hub = cx.global::<Shared>().0.clone();
+    let mut h = hub.borrow_mut();
+    h.show |= show;
+    if !h.enabled || h.opening || h.client.is_some() {
+        return;
+    }
+    h.opening = true;
+    let path = h.path.clone();
+    drop(h);
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_spawn(async move { Client::open(&path) })
+            .await;
+        hub.borrow_mut().opening = false;
+        let client = match result {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("network: {e}");
+                return;
+            }
+        };
+        hub.borrow_mut().client = Some(client.clone());
+        loop {
+            let c = client.clone();
+            match cx.background_spawn(async move { c.tick() }).await {
+                Ok(s) => cx.update(|cx| refresh(&hub, s, cx)),
+                Err(e) => eprintln!("managed cache: {e}"),
+            }
+            cx.background_executor().timer(REFRESH).await;
+        }
+    })
+    .detach();
+}
+fn refresh(hub: &Rc<RefCell<Hub>>, s: Status, cx: &mut App) {
+    let mut h = hub.borrow_mut();
+    let Some(client) = h.client.clone() else {
+        return;
+    };
+    let show = std::mem::take(&mut h.show);
+    let alerts = h.alerts.clone();
+    drop(h);
+    let mut group = alerts.borrow_mut();
+    let before = group.active.len();
+    group.active.retain(|a| {
+        !a.id.starts_with("net:") || s.pending.iter().any(|p| !p.muted && a.id[4..] == p.slot.id)
+    });
+    if before != group.active.len() {
+        group.refresh(cx);
+    }
+    drop(group);
+    for alarm in [false, true] {
+        let open = if alarm { !s.pending.is_empty() } else { show };
+        let view = {
+            let h = hub.borrow();
+            (if alarm { &h.alarm } else { &h.view })
+                .as_ref()
+                .and_then(|v| v.upgrade())
+        };
+        if let Some(view) = view {
+            view.update(cx, |p, cx| {
+                if alarm && !open {
+                    let _ = p.window.update(cx, |_, w, _| w.remove_window());
+                    return;
+                }
+                if !alarm && show {
+                    let _ = p.window.update(cx, |_, w, _| w.activate_window());
+                }
+                if p.status != s {
+                    p.status = s.clone();
+                    if !s.pending.iter().any(|a| a.slot.id == p.current) {
+                        p.current = String::new();
+                    }
+                    cx.notify();
+                }
+            });
+        } else if open {
+            let (w, h) = if alarm {
+                (ALERT_W, ALERT_H)
+            } else {
+                (600., 530.)
+            };
+            let initial = s.clone();
+            let c = client.clone();
+            let handle = hub.clone();
+            let future = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                        None,
+                        size(px(w), px(h)),
+                        cx,
+                    ))),
+                    focus: !alarm,
+                    is_resizable: !alarm,
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(if alarm {
+                            "seal-timer / ALERT".into()
+                        } else {
+                            "seal-timer / LINK".into()
+                        }),
+                        appears_transparent: alarm,
+                        traffic_light_position: None,
+                    }),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    if alarm {
+                        window.on_window_should_close(cx, |_, _| false);
+                    }
+                    let view = cx.new(|cx| Panel::new(c, initial, alarm, window, cx));
+                    let mut target = handle.borrow_mut();
+                    if alarm {
+                        target.alarm = Some(view.downgrade())
+                    } else {
+                        target.view = Some(view.downgrade())
+                    }
+                    cx.new(|cx| Root::new(view, window, cx))
+                },
+            );
+            let missed = if alarm {
+                s.pending.first().map(|a| a.slot.id.clone())
+            } else {
+                None
+            };
+            let c = client.clone();
+            cx.spawn(async move |cx| {
+                if let Err(e) = future.await {
+                    eprintln!("network window: {e}");
+                    if let Some(id) = missed {
+                        let _ = cx
+                            .background_spawn(async move { c.shown(&id, false) })
+                            .await;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+}
+struct Panel {
+    client: Arc<Client>,
+    status: Status,
+    alarm: bool,
+    window: AnyWindowHandle,
+    name: Entity<InputState>,
+    input: Entity<InputState>,
+    handles: [FocusHandle; 5],
+    pin: bool,
+    server: bool,
+    busy: bool,
+    error: String,
+    identity: String,
+    confirm_forget: bool,
+    current: String,
+    painted: Option<(String, bool)>,
+}
+impl Panel {
+    fn new(
+        client: Arc<Client>,
+        status: Status,
+        alarm: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let name = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(text(
+                "이 컴퓨터 이름",
+                "この端末名",
+                "本机名称",
+                "Computer name",
+            ))
+        });
+        let input = cx.new(|cx| {
+            let input = InputState::new(window, cx).masked(true);
+            if alarm {
+                input
+                    .placeholder("– – – –")
+                    .validate(|s, _| s.len() <= 4 && s.bytes().all(|b| b.is_ascii_digit()))
+            } else {
+                input
+            }
+        });
+        Self {
+            client,
+            status,
+            alarm,
+            window: Window::window_handle(window),
+            name,
+            input,
+            handles: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            pin: false,
+            server: false,
+            busy: false,
+            error: String::new(),
+            identity: String::new(),
+            confirm_forget: false,
+            current: String::new(),
+            painted: None,
+        }
+    }
+    fn button(&self, n: usize, name: &'static str) -> HudButton {
+        HudButton::new(("net-act", n), name, "")
+            .small()
+            .track_focus(&self.handles[n])
+            .aria_label(name)
+            .tab_stop(true)
+            .disabled(self.busy)
+    }
+    fn perform(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(Arc<Client>) -> Result<(), String> + Send + 'static,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error.clear();
+        cx.notify();
+        let c = self.client.clone();
+        let selected = self.current.clone();
+        cx.spawn(async move |this, cx| {
+            let r = cx.background_spawn(async move { work(c) }).await;
+            let _ = this.update(cx, |p, cx| {
+                p.busy = false;
+                if selected == p.current
+                    && let Err(e) = r
+                {
+                    p.error = match e.as_str() {
+                        "WRONG_PIN" | "INVALID_INPUT" if p.alarm => text(
+                            "PIN 네 자리를 확인하세요",
+                            "PINを確認してください",
+                            "请检查四位 PIN",
+                            "Check the four-digit PIN",
+                        )
+                        .into(),
+                        "RATE_LIMITED" => text(
+                            "잠시 후 다시 시도하세요",
+                            "しばらくお待ちください",
+                            "请稍后再试",
+                            "Wait before retrying",
+                        )
+                        .into(),
+                        "OFFLINE" => reconnect().into(),
+                        _ => e,
+                    };
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn control(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = HudTheme::normal();
+        let mut body = div()
+            .size_full()
+            .bg(t.ground)
+            .text_color(t.ink)
+            .hud_type(HudType::Ui)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .child(mirrored_hazard_band(
+                22.,
+                6.,
+                11.,
+                t.ink,
+                title(),
+                "NETWORK / LINK",
+                false,
+                &t,
+            ));
+        if self.status.device.is_empty() {
+            let invite = text("초대 정보", "招待情報", "邀请信息", "Invitation");
+            body = body
+                .child(text(
+                    "서버가 보낸 알림만 받습니다. 개인 일정과 명령은 공유하지 않습니다.",
+                    "個人タイマーとコマンドは共有されません。",
+                    "不共享本地日程和命令。",
+                    "Only assigned alerts. Personal timers and commands stay private.",
+                ))
+                .child(Input::new(&self.name).aria_label(text(
+                    "기기 이름",
+                    "端末名",
+                    "设备名称",
+                    "Device name",
+                )))
+                .child(invite)
+                .child(Input::new(&self.input).aria_label(invite))
+                .child(text(
+                    "일반 확인 외에 허용할 방식",
+                    "許可する追加方式",
+                    "允许的其他方式",
+                    "Additional allowed modes",
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            self.button(0, if self.pin { "PIN  ON" } else { "PIN  OFF" })
+                                .on_click(cx.listener(|p, _, _, cx| {
+                                    p.pin = !p.pin;
+                                    cx.notify()
+                                })),
+                        )
+                        .child(
+                            self.button(
+                                1,
+                                if self.server {
+                                    "SERVER LOCK  ON"
+                                } else {
+                                    "SERVER LOCK  OFF"
+                                },
+                            )
+                            .on_click(cx.listener(|p, _, _, cx| {
+                                p.server = !p.server;
+                                cx.notify()
+                            })),
+                        ),
+                )
+                .child(div().text_color(t.amber).child(text(
+                    "서버 해제형은 연결이 끊겨도 자동으로 닫히지 않습니다.",
+                    "切断時もサーバー解除を待ちます。",
+                    "离线时仍需等待服务器解除。",
+                    "Server-locked alerts wait for a release, even offline.",
+                )))
+                .child(div().hud_type(HudType::CodeSm).child(self.identity.clone()))
+                .child(
+                    self.button(
+                        2,
+                        if self.identity.is_empty() {
+                            text(
+                                "서버 지문 확인",
+                                "指紋を確認",
+                                "检查服务器指纹",
+                                "Review server fingerprint",
+                            )
+                        } else {
+                            text(
+                                "동의하고 등록 요청",
+                                "同意して申請",
+                                "同意并请求注册",
+                                "Agree and request pairing",
+                            )
+                        },
+                    )
+                    .go()
+                    .on_click(cx.listener(|p, _, w, cx| {
+                        let name = p.name.read(cx).value().to_string();
+                        let invite = p.input.read(cx).value().to_string();
+                        match seal_timer::network::link::server_identity(&invite) {
+                            Ok(info) if info == p.identity => {}
+                            Ok(info) => {
+                                p.identity = info;
+                                p.error.clear();
+                                cx.notify();
+                                return;
+                            }
+                            Err(_) => {
+                                p.identity.clear();
+                                p.error = text(
+                                    "초대 정보를 확인하세요",
+                                    "招待情報を確認",
+                                    "检查邀请信息",
+                                    "Check the invitation",
+                                )
+                                .into();
+                                cx.notify();
+                                return;
+                            }
+                        }
+                        p.identity.clear();
+                        let mut modes = vec![Ack::Normal];
+                        if p.pin {
+                            modes.push(Ack::Pin)
+                        }
+                        if p.server {
+                            modes.push(Ack::Server)
+                        }
+                        p.input.update(cx, |s, cx| s.set_value("", w, cx));
+                        p.perform(cx, move |c| c.enroll(&invite, &name, modes).map(|_| ()));
+                    })),
+                );
+        } else {
+            let status = &self.status;
+            let mut list = div().flex_1().min_h_0().flex().flex_col().gap_2();
+            for s in status
+                .pending
+                .iter()
+                .map(|a| &a.slot)
+                .chain(status.next.iter())
+            {
+                list = list.child(div().border_1().border_color(t.line).p_2().child(format!(
+                    "{}   /   {}   /   {}",
+                    tr::local(s.at, &Zoned::now()),
+                    s.title,
+                    label(s.ack)
+                )));
+            }
+            body = body
+                .child(connection(status))
+                .child(
+                    div()
+                        .hud_type(HudType::CodeSm)
+                        .child(format!("ID   {}", status.device)),
+                )
+                .child(div().hud_type(HudType::CodeSm).child(status.source.clone()))
+                .child(format!(
+                    "SYNC   {}   /   REV {}    ·    {}",
+                    status
+                        .last
+                        .map(|s| tr::local(s, &Zoned::now()))
+                        .unwrap_or_else(|| "—".into()),
+                    status.version,
+                    status
+                        .modes
+                        .iter()
+                        .copied()
+                        .map(label)
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                ))
+                .child(text(
+                    "서버 관리 · 미확인 / 다음 알림",
+                    "未確認 / 次の通知",
+                    "待确认 / 下一次提醒",
+                    "Managed · pending / next",
+                ))
+                .child(list.overflow_y_scrollbar())
+                .child(div().text_color(t.amber).child(if self.confirm_forget {
+                    text(
+                        "미결 건은 미확인으로 남고 이후 알림을 받지 않습니다.",
+                        "未確認のまま通知を停止します。",
+                        "待处理项仍未确认，停止接收新通知。",
+                        "Outstanding alerts stay unacknowledged. Future delivery stops.",
+                    )
+                } else {
+                    ""
+                }))
+                .child(
+                    self.button(
+                        3,
+                        if self.confirm_forget {
+                            text(
+                                "관리 관계 파기 확정",
+                                "解除を確定",
+                                "确认移除",
+                                "Confirm decommission",
+                            )
+                        } else {
+                            text(
+                                "관리 연결 폐기…",
+                                "接続を解除…",
+                                "移除管理…",
+                                "Decommission…",
+                            )
+                        },
+                    )
+                    .danger()
+                    .on_click(cx.listener(|p, _, w, cx| {
+                        if p.confirm_forget {
+                            let id = p.status.device.clone();
+                            let paired = p.status.last.is_some();
+                            #[cfg(windows)]
+                            let parent = hwnd_of(w).map(|h| h.0 as isize);
+                            #[cfg(not(windows))]
+                            let parent = {
+                                let _ = w;
+                                None
+                            };
+                            p.perform(cx, move |c| {
+                                if paired {
+                                    seal_timer::local_pin::authenticate_owner(
+                                        parent,
+                                        "Seal Timer / Decommission",
+                                    )
+                                    .map_err(|_| "AUTHENTICATION_REQUIRED")?;
+                                }
+                                c.forget(&id)
+                            });
+                        }
+                        p.confirm_forget = !p.confirm_forget;
+                        cx.notify();
+                    })),
+                );
+        }
+        body.child(div().text_color(t.danger).child(self.error.clone()))
+            .into_any_element()
+    }
+    fn alert(&mut self, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = HudTheme::normal();
+        let n = self.status.pending.len();
+        let idx = self
+            .status
+            .pending
+            .iter()
+            .position(|p| p.slot.id == self.current)
+            .unwrap_or(0);
+        let Some(a) = self.status.pending.get(idx) else {
+            return div().into_any_element();
+        };
+        let slot = &a.slot;
+        if self.current != slot.id {
+            self.input.update(cx, |s, cx| s.set_value("", w, cx));
+            self.error.clear();
+            self.current = slot.id.clone();
+        }
+        if self
+            .painted
+            .as_ref()
+            .is_none_or(|(id, r)| id != &slot.id || *r != slot.reminded)
+        {
+            self.painted = Some((slot.id.clone(), slot.reminded));
+            let c = self.client.clone();
+            let a = a.clone();
+            w.on_next_frame(move |_, cx| {
+                let h = cx.global::<Shared>().0.clone();
+                let h = h.borrow();
+                let id = a.slot.id.clone();
+                if !a.muted {
+                    let notice = Notice {
+                        timer_id: format!("net:{id}"),
+                        title: a.slot.title,
+                        body: a.slot.message.clone(),
+                        kind: NoticeKind::Fired,
+                        schedule_kind: Some(ScheduleKind::Alarm),
+                        notify_override: settings::NotifyOverride {
+                            message: Some(a.slot.message),
+                            ..Default::default()
+                        },
+                    };
+                    let mut dispatch = resolve_notify_dispatch(&notice, &h.settings.borrow());
+                    dispatch.app_popup = true;
+                    let mut group = h.alerts.borrow_mut();
+                    if !group.active.iter().any(|p| p.id == notice.timer_id) {
+                        if let Some((cue, true)) = dispatch.sound_event
+                            && dispatch.loop_sound().is_none()
+                        {
+                            sound::handle_event_at(cue, true, dispatch.volume);
+                        }
+                        if dispatch.red {
+                            group.active.push(ActiveAlert {
+                                id: notice.timer_id,
+                                dispatch,
+                                message: Some(notice.body),
+                            });
+                            group.refresh(cx);
+                        }
+                    }
+                }
+                if !a.shown {
+                    cx.background_spawn(async move {
+                        if let Err(e) = c.shown(&id, true) {
+                            eprintln!("display: {e}")
+                        }
+                    })
+                    .detach();
+                }
+            });
+        }
+        let mut body = div()
+            .size_full()
+            .relative()
+            .bg(t.ground)
+            .text_color(t.ink)
+            .hud_type(HudType::Ui)
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                chamfer_double_frame(17., 13., 6., t.ink)
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+            )
+            .child(mirrored_hazard_band(
+                24.,
+                6.,
+                11.,
+                t.ink,
+                label(slot.ack),
+                "MANAGED ALERT",
+                false,
+                &t,
+            ))
+            .child(
+                div()
+                    .hud_type(HudType::Caption)
+                    .child(connection(&self.status)),
+            )
+            .child(
+                div().hud_type(HudType::CodeSm).child(
+                    self.status
+                        .source
+                        .split("   /")
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().hud_type(HudType::Label).child(slot.title.clone()))
+                    .child(div().hud_type(HudType::Title).child(slot.message.clone()))
+                    .overflow_y_scrollbar(),
+            );
+        if slot.ack == Ack::Server {
+            body = body.child(div().text_color(t.amber).child(text(
+                "서버에서 해제할 때까지 대기",
+                "サーバー解除待ち",
+                "等待服务器解除",
+                "Waiting for server release",
+            )));
+        } else if slot.ack == Ack::Pin {
+            body = body
+                .child(if self.status.online {
+                    text(
+                        "서버에서 받은 PIN 네 자리",
+                        "サーバーの4桁 PIN",
+                        "服务器提供的四位 PIN",
+                        "Four-digit PIN from operator",
+                    )
+                } else {
+                    reconnect()
+                })
+                .child(
+                    Input::new(&self.input)
+                        .aria_label("PIN")
+                        .disabled(!self.status.online || self.busy),
+                );
+        }
+        let mut controls = div().flex().flex_wrap().gap_2().items_center();
+        if n > 1 {
+            controls = controls
+                .child(
+                    self.button(4, text("다음", "次へ", "下一条", "Next"))
+                        .on_click(cx.listener(|p, _, w, cx| {
+                            let n = p.status.pending.len();
+                            if n > 0 {
+                                let i = p
+                                    .status
+                                    .pending
+                                    .iter()
+                                    .position(|a| a.slot.id == p.current)
+                                    .unwrap_or_default();
+                                p.current = p.status.pending[(i + 1) % n].slot.id.clone();
+                                p.input.update(cx, |s, cx| s.set_value("", w, cx));
+                                p.error.clear();
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(format!("{}/{}", idx + 1, n));
+        }
+        if !a.muted {
+            controls = controls.child(
+                self.button(0, text("음소거", "消音", "静音", "Mute"))
+                    .on_click(cx.listener(|p, _, _, cx| {
+                        let id = p.current.clone();
+                        p.perform(cx, move |c| c.mute(&id));
+                    })),
+            );
+        }
+        if slot.ack != Ack::Server {
+            controls = controls.child(
+                self.button(1, text("확인", "確認", "确认", "Confirm"))
+                    .go()
+                    .disabled(
+                        self.busy || !a.shown || (slot.ack == Ack::Pin && !self.status.online),
+                    )
+                    .on_click(cx.listener(|p, _, w, cx| {
+                        let id = p.current.clone();
+                        let pin = p.input.read(cx).value().to_string();
+                        p.input.update(cx, |s, cx| s.set_value("", w, cx));
+                        p.perform(cx, move |c| c.confirm(&id, &pin));
+                    })),
+            );
+        }
+        body.child(div().text_color(t.danger).child(self.error.clone()))
+            .child(controls)
+            .into_any_element()
+    }
+}
+impl Render for Panel {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.alarm {
+            self.alert(w, cx)
+        } else {
+            self.control(cx)
+        }
+    }
+}

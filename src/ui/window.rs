@@ -4,6 +4,8 @@
 //! #9: 포커스 상실(`!is_window_active`)로는 멈추지 않으며, 숨김(트레이/`!IsWindowVisible`)·최소화(`IsIconic`)일 때만
 //! 저장소 재읽기와 모션·고빈도 틱을 멈추고 다시 보이면 즉시 갱신한다.
 
+mod managed;
+
 use crate::ui::hud::i18n as tr;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -27,8 +29,10 @@ use jiff::{Timestamp, Zoned};
 #[cfg(any(windows, target_os = "macos"))]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use seal_timer::gif::THEME_NAMES;
+use seal_timer::local_pin::{self, Alert};
+use seal_timer::mode::{Mode, Notice as ModeNotice};
 use seal_timer::model::Phase;
-use seal_timer::scheduler::Notice;
+use seal_timer::scheduler::{FIRED_BODY, Notice, NoticeKind};
 use seal_timer::settings::{self, CloseAction, Settings};
 use seal_timer::store::{HistoryEntry, Store, Timer, Timers};
 
@@ -36,22 +40,25 @@ use super::hud::debug_notify;
 use super::hud::dialogs::{
     ApprovalActionFn, ApprovalPopupAction, ApprovalPopupItem, ApprovalPopupView, ApproveState,
     ClearDoneConfirmState, DeleteConfirmState, HudFormView, NoticeData, PopupError, PopupView,
-    SettingsDialogView, approve_now, render_approve_dialog, render_clear_done_dialog,
-    render_delete_dialog,
+    QuitConfirmState, SettingsDialogView, approve_now, render_approve_dialog,
+    render_clear_done_dialog, render_delete_dialog, render_quit_dialog,
 };
 use super::hud::fonts::{HudText, HudType, mixed};
 use super::hud::logic::{
     ALERT_H, ALERT_W, APPROVAL_POPUP_H, APPROVAL_POPUP_TOP_OFFSET, APPROVAL_POPUP_W, BANNER_H,
     BANNER_SLOT_GAP, BANNER_TOP_OFFSET, BANNER_W, BannerSlotTable, COMPACT_HEADER_WIDTH,
     COMPACT_WIDTH, CloseOutcome, MAIN_H, MAIN_W, MAX_BANNER_SLOTS, MINIBAR_H, MINIBAR_TOP_OFFSET,
-    MINIBAR_W, NotifyDispatch, PendingPopupTracker, clear_done_counts, pending_approval_hash,
-    resolve_close_action, resolve_notify_dispatch, should_auto_open_finished,
-    sort_finished_recent_first, window_live_gate,
+    MINIBAR_W, NotifyDispatch, PendingPopupTracker, clear_done_counts, needs_quit_confirm,
+    pending_approval_hash, resolve_close_action, resolve_notify_dispatch,
+    should_auto_open_finished, sort_finished_recent_first, window_live_gate,
 };
 use super::hud::overlays::{BannerView, EdgeGlowView, MiniBarView};
 use super::hud::parts::{
     HudButton, HudDialogFrame, HudIcon, HudIconButton, HudNotice, HudWinCtrlButton, NoticeTone,
     hazard, seg7, standby_dial,
+};
+use super::hud::pin::{
+    DoneFn, MuteFn, PIN_H, PIN_W, PinAlertView, PinItem, PinMode, PinPlan, PinSetupView,
 };
 use super::hud::theme::{HudTheme, dim};
 use super::hud::views::{
@@ -59,6 +66,7 @@ use super::hud::views::{
     render_history, step_selection,
 };
 use super::model::{self, Done, Kind};
+use super::runtime::{self, Runtime};
 use super::sound::{self, SoundCue};
 use super::tray::{TrayCmd, TrayController, compute_tray_state};
 
@@ -119,7 +127,9 @@ enum Modal {
     Approve(ApproveState),
     DeleteConfirm(DeleteConfirmState),
     ClearDoneConfirm(ClearDoneConfirmState),
+    QuitConfirm(QuitConfirmState),
     Settings(Entity<SettingsDialogView>),
+    Pin(Entity<PinSetupView>),
 }
 
 impl Modal {
@@ -129,7 +139,9 @@ impl Modal {
             Modal::Approve(a) => a.focus_order(),
             Modal::DeleteConfirm(d) => d.focus_order(),
             Modal::ClearDoneConfirm(c) => c.focus_order(),
+            Modal::QuitConfirm(q) => q.focus_order(),
             Modal::Settings(s) => s.read(cx).focus_order(),
+            Modal::Pin(p) => p.read(cx).focus_order(cx),
         }
     }
 
@@ -140,7 +152,9 @@ impl Modal {
             Modal::Approve(a) => a.close_focus.clone(),
             Modal::DeleteConfirm(d) => d.cancel_focus.clone(),
             Modal::ClearDoneConfirm(c) => c.cancel_focus.clone(),
+            Modal::QuitConfirm(q) => q.cancel_focus.clone(),
             Modal::Settings(s) => s.read(cx).cancel_focus().clone(),
+            Modal::Pin(p) => p.read(cx).cancel_focus().clone(),
         }
     }
 }
@@ -666,6 +680,7 @@ pub struct Main {
     root_focus: FocusHandle,
     add_focus: FocusHandle,
     settings_focus: FocusHandle,
+    network_focus: FocusHandle,
     empty_add_focus: [FocusHandle; 3],
     quit_focus: FocusHandle,
     win_collapse_focus: FocusHandle,
@@ -771,6 +786,7 @@ impl Main {
             root_focus,
             add_focus: cx.focus_handle().tab_stop(true),
             settings_focus: cx.focus_handle().tab_stop(true),
+            network_focus: cx.focus_handle().tab_stop(true),
             empty_add_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             quit_focus: cx.focus_handle().tab_stop(true),
             win_collapse_focus: cx.focus_handle().tab_stop(true),
@@ -1242,7 +1258,16 @@ impl Main {
             }
             MainAction::PauseOrResume(id) => self.pause_or_resume(&id, window, cx),
             MainAction::Delete(id) => self.open_delete_confirm(id, false, window, cx),
-            MainAction::Reuse(id) => self.reuse_timer(&id, cx),
+            // 로컬 PIN 타이머는 새 PIN을 정하는 모달로만 다시 시작한다.
+            MainAction::Reuse(id) => match local_pin::guarded(&self.ctx.store, &id) {
+                Ok(true) => self.open_pin(PinMode::Reuse(id), window, cx),
+                Ok(false) => self.reuse_timer(&id, cx),
+                Err(e) => self.push_notice(
+                    NoticeData::error(tr::reuse_failed(), "REUSE FAILED", tr::diagnostic(e)),
+                    cx,
+                ),
+            },
+            MainAction::Pin(id) => self.open_pin(PinMode::Assign(id), window, cx),
             MainAction::DismissMissed(id) => self.dismiss_missed(id, window, cx),
             MainAction::RequestClearDone => self.open_clear_done_confirm(window, cx),
             MainAction::CloseSubView => {
@@ -1439,7 +1464,9 @@ impl Main {
             return;
         }
         let loaded = settings::load(self.ctx.store.dir());
-        let dlg = cx.new(|cx| SettingsDialogView::new(loaded.settings, loaded.error, window, cx));
+        let home = self.ctx.store.dir().to_path_buf();
+        let dlg =
+            cx.new(|cx| SettingsDialogView::new(loaded.settings, loaded.error, &home, window, cx));
         self.modals.push(Modal::Settings(dlg));
         debug_notify::inc_main();
         cx.notify();
@@ -1555,12 +1582,32 @@ impl Main {
                 self.set_live(false, cx);
             }
             CloseOutcome::QuitApp { .. } => {
-                self.approval.close(cx);
-                close_minibar(&self.mini_bar, cx);
-                debug_notify::mark("quit", false);
-                cx.quit();
+                self.request_quit(window, cx);
             }
         }
+    }
+
+    /// 앱을 끝내는 모든 경로(헤더 종료·트레이 종료·닫기=종료)의 입구. 서버가 켜져 있으면 오프라인 영향을
+    /// 확인하는 모달을 먼저 띄우고(취소하면 아무것도 바뀌지 않음), 아니면 바로 끝낸다. 끝냈으면 `true`.
+    fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !needs_quit_confirm(cx.global::<Runtime>().active()) {
+            self.quit_now(cx);
+            return true;
+        }
+        if !matches!(self.modals.last(), Some(Modal::QuitConfirm(_))) {
+            let state = QuitConfirmState::new(window, cx);
+            self.modals.push(Modal::QuitConfirm(state));
+            debug_notify::inc_main();
+            cx.notify();
+        }
+        false
+    }
+
+    fn quit_now(&mut self, cx: &mut Context<Self>) {
+        self.approval.close(cx);
+        close_minibar(&self.mini_bar, cx);
+        debug_notify::mark("quit", false);
+        cx.quit();
     }
 
     /// N13 요구 4: `접기` 버튼 — 고정 `1100×720` 메인 창을 숨기고 상단 중앙 항상 위 미니 바(`480×48`)를 연다.
@@ -1597,6 +1644,19 @@ impl Main {
         self.modals.push(Modal::Form(form));
         debug_notify::inc_main();
         cx.notify();
+    }
+
+    /// 회차별 로컬 PIN 모달. 대상을 읽지 못하면 열지 않고 알린다.
+    fn open_pin(&mut self, mode: PinMode, window: &mut Window, cx: &mut Context<Self>) {
+        match PinPlan::load(&self.ctx.store, mode) {
+            Ok(plan) => {
+                let view = cx.new(|cx| PinSetupView::new(plan, window, cx));
+                self.modals.push(Modal::Pin(view));
+                debug_notify::inc_main();
+                cx.notify();
+            }
+            Err(e) => self.push_notice(NoticeData::error(tr::pin_setup(), "LOCAL PIN", e), cx),
+        }
     }
 
     fn open_approve(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1706,6 +1766,11 @@ impl Main {
                         .accessibility_id("form-save")
                         .on_click(cx.listener(move |m, _, w, cx| {
                             let saved = form_save.update(cx, |f, cx| f.submit(&m.ctx.store, w, cx));
+                            // 로컬 PIN: 폼은 그대로 두고 그 위에 PIN 모달을 연다(PIN과 함께 등록).
+                            if let Some(draft) = saved.as_ref().and_then(|o| o.pin_draft.clone()) {
+                                m.open_pin(PinMode::Create(draft), w, cx);
+                                return;
+                            }
                             if let Some(outcome) = saved {
                                 // N14: GUI 폼으로 생성·편집한 명령 타이머는 독립 자동 승인 팝업을 중복 띄우지 않는다.
                                 if let Ok(Some(created)) =
@@ -1753,6 +1818,66 @@ impl Main {
                 )
                 .hazard(with_hazard)
                 .aria_label(aria)
+                .actions(actions)
+                .theme(t)
+                .into_any_element()
+            }
+            Modal::Pin(view) => {
+                let (title_ko, cancel_fh, save_fh) = {
+                    let v = view.read(cx);
+                    (
+                        v.title_ko(),
+                        v.cancel_focus().clone(),
+                        v.save_focus().clone(),
+                    )
+                };
+                let view_save = view.clone();
+                let actions = vec![
+                    HudButton::new("pin-cancel", tr::cancel(), "CANCEL")
+                        .theme(t)
+                        .track_focus(&cancel_fh)
+                        .accessibility_id("pin-cancel")
+                        .on_click(cx.listener(|m, _, w, cx| m.close_top_modal(w, cx)))
+                        .into_any_element(),
+                    HudButton::new("pin-save", tr::save(), "SAVE")
+                        .go()
+                        .theme(t)
+                        .track_focus(&save_fh)
+                        .accessibility_id("pin-save")
+                        .on_click(cx.listener(move |m, _, w, cx| {
+                            let saved = view_save.update(cx, |v, cx| v.save(&m.ctx.store, w, cx));
+                            let Some(saved) = saved else {
+                                return;
+                            };
+                            m.close_top_modal(w, cx);
+                            // 추가 폼에서 왔으면 그 폼도 닫는다.
+                            if saved.created && matches!(m.modals.last(), Some(Modal::Form(_))) {
+                                m.close_top_modal(w, cx);
+                            }
+                            m.selected = Some(saved.id);
+                            m.dismissed_finished = None;
+                            m.view_mode = ViewMode::Hud;
+                            m.push_notice(
+                                NoticeData {
+                                    title_ko: tr::pin_saved(saved.count).into(),
+                                    title_en: "LOCAL PIN SAVED".into(),
+                                    body: tr::pin_local_only().into(),
+                                    tone: NoticeTone::Success,
+                                },
+                                cx,
+                            );
+                            m.reload(cx);
+                        }))
+                        .into_any_element(),
+                ];
+                HudDialogFrame::new(
+                    ("pin-dialog", idx),
+                    title_ko,
+                    "LOCAL PIN",
+                    600.0,
+                    view.clone(),
+                )
+                .aria_label(title_ko)
                 .actions(actions)
                 .theme(t)
                 .into_any_element()
@@ -1810,6 +1935,12 @@ impl Main {
                 )
                 .into_any_element()
             }
+            Modal::QuitConfirm(state) => render_quit_dialog(
+                state,
+                cx.listener(|m, _, w, cx| m.close_top_modal(w, cx)),
+                cx.listener(|m, _, _, cx| m.quit_now(cx)),
+            )
+            .into_any_element(),
             Modal::Settings(dlg) => {
                 let (cancel_fh, save_fh) = {
                     let s = dlg.read(cx);
@@ -1971,11 +2102,8 @@ impl Main {
                 .track_focus(&self.quit_focus)
                 .tab_stop(true)
                 .accessibility_id("quit")
-                .on_click(cx.listener(|m, _, _, cx| {
-                    m.approval.close(cx);
-                    close_minibar(&m.mini_bar, cx);
-                    debug_notify::mark("quit", false);
-                    cx.quit();
+                .on_click(cx.listener(|m, _, w, cx| {
+                    m.request_quit(w, cx);
                 }))
                 .into_any_element()
         } else {
@@ -1985,13 +2113,59 @@ impl Main {
                 .track_focus(&self.quit_focus)
                 .tab_stop(true)
                 .accessibility_id("quit")
-                .on_click(cx.listener(|m, _, _, cx| {
-                    m.approval.close(cx);
-                    close_minibar(&m.mini_bar, cx);
-                    debug_notify::mark("quit", false);
-                    cx.quit();
+                .on_click(cx.listener(|m, _, w, cx| {
+                    m.request_quit(w, cx);
                 }))
                 .into_any_element()
+        };
+
+        // 켜진 모드에 맞는 진입 버튼 하나: client = 서버 연결, server = 관제창, local = 없음.
+        let mode_btn: Option<AnyElement> = match cx.global::<Runtime>().active() {
+            Mode::Client => Some(
+                div()
+                    .flex_none()
+                    .occlude()
+                    .child(
+                        HudButton::new(
+                            "hdr-network",
+                            if narrow_hdr { "NET" } else { managed::title() },
+                            "LINK",
+                        )
+                        .small()
+                        .theme(*t)
+                        .track_focus(&self.network_focus)
+                        .tab_stop(true)
+                        .accessibility_id("network")
+                        .aria_label(managed::title())
+                        .on_click(|_, _, cx| managed::start(true, cx)),
+                    )
+                    .into_any_element(),
+            ),
+            Mode::Server => Some(
+                div()
+                    .flex_none()
+                    .occlude()
+                    .child(
+                        HudButton::new(
+                            "hdr-console",
+                            if narrow_hdr {
+                                "SRV"
+                            } else {
+                                tr::server_console()
+                            },
+                            "SERVER",
+                        )
+                        .small()
+                        .theme(*t)
+                        .track_focus(&self.network_focus)
+                        .tab_stop(true)
+                        .accessibility_id("server-console")
+                        .aria_label(tr::server_console())
+                        .on_click(|_, _, cx| runtime::open_console(cx)),
+                    )
+                    .into_any_element(),
+            ),
+            Mode::Local => None,
         };
 
         let close_aria = match self.settings.close_action {
@@ -2090,9 +2264,51 @@ impl Main {
                         ),
                 ),
             )
+            .children(mode_btn)
             .child(div().flex_none().occlude().child(settings_btn))
             .child(div().flex_none().occlude().child(quit_btn))
             .child(win_controls)
+    }
+
+    /// 켜진 모드에 관한 알림: 의무 때문에 client로 돈다 / 서버를 시작하지 못했다 등. 다음 시작까지 계속 보인다.
+    fn render_runtime_bands(&self, t: &HudTheme, cx: &Context<Self>) -> Vec<Div> {
+        let rt = cx.global::<Runtime>();
+        let mut out = Vec::new();
+        if let Some(e) = &rt.start_error {
+            out.push(render_notice_band(
+                t,
+                true,
+                tr::server_start_failed(),
+                "SERVER START FAILED",
+                tr::server_start_failed_body(tr::mode_name(rt.startup.configured), e),
+            ));
+        }
+        let configured = tr::mode_name(rt.startup.configured);
+        match &rt.startup.notice {
+            Some(ModeNotice::ForcedClient { pending }) => out.push(render_notice_band(
+                t,
+                false,
+                tr::forced_client(),
+                "RUNNING AS CLIENT",
+                tr::forced_client_body(configured, pending),
+            )),
+            Some(ModeNotice::Ambiguous) => out.push(render_notice_band(
+                t,
+                false,
+                tr::mode_ambiguous(),
+                "MODE NOT SET",
+                tr::mode_ambiguous_body().to_string(),
+            )),
+            Some(ModeNotice::ObligationsUnreadable(e)) => out.push(render_notice_band(
+                t,
+                true,
+                tr::obligations_unreadable(),
+                "OBLIGATIONS UNREADABLE",
+                tr::diagnostic(e),
+            )),
+            None => {}
+        }
+        out
     }
 
     fn render_error_band(&self, err: &str, t: &HudTheme) -> Div {
@@ -2444,10 +2660,62 @@ impl Render for Main {
                     .as_deref()
                     .map(|e| self.render_error_band(e, &t)),
             )
+            .children(self.render_runtime_bands(&t, cx))
             .child(body)
             .children(modals)
             .children(notice_stack)
     }
+}
+
+/// 모드 알림 띠. `danger`이면 위험색, 아니면 주의색(amber).
+fn render_notice_band(
+    t: &HudTheme,
+    danger: bool,
+    title: &'static str,
+    en: &'static str,
+    body: String,
+) -> Div {
+    let color = if danger { t.danger } else { t.amber };
+    div()
+        .mx(px(dim::S4))
+        .mt(px(dim::S4))
+        .px(px(14.))
+        .pl(px(10.))
+        .py(px(10.))
+        .border_2()
+        .border_color(color)
+        .rounded(px(dim::RADIUS))
+        .flex()
+        .items_center()
+        .gap(px(14.))
+        .child(hazard(7.0, 14.0, color).w(px(30.)).h(px(48.)).flex_none())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(dim::S2))
+                        .child(div().text_color(t.ink).hud_type(HudType::Sub).child(title))
+                        .children(tr::secondary(|| {
+                            div()
+                                .text_color(t.ink_soft)
+                                .hud_type(HudType::EnMicro)
+                                .child(en)
+                        })),
+                )
+                .child(
+                    div()
+                        .text_color(t.ink_soft)
+                        .hud_type(HudType::Note)
+                        .child(body),
+                ),
+        )
 }
 
 fn primary_work_bounds(cx: &App) -> Bounds<gpui::Pixels> {
@@ -2932,6 +3200,297 @@ impl RedAlerts {
     }
 }
 
+// ───── 로컬 PIN 미확인 회차 창 (계획 §2·§6 03) ─────
+
+/// 회차 하나를 가리키는 적색 경보 id(타이머 id와 겹치지 않게).
+fn pin_key(a: &Alert) -> String {
+    format!("pin:{}@{}", a.timer, a.at)
+}
+
+/// 확인창은 항상 띄운다. 배너·테두리 글로우는 확인창이 대신한다. 소리·적색·토스트는 설정을 따른다.
+fn pin_dispatch(a: &Alert, cfg: &Settings) -> NotifyDispatch {
+    let n = Notice {
+        timer_id: a.timer.clone(),
+        title: a.title.clone(),
+        body: FIRED_BODY.into(),
+        kind: NoticeKind::Fired,
+        schedule_kind: Some(a.kind),
+        notify_override: a.notify.clone(),
+    };
+    let mut d = resolve_notify_dispatch(&n, cfg);
+    d.app_popup = true;
+    d.banner = false;
+    d.edge_glow = false;
+    d
+}
+
+/// 미확인 회차를 모두 담는 창 하나. 창이 없어져도 회차는 장부에 남아 다시 연다.
+#[derive(Default)]
+struct PinWindow {
+    handle: Option<AnyWindowHandle>,
+    view: Option<Entity<PinAlertView>>,
+    opening: bool,
+    /// 창 생성 실패 뒤 다시 열 시각(표시 실패: 반복음 없이 기다린다).
+    retry_at: Option<std::time::Instant>,
+    /// 이미 알린(소리·토스트) 회차와 그때의 경보 조합. 앱을 다시 켜면 다시 알린다.
+    known: BTreeMap<String, NotifyDispatch>,
+}
+
+type SharedPins = Rc<RefCell<PinWindow>>;
+
+/// 새 회차 알림: 음소거가 아니면 소리(반복음은 적색 경보 그룹)·토스트. 창이 뜬 뒤에만 부른다.
+fn pin_announce(a: &Alert, d: NotifyDispatch, alerts: &Rc<RefCell<RedAlerts>>, cx: &mut App) {
+    if a.muted {
+        return;
+    }
+    if let Some((cue, sound_on)) = d.sound_event
+        && d.loop_sound().is_none()
+    {
+        sound::handle_event_at(cue, sound_on, d.volume);
+    }
+    if d.red {
+        let mut group = alerts.borrow_mut();
+        group.active.push(ActiveAlert {
+            id: pin_key(a),
+            dispatch: d,
+            message: a.message.clone(),
+        });
+        group.refresh(cx);
+    }
+    if d.os_toast {
+        let title = a.title.clone();
+        let body = tr::pin_toast().to_owned();
+        let delivery = cx.background_spawn(async move { toast(&title, &body) });
+        cx.spawn(async move |_| {
+            if let Err(e) = delivery.await {
+                eprintln!("{}", tr::toast_error(e));
+            }
+        })
+        .detach();
+    }
+}
+
+fn pin_silence(key: &str, alerts: &Rc<RefCell<RedAlerts>>, cx: &mut App) {
+    let mut group = alerts.borrow_mut();
+    let before = group.active.len();
+    group.active.retain(|x| x.id != key);
+    if group.active.len() != before {
+        group.refresh(cx);
+    }
+}
+
+fn pin_mark_shown(store: &Store, alerts: &[Alert], cx: &mut App) {
+    let keys: Vec<(String, Timestamp)> = alerts
+        .iter()
+        .filter(|a| !a.shown)
+        .map(|a| (a.timer.clone(), a.at))
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+    let store = store.clone();
+    cx.background_spawn(async move {
+        for (id, at) in keys {
+            if let Err(e) = local_pin::mark_shown(&store, &id, at) {
+                eprintln!("로컬 PIN 표시 기록 실패 {id}@{at}: {e}");
+            }
+        }
+    })
+    .detach();
+}
+
+/// 장부의 미확인 목록에 창을 맞춘다(1초마다).
+fn sync_pins(
+    ctx: &Ctx,
+    pins: &SharedPins,
+    alerts: &Rc<RefCell<RedAlerts>>,
+    settings: &SharedSettings,
+    list: Vec<Alert>,
+    cx: &mut App,
+) {
+    let cfg = settings.borrow().clone();
+    let items: Vec<PinItem> = list
+        .iter()
+        .map(|a| PinItem {
+            alert: a.clone(),
+            red: pin_dispatch(a, &cfg).red,
+        })
+        .collect();
+    // 다른 경로로 닫힌 회차(다른 창·재시작 전 확인)의 효과를 정리한다.
+    let live: Vec<String> = list.iter().map(pin_key).collect();
+    let gone: Vec<String> = pins
+        .borrow()
+        .known
+        .keys()
+        .filter(|k| !live.contains(k))
+        .cloned()
+        .collect();
+    for k in &gone {
+        pins.borrow_mut().known.remove(k);
+        pin_silence(k, alerts, cx);
+    }
+
+    let (handle, view, opening, retry_at) = {
+        let st = pins.borrow();
+        (st.handle, st.view.clone(), st.opening, st.retry_at)
+    };
+    // 사용자가 OS로 창을 없앴으면 다시 연다(회차는 그대로).
+    let handle = handle.filter(|h| cx.windows().contains(h));
+    if handle.is_none() && view.is_some() {
+        let mut st = pins.borrow_mut();
+        st.handle = None;
+        st.view = None;
+    }
+    if let (Some(h), Some(v)) = (handle, view.clone()) {
+        if items.is_empty() {
+            if !v.read(cx).lingers() {
+                let _ = h.update(cx, |_, w, _| w.remove_window());
+                let mut st = pins.borrow_mut();
+                st.handle = None;
+                st.view = None;
+            }
+            return;
+        }
+        let shown = items.clone();
+        let _ = h.update(cx, |_, w, cx| {
+            v.update(cx, |p, cx| p.set_items(shown, w, cx))
+        });
+        pin_fresh(ctx, pins, alerts, &list, &cfg, cx);
+        return;
+    }
+    if items.is_empty() || opening || retry_at.is_some_and(|r| std::time::Instant::now() < r) {
+        return;
+    }
+    pins.borrow_mut().opening = true;
+    open_pin_window(ctx, pins, alerts, items, list, cfg, cx);
+}
+
+/// 창에 들어간 새 회차를 알리고 표시됨으로 기록한다.
+fn pin_fresh(
+    ctx: &Ctx,
+    pins: &SharedPins,
+    alerts: &Rc<RefCell<RedAlerts>>,
+    list: &[Alert],
+    cfg: &Settings,
+    cx: &mut App,
+) {
+    for a in list {
+        let key = pin_key(a);
+        if pins.borrow().known.contains_key(&key) {
+            continue;
+        }
+        let d = pin_dispatch(a, cfg);
+        pins.borrow_mut().known.insert(key, d);
+        pin_announce(a, d, alerts, cx);
+    }
+    pin_mark_shown(&ctx.store, list, cx);
+}
+
+fn open_pin_window(
+    ctx: &Ctx,
+    pins: &SharedPins,
+    alerts: &Rc<RefCell<RedAlerts>>,
+    items: Vec<PinItem>,
+    list: Vec<Alert>,
+    cfg: Settings,
+    cx: &mut App,
+) {
+    let store = ctx.store.clone();
+    let on_mute: MuteFn = {
+        let (pins, alerts) = (pins.clone(), alerts.clone());
+        Rc::new(move |a: &Alert, muted: bool, cx: &mut App| {
+            let key = pin_key(a);
+            if muted {
+                pin_silence(&key, &alerts, cx);
+                return;
+            }
+            let d = pins.borrow().known.get(&key).copied();
+            if let Some(d) = d.filter(|d| d.red) {
+                let mut group = alerts.borrow_mut();
+                group.active.push(ActiveAlert {
+                    id: key,
+                    dispatch: d,
+                    message: a.message.clone(),
+                });
+                group.refresh(cx);
+            }
+        })
+    };
+    let on_done: DoneFn = {
+        let (pins, alerts) = (pins.clone(), alerts.clone());
+        Rc::new(move |a: &Alert, cx: &mut App| {
+            let key = pin_key(a);
+            pins.borrow_mut().known.remove(&key);
+            pin_silence(&key, &alerts, cx);
+        })
+    };
+    let slot = pins.clone();
+    #[cfg(windows)]
+    let titlebar = Some(TitlebarOptions {
+        title: Some("seal-timer · LOCAL PIN".into()),
+        appears_transparent: true,
+        traffic_light_position: None,
+    });
+    #[cfg(not(windows))]
+    let titlebar = None;
+    let open = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(PIN_W), px(PIN_H)),
+                cx,
+            ))),
+            window_decorations: Some(WindowDecorations::Client),
+            kind: WindowKind::Normal,
+            // 키 입력을 가로채지 않는다: 사용자가 창을 눌러 활성화한 뒤 입력한다.
+            focus: false,
+            show: true,
+            is_resizable: false,
+            is_minimizable: false,
+            titlebar,
+            ..Default::default()
+        },
+        move |window, cx| {
+            #[cfg(windows)]
+            strip_resize_and_maximize(window);
+            let view = cx.new(|cx| PinAlertView::new(store, items, on_mute, on_done, window, cx));
+            let for_close = view.clone();
+            // 닫기 요청(Alt+F4·OS)은 확인이 아니다: 미확인이면 닫지 않고 안내한다.
+            window.on_window_should_close(cx, move |_, cx| {
+                for_close.update(cx, |v, cx| v.refuse_close(cx))
+            });
+            {
+                let mut st = slot.borrow_mut();
+                st.handle = Some(Window::window_handle(window));
+                st.view = Some(view.clone());
+            }
+            cx.new(|cx| Root::new(view, window, cx))
+        },
+    );
+    let (ctx, pins, alerts) = (ctx.clone(), pins.clone(), alerts.clone());
+    cx.spawn(async move |cx| {
+        let opened = open.await;
+        cx.update(|cx| {
+            pins.borrow_mut().opening = false;
+            match opened {
+                Ok(_) => {
+                    pins.borrow_mut().retry_at = None;
+                    pin_fresh(&ctx, &pins, &alerts, &list, &cfg, cx);
+                }
+                Err(error) => {
+                    // 표시 실패: 반복음·적색 효과를 시작하지 않고 30초 뒤 다시 연다.
+                    eprintln!("로컬 PIN 확인창 열기 실패: {error}");
+                    let mut st = pins.borrow_mut();
+                    st.handle = None;
+                    st.view = None;
+                    st.retry_at = Some(std::time::Instant::now() + Duration::from_secs(30));
+                }
+            }
+        });
+    })
+    .detach();
+}
+
 fn open_popup(
     ctx: &Ctx,
     notice: Notice,
@@ -3125,8 +3684,11 @@ pub fn run(
     mut notice_rx: UnboundedReceiver<Notice>,
     auto_toast: bool,
     hidden: bool,
+    rt: Runtime,
 ) {
     gpui_platform::application().run(move |cx: &mut App| {
+        let (server_on, client_on) = rt.active().runs();
+        cx.set_global(rt);
         gpui_component::init(cx);
         // GPUI의 기본값은 false다. 시작할 때 OS 접근성 설정을 모든 창에 한 번 적용한다.
         #[cfg(windows)]
@@ -3170,13 +3732,14 @@ pub fn run(
         // 요구 1(UC-22): 시스템 트레이 상주 + 네이티브 우클릭 메뉴(열기 / 설정… / 종료).
         let init_timers = ctx.store.list(Timestamp::now()).unwrap_or_default();
         let (init_tray_state, init_tray_tip) = compute_tray_state(&init_timers, &Zoned::now());
-        let (tray_ctrl, mut tray_rx) = match TrayController::new(init_tray_state, &init_tray_tip) {
-            Ok((ctrl, rx)) => (Some(ctrl), Some(rx)),
-            Err(e) => {
-                eprintln!("{}", tr::tray_error(e));
-                (None, None)
-            }
-        };
+        let (tray_ctrl, mut tray_rx) =
+            match TrayController::new(init_tray_state, &init_tray_tip, server_on) {
+                Ok((ctrl, rx)) => (Some(ctrl), Some(rx)),
+                Err(e) => {
+                    eprintln!("{}", tr::tray_error(e));
+                    (None, None)
+                }
+            };
         let tray: SharedTray = Rc::new(RefCell::new(tray_ctrl));
         let mini_bar: SharedMiniBar = Rc::new(RefCell::new(None));
 
@@ -3212,8 +3775,6 @@ pub fn run(
         let main_tray = tray.clone();
         let main_mini = mini_bar.clone();
         let main_approval = approval.clone();
-        let close_mini = mini_bar.clone();
-        let close_approval = approval.clone();
         let tray_mini = mini_bar.clone();
         let tray_approval = approval.clone();
         let wake_mini = mini_bar.clone();
@@ -3268,12 +3829,9 @@ pub fn run(
                             view_for_close.update(cx, |m, cx| m.set_live(false, cx));
                             false
                         }
+                        // 서버가 켜져 있으면 확인 모달이 열리고 창은 그대로 둔다(취소하면 계속 동작).
                         CloseOutcome::QuitApp { .. } => {
-                            close_approval.close(cx);
-                            close_minibar(&close_mini, cx);
-                            debug_notify::mark("quit", false);
-                            cx.quit();
-                            true
+                            view_for_close.update(cx, |m, cx| m.request_quit(window, cx))
                         }
                     }
                 });
@@ -3282,6 +3840,10 @@ pub fn run(
         );
         if !hidden {
             cx.activate(true);
+            // 서버 모드를 창과 함께 시작하면 관제창도 연다. `--hidden`(자동 시작)이면 요청할 때까지 열지 않는다.
+            if server_on {
+                runtime::open_console(cx);
+            }
         }
         if auto_toast && let Err(e) = toast("seal-timer", tr::toast_check()) {
             eprintln!("{}", tr::toast_error(e));
@@ -3293,6 +3855,34 @@ pub fn run(
             Rc::new(RefCell::new(BannerSlotTable::new(MAX_BANNER_SLOTS)));
         let edge_glow_slot: EdgeGlowSlot = Rc::new(RefCell::new(None));
         let alerts = Rc::new(RefCell::new(RedAlerts::default()));
+        managed::init(
+            ctx.store.dir().to_path_buf(),
+            shared_settings.clone(),
+            alerts.clone(),
+            client_on,
+            cx,
+        );
+        // 로컬 PIN: 1초마다 장부의 미확인 회차를 읽어 확인창을 맞춘다(시작 시 미확인 복원 포함).
+        let pin_ctx = ctx.clone();
+        let pin_alerts = alerts.clone();
+        let pin_settings = shared_settings.clone();
+        let pins: SharedPins = Rc::default();
+        cx.spawn(async move |cx| {
+            loop {
+                let store = pin_ctx.store.clone();
+                let read = cx
+                    .background_spawn(async move { local_pin::pending(&store, Timestamp::now()) })
+                    .await;
+                match read {
+                    Ok(list) => cx.update(|cx| {
+                        sync_pins(&pin_ctx, &pins, &pin_alerts, &pin_settings, list, cx)
+                    }),
+                    Err(e) => eprintln!("로컬 PIN 장부 읽기 실패: {e}"),
+                }
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+            }
+        })
+        .detach();
         cx.spawn(async move |cx| {
             while let Some(n) = notice_rx.next().await {
                 cx.update(|cx| {
@@ -3418,6 +4008,7 @@ pub fn run(
                                     })
                                     .ok();
                             }
+                            TrayCmd::Console => runtime::open_console(cx),
                             TrayCmd::Settings => {
                                 close_minibar(&mb_tray, cx);
                                 handle_tray
@@ -3433,10 +4024,27 @@ pub fn run(
                                     .ok();
                             }
                             TrayCmd::Quit => {
-                                tray_approval.close(cx);
-                                close_minibar(&mb_tray, cx);
-                                debug_notify::mark("quit", false);
-                                cx.quit();
+                                // 서버가 켜져 있으면 창을 앞으로 가져와 종료 확인을 띄운다. 취소하면 창만 남는다.
+                                let confirm_in = main_opt.clone().filter(|_| {
+                                    needs_quit_confirm(cx.global::<Runtime>().active())
+                                });
+                                if let Some(m) = confirm_in {
+                                    close_minibar(&mb_tray, cx);
+                                    handle_tray
+                                        .update(cx, |_, window, cx| {
+                                            show_and_activate(window, cx);
+                                            m.update(cx, |m, cx| {
+                                                m.set_live(true, cx);
+                                                m.request_quit(window, cx);
+                                            });
+                                        })
+                                        .ok();
+                                } else {
+                                    tray_approval.close(cx);
+                                    close_minibar(&mb_tray, cx);
+                                    debug_notify::mark("quit", false);
+                                    cx.quit();
+                                }
                             }
                         });
                     }

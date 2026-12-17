@@ -14,7 +14,10 @@ use seal_timer::settings::{AlertTone, Volume};
 
 pub const SOUND_LOG_ENV: &str = "SEAL_TIMER_SOUND_LOG";
 
-// 동시 경보 중 CODE 102가 일반 사이렌보다 우선한다.
+#[cfg(any(windows, target_os = "macos", test))]
+#[path = "code102.rs"]
+mod code102;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SoundCue {
     Countdown,
@@ -23,7 +26,6 @@ pub enum SoundCue {
     Failed,
     Approval,
     Ding,
-    Siren,
     Code102,
     Code102Loop,
 }
@@ -43,7 +45,6 @@ impl SoundCue {
         match tone {
             AlertTone::Standard => kind.into(),
             AlertTone::Ding => Self::Ding,
-            AlertTone::Siren => Self::Siren,
             AlertTone::Code102 => Self::Code102,
         }
     }
@@ -56,7 +57,6 @@ impl SoundCue {
             Self::Failed => "failed",
             Self::Approval => "approval",
             Self::Ding => "ding",
-            Self::Siren => "siren",
             Self::Code102 | Self::Code102Loop => "code102",
         }
     }
@@ -69,7 +69,6 @@ impl SoundCue {
             Self::Failed => 560,
             Self::Approval => 290,
             Self::Ding => 260,
-            Self::Siren => 1900,
             Self::Code102 => 1320,
             Self::Code102Loop => 10565,
         }
@@ -83,7 +82,6 @@ impl SoundCue {
             Self::Failed => "eva_command_fault",
             Self::Approval => "eva_approval_ping",
             Self::Ding => "glass_ding",
-            Self::Siren => "red_alert_sweep",
             Self::Code102 | Self::Code102Loop => "emergency_code_102",
         }
     }
@@ -114,23 +112,19 @@ pub fn handle_fired(kind: ScheduleKind, sound_on: bool) {
 #[cfg(any(windows, target_os = "macos", test))]
 pub const SAMPLE_RATE: u32 = 44_100;
 
-// 개인 테마에 설치된 원본 PCM만 사용한다. 외부 파일을 검증 없이 PlaySound에 넘기지 않는다.
 #[cfg(any(windows, target_os = "macos", test))]
 fn code102_source() -> Option<&'static [u8]> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    static SOURCE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-    SOURCE
-        .get_or_init(|| {
-            let file =
-                std::fs::File::open(seal_timer::home().ok()?.join("theme/code102.wav")).ok()?;
-            let mut bytes = Vec::new();
-            file.take(2_000_000).read_to_end(&mut bytes).ok()?;
-            (format!("{:x}", Sha256::digest(&bytes))
-                == "9ad2215bc4b83a76cf4a904c52c71f93407c18259e4bacc3af938a05409a3944")
-                .then_some(bytes)
-        })
-        .as_deref()
+    static BUNDLED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/code102.wav"));
+    if !BUNDLED.is_empty() {
+        return Some(BUNDLED);
+    }
+    // 외부 테마는 성공한 읽기만 캐시해 앱 실행 후 설치한 원음도 바로 쓴다.
+    static SOURCE: OnceLock<Vec<u8>> = OnceLock::new();
+    if let Some(wav) = SOURCE.get() {
+        return Some(wav);
+    }
+    let wav = code102::read(&seal_timer::home().ok()?.join("theme/code102.wav"))?;
+    Some(SOURCE.get_or_init(|| wav))
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
@@ -188,20 +182,11 @@ fn synthesize_at(cue: SoundCue, volume: Volume) -> Vec<u8> {
     let (body, index, click, pulses): (f64, f64, f64, &[Pulse]) = match cue {
         SoundCue::Code102 | SoundCue::Code102Loop => {
             return code102_source().map_or_else(
-                || synthesize_at(SoundCue::Siren, volume),
+                || synthesize_at(SoundCue::Alarm, volume),
                 |src| code102_wav(src, cue, volume),
             );
         }
         SoundCue::Ding => (0., 0., 0., &[Pulse(0, 260, 1175., 1175., 1., 69., 0.60)]),
-        SoundCue::Siren => (
-            0.5,
-            0.,
-            0.,
-            &[
-                Pulse(0, 860, 335., 705., 1., 3000., 0.86),
-                Pulse(1040, 860, 335., 705., 1., 3000., 0.86),
-            ],
-        ),
         SoundCue::Countdown => (
             0.5,
             0.82,
@@ -282,24 +267,17 @@ fn synthesize_at(cue: SoundCue, volume: Volume) -> Vec<u8> {
             let t = f64::from(j) / rate;
             let m = 1000.0 * t;
             // 순간 주파수가 아니라 지수 활주의 적분으로 위상을 구한다.
-            let phi = if cue == SoundCue::Siren {
-                // 한 번 부드럽게 상승했다 하강하는 주파수 곡선을 적분한다.
-                let sweep = TAU * 1000. / f64::from(length);
-                TAU * (f0 * t + (f1 - f0) * (t - (sweep * t).sin() / sweep) / 2.)
-            } else {
-                TAU * (f1 * t + (f0 - f1) * (glide / 1000.) * (1. - (-m / glide).exp()))
-            };
+            let phi = TAU * (f1 * t + (f0 - f1) * (glide / 1000.) * (1. - (-m / glide).exp()));
             let e = (-m / decay).exp();
             let metal = (2.71 * phi + index * (-m / 32.).exp() * (1.46 * phi).sin()).sin();
             let resonance = (body * phi).sin() * smooth(m / 12.);
             let carrier = match cue {
-                SoundCue::Alarm | SoundCue::Failed | SoundCue::Siren => {
+                SoundCue::Alarm | SoundCue::Failed => {
                     phi.sin() + 0.32 * (3. * phi).sin() + 0.15 * (5. * phi).sin()
                 }
                 _ => phi.sin(),
             };
             let gate = match cue {
-                SoundCue::Siren => smooth(m / 68.) * (0.93 + 0.07 * (TAU * 5.5 * t).cos()),
                 SoundCue::Alarm => 0.81 + 0.19 * (TAU * 19. * t).cos(),
                 SoundCue::Failed => 0.80 + 0.20 * (TAU * 24. * t).cos(),
                 _ => 1.,
@@ -309,9 +287,6 @@ fn synthesize_at(cue: SoundCue, volume: Volume) -> Vec<u8> {
                 * (-m / 2.8).exp();
             let raw = match cue {
                 SoundCue::Ding => gain * e * (phi.sin() + 0.18 * e * (2.76 * phi).sin()),
-                SoundCue::Siren => {
-                    gain * gate * e * (0.80 * carrier + 0.28 * resonance + 0.14 * (2. * phi).sin())
-                }
                 _ => {
                     gain * (gate
                         * e
@@ -437,9 +412,20 @@ const CUE_COUNT: usize = SoundCue::Code102Loop as usize + 1;
 #[cfg(any(windows, target_os = "macos", test))]
 type Cache<T> = [[OnceLock<Vec<T>>; 3]; CUE_COUNT];
 
+// 원음이 없는 공개 빌드에서도 기본음을 CODE 102 슬롯에 저장하지 않는다.
+#[cfg(any(windows, target_os = "macos", test))]
+fn cache_cue(cue: SoundCue) -> SoundCue {
+    if matches!(cue, SoundCue::Code102 | SoundCue::Code102Loop) && code102_source().is_none() {
+        SoundCue::Alarm
+    } else {
+        cue
+    }
+}
+
 #[cfg(any(windows, test))]
 fn cached_wav_u16(cue: SoundCue, volume: Volume) -> &'static [u16] {
     static SLOTS: Cache<u16> = [const { [const { OnceLock::new() }; 3] }; CUE_COUNT];
+    let cue = cache_cue(cue);
     SLOTS[cue as usize][volume as usize].get_or_init(|| {
         synthesize_at(cue, volume)
             .as_chunks::<2>()
@@ -494,6 +480,7 @@ fn siren_until_request(
 #[cfg(any(target_os = "macos", test))]
 fn cached_wav_bytes(cue: SoundCue, volume: Volume) -> &'static [u8] {
     static SLOTS: Cache<u8> = [const { [const { OnceLock::new() }; 3] }; CUE_COUNT];
+    let cue = cache_cue(cue);
     SLOTS[cue as usize][volume as usize].get_or_init(|| synthesize_at(cue, volume))
 }
 
@@ -573,7 +560,6 @@ mod tests {
             (SoundCue::Failed, 24696, 420..=620),
             (SoundCue::Approval, 12789, 220..=360),
             (SoundCue::Ding, 11466, 220..=300),
-            (SoundCue::Siren, 83790, 1800..=2000),
         ] {
             let wav = synthesize_cue_wav(cue);
             assert_eq!(wav.len(), 44 + frames * 2);
@@ -638,7 +624,6 @@ mod tests {
             (SoundCue::Alarm, 190, 260),
             (SoundCue::Alarm, 450, 520),
             (SoundCue::Failed, 200, 220),
-            (SoundCue::Siren, 860, 1040),
         ] {
             assert_eq!(energy(cue, from, to), 0);
             assert!(energy(cue, to, to + 40) > 0);
@@ -650,9 +635,11 @@ mod tests {
     fn code102_keeps_stereo_source_and_limits_the_preview() {
         let loop_cue = SoundCue::Code102Loop;
         let Some(source) = code102_source() else {
+            assert!(option_env!("SEAL_TIMER_CODE102_WAV").is_none());
+            assert_eq!(cache_cue(loop_cue), SoundCue::Alarm);
             assert!(
                 synthesize_at(loop_cue, Volume::Normal)
-                    == synthesize_at(SoundCue::Siren, Volume::Normal)
+                    == synthesize_at(SoundCue::Alarm, Volume::Normal)
             );
             return;
         };
@@ -662,7 +649,9 @@ mod tests {
             SAMPLE_RATE
         );
         assert_eq!(source.len(), 44 + 465920 * 4);
+        assert_eq!(cache_cue(loop_cue), loop_cue);
         assert!(synthesize_at(loop_cue, Volume::Normal) == source);
+        assert!(cached_wav_bytes(loop_cue, Volume::Normal) == source);
         assert!(
             cached_wav_u16(loop_cue, Volume::Normal)
                 .iter()
@@ -691,7 +680,7 @@ mod tests {
 
     #[test]
     fn volume_steps_are_distinct_and_peak_bounded() {
-        for cue in [SoundCue::Ding, SoundCue::Countdown, SoundCue::Siren] {
+        for cue in [SoundCue::Ding, SoundCue::Countdown, SoundCue::Alarm] {
             let [low, normal, high] = [Volume::Low, Volume::Normal, Volume::High].map(|volume| {
                 cached_wav_bytes(cue, volume)[44..]
                     .as_chunks::<2>()

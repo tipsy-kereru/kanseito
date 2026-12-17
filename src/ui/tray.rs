@@ -27,6 +27,8 @@ pub enum TrayState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayCmd {
     Open,
+    /// `server` 모드에서만: 서버 관제창 열기/앞으로.
+    Console,
     Settings,
     Quit,
 }
@@ -85,6 +87,7 @@ mod imp {
         tray: TrayIcon,
         icons: [Icon; 3],
         open_item: MenuItem,
+        console_item: Option<MenuItem>,
         settings_item: MenuItem,
         quit_item: MenuItem,
         language: tr::UiLang,
@@ -110,6 +113,7 @@ mod imp {
         pub fn new(
             initial_state: TrayState,
             initial_tooltip: &str,
+            server: bool,
         ) -> Result<(Self, UnboundedReceiver<TrayCmd>), String> {
             let icons = [
                 load_icon(PNG_NORMAL)?,
@@ -120,12 +124,17 @@ mod imp {
             let open_item = MenuItem::new(tr::open(), true, None);
             let settings_item = MenuItem::new(tr::tray_settings(), true, None);
             let quit_item = MenuItem::new(tr::tray_quit(), true, None);
+            let console_item = server.then(|| MenuItem::new(tr::tray_console(), true, None));
             let open_id: MenuId = open_item.id().clone();
+            let console_id: Option<MenuId> = console_item.as_ref().map(|i| i.id().clone());
             let settings_id: MenuId = settings_item.id().clone();
             let quit_id: MenuId = quit_item.id().clone();
 
             let menu = Menu::new();
             menu.append(&open_item).map_err(tr::menu_error)?;
+            if let Some(item) = &console_item {
+                menu.append(item).map_err(tr::menu_error)?;
+            }
             menu.append(&settings_item).map_err(tr::menu_error)?;
             menu.append(&PredefinedMenuItem::separator())
                 .map_err(tr::separator_error)?;
@@ -136,6 +145,8 @@ mod imp {
             MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
                 let cmd = if event.id == open_id {
                     Some(TrayCmd::Open)
+                } else if console_id.as_ref() == Some(&event.id) {
+                    Some(TrayCmd::Console)
                 } else if event.id == settings_id {
                     Some(TrayCmd::Settings)
                 } else if event.id == quit_id {
@@ -177,6 +188,7 @@ mod imp {
                     tray,
                     icons,
                     open_item,
+                    console_item,
                     settings_item,
                     quit_item,
                     language: tr::lang(),
@@ -198,6 +210,9 @@ mod imp {
             if changed {
                 self.language = tr::lang();
                 self.open_item.set_text(tr::open());
+                if let Some(item) = &self.console_item {
+                    item.set_text(tr::tray_console());
+                }
                 self.settings_item.set_text(tr::tray_settings());
                 self.quit_item.set_text(tr::tray_quit());
             }
@@ -220,6 +235,7 @@ mod imp {
         pub fn new(
             _initial_state: TrayState,
             _initial_tooltip: &str,
+            _server: bool,
         ) -> Result<(Self, UnboundedReceiver<TrayCmd>), String> {
             let (_tx, rx) = unbounded();
             Ok((TrayController, rx))
@@ -257,6 +273,7 @@ mod tests {
             last_due: None,
             retry_at: None,
             approved_at: None,
+            pin_left: None,
             notify: Default::default(),
         }
     }

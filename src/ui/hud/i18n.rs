@@ -2,6 +2,7 @@
 //! format it here on delivery, never translate timer data or command text.
 use UiLang::*;
 use jiff::{Timestamp, Zoned};
+use seal_timer::mode::{Mode, Reject};
 use seal_timer::schedule::Schedule;
 use seal_timer::scheduler::{self, Notice, NoticeKind};
 pub use seal_timer::settings::UiLang;
@@ -200,7 +201,7 @@ catalog! {
     duration_label: ["시간", "時間", "时长", "DURATION"];
     interval_label: ["간격", "間隔", "间隔", "INTERVAL"];
     time: ["시각", "時刻", "时刻", "TIME"];
-    duration_example: ["예: 10m", "例：10m", "例如：10m", "e.g. 10m"];
+    duration_placeholder: ["0분", "0分", "0分钟", "0m"];
     duration_hint: ["1h30m = 1시간 30분 · 30s = 30초", "1h30m = 1時間30分 · 30s = 30秒", "1h30m = 1小时30分 · 30s = 30秒", "1h30m = 1 hour 30 min · 30s = 30 sec"];
     alarm_hint: ["예: 09:30", "例：09:30", "例如：09:30", "Example: 09:30"];
     time_hint: ["24시간 기준 (HH:MM)", "24時間制 (HH:MM)", "24小时制 (HH:MM)", "24-hour time (HH:MM)"];
@@ -259,14 +260,13 @@ catalog! {
     popup_label: ["외부 CLI·MCP 명령 등록 시 승인 팝업 자동 열기", "外部CLI・MCPの命令登録時に承認画面を自動表示", "外部 CLI、MCP 登记命令时自动打开审批窗口", "Open approval popup for external CLI/MCP commands"];
     popup_hint: ["꺼도 목록에서 \"승인…\"을 눌러 명령을 검토할 수 있습니다(기본 켜짐).", "オフでも一覧の「承認…」から手動承認できます（既定オン）。", "关闭后仍可通过主窗口列表的“批准…”手动审批（默认开启）。", "Off skips the popup. Review from the main list still works (on by default)."];
     tone_label: ["알림음", "通知音", "提示音", "Tone"];
-    ding: ["짧은 띵", "短いベル", "短铃", "Ding"];
+    ding: ["띵", "短いベル", "短铃", "Ding"];
     standard_tone: ["기본음", "標準音", "标准音", "Default"];
-    max_alert: ["최대 102", "最大 102", "最高 102", "MAX 102"];
+    max_alert: ["사이렌 (최대 102)", "サイレン (最大 102)", "警笛 (最高 102)", "Siren (MAX 102)"];
     emergency_102: ["비상사태", "非常事態", "紧急状态", "EMERGENCY"];
     code102_hold: ["팝업을 닫을 때까지 전체 화면 경보와 경고음이 계속됩니다.", "通知窓を閉じるまで全画面警報と警報音が続きます。", "关闭弹窗前，全屏警报和警报声会持续。", "Full-screen alert and sound repeat until you close the popup."];
     code102_silent: ["팝업을 닫을 때까지 전체 화면 경보가 계속됩니다. 무음", "通知窓を閉じるまで全画面警報を表示します。消音", "关闭弹窗前，全屏警报会持续。静音", "Silent full-screen alert until you close the popup."];
     code102_once: ["팝업 한 번 · 경고음 두 박자", "通知窓を1回表示・警報音2回", "弹窗一次，警报声两次", "One popup and two short pulses"];
-    siren: ["사이렌", "サイレン", "警笛", "Siren"];
     volume_label: ["음량", "音量", "音量", "Volume"];
     volume_low: ["작게", "小", "低", "Low"];
     volume_normal: ["보통", "中", "中", "Normal"];
@@ -277,8 +277,6 @@ catalog! {
     red_alert: ["적색 경보", "赤色警報", "红色警报", "Red alert"];
     pick_channels: ["직접 선택", "個別選択", "自选", "Custom"];
     alert_until_close: ["팝업을 닫을 때까지 화면이 붉게 표시됩니다.", "通知窓を閉じるまで画面を赤く表示します。", "关闭弹窗前，屏幕保持红色。", "The screen stays red until you close the popup."];
-    siren_until_close: ["팝업을 닫을 때까지 붉은 화면과 사이렌이 계속됩니다.", "通知窓を閉じるまで赤い画面とサイレンが続きます。", "关闭弹窗前，屏幕保持红色并循环播放警笛。", "The screen stays red and the siren repeats until you close the popup."];
-    siren_once: ["팝업 한 번 · 사이렌 한 번", "通知窓とサイレンを各1回", "弹窗一次，警笛播放一次", "One popup with one siren cycle"];
     popup_once: ["팝업 한 번", "通知窓を1回表示", "弹窗一次", "One popup"];
     alert_stop: ["경보 끄기", "警報停止", "停止警报", "Stop alert"];
     by_kind: ["종류별 발화 알림", "種別発動通知", "按类型触发通知", "NOTIFY BY TYPE"];
@@ -480,6 +478,136 @@ catalog! {
     tray_quit: ["종료", "終了", "退出", "Quit"];
     minute_short: ["분", "分", "分", "MIN"];
     second_short: ["초", "秒", "秒", "SEC"];
+
+    // 로컬 PIN(계획 §2·§6 04). PIN 원문은 어떤 문구에도 넣지 않는다.
+    pin_menu: ["PIN…", "PIN…", "PIN…", "PIN"];
+    pin_refill: ["PIN 추가 필요", "PIN追加が必要", "请补充 PIN", "Add PINs to resume"];
+    pin_last: ["마지막 PIN", "最後のPIN", "最后一个 PIN", "Last PIN"];
+    pin_setup: ["회차별 PIN 설정", "回ごとのPIN設定", "按次设置 PIN", "Per-occurrence PINs"];
+    pin_reuse_title: ["새 PIN으로 다시 시작", "新しいPINで再始動", "用新 PIN 重新开始", "Restart with new PINs"];
+    pin_toggle: ["로컬 PIN 확인", "ローカルPIN確認", "本地 PIN 确认", "Local PIN check"];
+    pin_toggle_hint: ["알림 전용 · 회차마다 미리 정한 4자리 PIN을 입력해야 닫힙니다", "通知専用 · 回ごとに決めた4桁PINを入力すると閉じます", "仅通知 · 每次输入预设的 4 位 PIN 才能关闭", "Notify only · Each occurrence closes only with its preset 4-digit PIN"];
+    pin_check: ["확인 방식", "確認方式", "确认方式", "Check"];
+    pin_plain: ["일반", "通常", "普通", "Plain"];
+    pin_entered: ["입력됨", "入力済", "已输入", "SET"];
+    pin_missing: ["미입력", "未入力", "未输入", "EMPTY"];
+    pin_keep_hint: ["비워 두면 기존 PIN 유지", "空欄なら既存PINを維持", "留空则保留原 PIN", "Leave blank to keep"];
+    pin_count_hint: ["단발은 한 개, 반복은 예약할 회차 수만큼 입력합니다", "単発は1つ、反復は予約する回数分を入力します", "单次输入 1 个，重复按预约次数输入", "One for a one-shot, one per occurrence for repeats"];
+    pin_ready(n,until): ["{n}회 예약 가능 · {until}까지", "{n}回予約可能 · {until}まで", "可预约 {n} 次 · 至 {until}", "{n} occurrences scheduled · until {until}"];
+    pin_progress(have,total): ["입력 {have} / {total} · 회차마다 서로 다른 PIN을 미리 정하세요", "入力 {have} / {total} · 回ごとに異なるPINを決めてください", "已输入 {have} / {total} · 请为每次预设不同的 PIN", "Entered {have} of {total} · Set a different PIN for each"];
+    pin_end_title: ["마지막 PIN을 사용하면", "最後のPINを使うと", "用完最后一个 PIN 后", "After the last PIN"];
+    pin_end_body: ["다음 회차는 보류됩니다. 새 PIN을 추가해야 다시 예약되며, 일반 확인으로 바뀌지 않습니다.", "次の回は保留されます。新しいPINを追加するまで予約されず、通常の確認には変わりません。", "下一次将被搁置。需添加新 PIN 才会重新预约，不会改为普通确认。", "The next occurrence is held. Add new PINs to schedule it again; it never falls back to a plain confirm."];
+    pin_local_only: ["이 PC 안에서만 확인합니다. 저장한 PIN은 다시 보여 주지 않습니다.", "このPC内でのみ確認します。保存したPINは再表示しません。", "仅在本机确认。保存后的 PIN 不会再次显示。", "Checked on this PC only. Saved PINs are never shown again."];
+    pin_more: ["회차 추가", "回を追加", "增加次数", "MORE"];
+    pin_fewer: ["회차 줄이기", "回を減らす", "减少次数", "FEWER"];
+    pin_open_note(n): ["미확인 {n}건은 그대로 남습니다. 지난 회차의 PIN은 바뀌지 않습니다.", "未確認 {n}件はそのまま残ります。過去の回のPINは変わりません。", "{n} 项未确认保持不变。过去各次的 PIN 不变。", "{n} unconfirmed stay open. Past PINs do not change."];
+    pin_no_future: ["앞으로 울릴 회차가 없습니다", "今後鳴る回がありません", "没有即将响起的次数", "No upcoming occurrences"];
+    pin_err_format(n): ["{n}회차 PIN은 숫자 4자리입니다", "{n}回目のPINは数字4桁です", "第 {n} 次 PIN 须为 4 位数字", "PIN {n} must be 4 digits"];
+    pin_err_dup(n): ["{n}회차 PIN이 다른 회차나 직전 PIN과 같습니다. 회차마다 다른 PIN을 입력하세요", "{n}回目のPINが他の回か直前のPINと同じです。回ごとに異なるPINを入力してください", "第 {n} 次 PIN 与其他次或上一次相同。每次须不同", "PIN {n} repeats another or the previous PIN. Use a different PIN each time"];
+    pin_err_gap(n): ["{n}회차 앞의 비어 있는 회차부터 채우세요", "{n}回目より前の空欄から入力してください", "请先填写第 {n} 次之前的空白", "Fill the empty occurrences before {n} first"];
+    pin_err_empty: ["PIN을 하나 이상 입력하세요", "PINを1つ以上入力してください", "请至少输入一个 PIN", "Enter at least one PIN"];
+    pin_err_stale: ["회차 시각이 바뀌었습니다. 날짜를 확인하고 다시 입력하세요", "回の時刻が変わりました。日付を確認して再入力してください", "次数时间已变化。请核对日期后重新输入", "Occurrence times changed. Check the dates and enter again"];
+    pin_err_ineligible: ["명령이 없고 1분 이상 간격인 타이머만 PIN을 쓸 수 있습니다", "命令がなく1分以上の間隔の計時器だけPINを使えます", "仅无命令且间隔不少于 1 分钟的计时器可用 PIN", "Only timers without a command and at least 1 min apart can use PINs"];
+    pin_no_command: ["로컬 PIN 타이머에는 명령을 붙일 수 없습니다", "ローカルPINの計時器には命令を付けられません", "本地 PIN 计时器不能附加命令", "Local PIN timers cannot carry a command"];
+    pin_reuse_needs_pin: ["로컬 PIN 타이머는 새 PIN을 정해 다시 시작합니다", "ローカルPINの計時器は新しいPINを決めて再始動します", "本地 PIN 计时器需设定新 PIN 后重新开始", "Local PIN timers restart only with new PINs"];
+    pin_gone: ["이미 확인됐거나 없는 회차입니다", "確認済みか存在しない回です", "该次已确认或不存在", "Already confirmed or not found"];
+    pin_not_shown: ["창이 표시된 뒤에 입력할 수 있습니다", "画面表示後に入力できます", "窗口显示后才能输入", "Available once the window is shown"];
+    pin_saved(n): ["PIN 저장됨 · {n}회 예약", "PIN保存 · {n}回予約", "PIN 已保存 · 预约 {n} 次", "PINs saved · {n} scheduled"];
+    pin_alert_cap: ["로컬 알람", "ローカル警報", "本地闹钟", "LOCAL ALARM"];
+    pin_unconfirmed(n): ["미확인 {n}건", "未確認 {n}件", "未确认 {n} 项", "{n} unconfirmed"];
+    pin_await: ["확인 대기", "確認待ち", "等待确认", "AWAITING"];
+    pin_enter_help: ["설정할 때 정한 이 회차의 PIN을 입력하세요", "設定時に決めたこの回のPINを入力してください", "请输入设置时为本次设定的 PIN", "Enter the PIN you set for this occurrence"];
+    pin_input_aria: ["4자리 PIN", "4桁PIN", "4 位 PIN", "4-digit PIN"];
+    pin_need_four: ["숫자 4자리를 입력하세요", "数字4桁を入力してください", "请输入 4 位数字", "Enter 4 digits"];
+    pin_confirm: ["확인", "確認", "确认", "CONFIRM"];
+    pin_wrong(left): ["PIN이 일치하지 않습니다. 다시 입력하세요 · {left}회 더 틀리면 대기", "PINが一致しません。再入力してください · あと{left}回で待機", "PIN 不匹配，请重新输入 · 再错 {left} 次需等待", "PIN does not match. Try again · {left} more before a wait"];
+    pin_locked(wait): ["입력 대기 {wait} · 잠시 후 다시 입력하세요", "入力待機 {wait} · しばらくして再入力してください", "输入等待 {wait} · 请稍后重试", "Wait {wait} before trying again"];
+    pin_confirmed_left(n): ["확인됨 · 남은 PIN {n}회", "確認済 · 残りPIN {n}回", "已确认 · 剩余 PIN {n} 次", "Confirmed · {n} PINs left"];
+    pin_confirmed_empty: ["확인됨 · PIN 추가 필요: 다음 회차는 울리지 않습니다", "確認済 · PIN追加が必要：次の回は鳴りません", "已确认 · 需添加 PIN：下一次不会响起", "Confirmed · Add PINs: the next occurrence will not ring"];
+    pin_cannot_close: ["PIN을 입력해야 닫힙니다. 창을 닫아도 확인되지 않습니다", "PINを入力すると閉じます。画面を閉じても確認にはなりません", "输入 PIN 后才会关闭。关闭窗口不等于确认", "Closes only with the PIN. Closing the window does not confirm"];
+    pin_mute: ["소리 끄기", "消音", "静音", "MUTE"];
+    pin_unmute: ["소리 켜기", "音を戻す", "取消静音", "UNMUTE"];
+    pin_muted_note: ["이 회차의 반복음과 화면 효과를 멈췄습니다. 확인은 아닙니다", "この回の反復音と画面効果を止めました。確認ではありません", "已停止本次的重复音和画面效果。并非确认", "Stopped this occurrence's repeat sound and effects. Not a confirmation"];
+    pin_prev: ["이전 회차", "前の回", "上一次", "PREV"];
+    pin_next: ["다음 회차", "次の回", "下一次", "NEXT"];
+    pin_forgot: ["PIN 분실…", "PIN紛失…", "忘记 PIN…", "FORGOT"];
+    pin_auth_reason: ["seal-timer 로컬 PIN 재지정", "seal-timer ローカルPINの再設定", "seal-timer 重设本地 PIN", "seal-timer: reset a local PIN"];
+    pin_auth_wait: ["기기 소유자 인증 중…", "端末所有者を認証中…", "正在验证设备所有者…", "Verifying device owner…"];
+    pin_auth_failed(e): ["소유자 인증 실패: {e}", "所有者認証失敗：{e}", "所有者验证失败：{e}", "Owner verification failed: {e}"];
+    pin_rekey_help: ["새 PIN을 정하세요. 이전 PIN은 무효가 되고, 정한 뒤 새 PIN을 입력해야 확인됩니다", "新しいPINを決めてください。以前のPINは無効になり、決めた後に新しいPINを入力すると確認されます", "请设定新 PIN。原 PIN 失效，设定后须输入新 PIN 才能确认", "Set a new PIN. The old one stops working; confirm by entering the new PIN"];
+    pin_rekey_set: ["지정", "指定", "设定", "SET"];
+    pin_rekey_done: ["새 PIN을 지정했습니다. 새 PIN을 입력해 확인하세요", "新しいPINを指定しました。新しいPINを入力して確認してください", "已设定新 PIN。请输入新 PIN 确认", "New PIN set. Enter it to confirm"];
+    pin_due: ["예정", "予定", "计划", "DUE"];
+    pin_toast: ["PIN을 입력해 확인하세요", "PINを入力して確認してください", "请输入 PIN 确认", "Enter the PIN to confirm"];
+
+    // 작동 모드(NET-02): 설정 화면·메인 창 알림·트레이·헤더.
+    mode_title: ["작동 모드", "動作モード", "工作模式", "Operating mode"];
+    mode_local: ["로컬", "ローカル", "本地", "Local"];
+    mode_client: ["클라이언트", "クライアント", "客户端", "Client"];
+    mode_server: ["서버", "サーバー", "服务器", "Server"];
+    mode_local_desc: ["네트워크 없이 이 PC에서만 동작합니다. 기본값입니다.", "ネットワークなしでこのPCだけで動作します。既定値です。", "不联网，仅在本机运行。默认值。", "Runs on this PC only, with no network. The default."];
+    mode_client_desc: ["서버가 관리하는 PC입니다. 개인 타이머에 더해 서버가 보낸 관리 알림을 받습니다.", "サーバーに管理されるPCです。個人タイマーに加え、サーバーからの管理通知を受けます。", "由服务器管理的电脑。除个人计时器外，还接收服务器发来的管理通知。", "A PC managed by a server. Besides personal timers it receives managed notices from the server."];
+    mode_server_desc: ["이 PC가 서버입니다. 개인 타이머에 더해 기기를 관리하는 서버와 관제창을 켭니다.", "このPCがサーバーです。個人タイマーに加え、機器を管理するサーバーと管制画面を起動します。", "本机作为服务器。除个人计时器外，还运行管理设备的服务器和监控窗口。", "This PC is the server. Besides personal timers it runs the server that manages devices, with its console."];
+    mode_status(active, saved): ["켜진 모드 {active} · 저장된 모드 {saved}", "動作中のモード {active} · 保存済みモード {saved}", "运行模式 {active} · 已保存模式 {saved}", "Running {active} · Saved {saved}"];
+    mode_restart: ["저장된 모드와 켜진 모드가 다릅니다. 앱을 다시 시작하면 저장된 모드가 적용됩니다.", "保存済みモードと動作中のモードが異なります。アプリを再起動すると保存済みモードが適用されます。", "已保存模式与运行模式不同。重新启动应用后将应用已保存模式。", "The saved and running modes differ. Restart the app to apply the saved mode."];
+    mode_tag_active: ["켜짐", "動作中", "运行中", "RUNNING"];
+    mode_tag_saved: ["저장됨", "保存済み", "已保存", "SAVED"];
+    mode_apply: ["적용(다시 시작 후)", "適用（再起動後）", "应用（重启后）", "Apply (after restart)"];
+    mode_applied(target): ["작동 모드를 {target}로 저장했습니다. 앱을 다시 시작하면 적용됩니다.", "動作モードを{target}に保存しました。アプリを再起動すると適用されます。", "已将工作模式保存为{target}。重新启动应用后生效。", "Working mode saved as {target}. It applies when the app restarts."];
+    mode_needs_confirm: ["서버에서 나가려면 오프라인 영향을 확인해야 합니다. 적용을 누르면 확인 창이 나옵니다.", "サーバーから離れるにはオフラインの影響を確認する必要があります。適用を押すと確認が表示されます。", "离开服务器模式需先确认离线影响。点击应用后会出现确认。", "Leaving server mode needs you to confirm the offline effect. Apply opens the confirmation."];
+    mode_reject_pending(n): ["클라이언트에서 나갈 수 없습니다. 서버에 아직 확인하지 못한 관리 알림이 {n}건 있습니다. 모두 확인되어 서버에 전달된 뒤에 바꿀 수 있습니다. 서버에 닿을 수 없을 때의 유일한 우회는 '서버 연결' 창의 '관리 연결 폐기…'이며, 미확인으로 기록되고 확인으로 집계되지 않습니다.", "クライアントから離れられません。サーバーへ未確認の管理通知が{n}件あります。すべて確認されサーバーに届いてから変更できます。サーバーに届かない場合の唯一の迂回は「サーバー接続」画面の「接続を解除…」で、未確認として記録され確認とは数えません。", "无法离开客户端模式。有 {n} 条管理通知尚未确认并送达服务器，全部送达后才能更改。服务器不可达时唯一的绕行办法是“连接服务器”窗口中的“移除管理…”，该操作记为未确认，不计为确认。", "Cannot leave Client: {n} managed notice(s) are not yet confirmed to the server. Change the mode after they are delivered. The only way around an unreachable server is 'Decommission…' in the Server link window, which is recorded as unconfirmed and never counted as confirmed."];
+    mode_reject_other(code): ["적용할 수 없습니다: {code}", "適用できません：{code}", "无法应用：{code}", "Cannot apply: {code}"];
+    mode_save_failed(e): ["작동 모드를 저장하지 못했습니다: {e}", "動作モードを保存できません：{e}", "无法保存工作模式：{e}", "Could not save the working mode: {e}"];
+    mode_load_failed(e): ["작동 모드 상태를 읽지 못했습니다: {e}", "動作モードの状態を読めません：{e}", "无法读取工作模式状态：{e}", "Could not read the working-mode state: {e}"];
+    server_stop_q: ["서버 모드에서 나갈까요?", "サーバーモードから離れますか？", "离开服务器模式？", "Leave server mode?"];
+    server_stop_warn(target): ["{target}로 저장하면 앱을 다시 시작할 때 이 PC의 서버가 꺼집니다. 꺼진 동안 기기는 새 예약·해제·PIN 확인을 받지 못하고 서버에 연결되지 않습니다. 기기에 이미 저장된 예약은 계속 울립니다. 지금 실행 중인 서버는 다시 시작하기 전까지 계속 동작합니다.", "{target}に保存すると、アプリの再起動時にこのPCのサーバーが止まります。止まっている間、機器は新しい予約・解除・PIN確認を受け取れず、サーバーにも接続できません。機器に保存済みの予約は引き続き鳴ります。今動いているサーバーは再起動まで動き続けます。", "保存为{target}后，重新启动应用时本机服务器将关闭。关闭期间设备无法接收新预约、解除或 PIN 验证，也无法连接服务器；设备上已保存的预约仍会响起。当前运行的服务器在重启前继续工作。", "Saving {target} stops this PC's server when the app restarts. While it is off, devices get no new schedules, releases or PIN checks and cannot connect; schedules already stored keep firing. The running server keeps working until the restart."];
+    server_stop_confirm: ["확인하고 적용", "確認して適用", "确认并应用", "Confirm and apply"];
+    quit_server_q: ["서버를 끄고 앱을 종료할까요?", "サーバーを止めてアプリを終了しますか？", "停止服务器并退出应用？", "Stop the server and quit?"];
+    quit_server_warn: ["종료하면 이 PC의 서버도 함께 꺼집니다. 앱을 다시 실행할 때까지 관리 중인 기기는 오프라인이 되어 새 예약·해제·PIN 확인을 받지 못하고 서버에 연결되지 않습니다. 기기에 이미 저장된 예약은 계속 울립니다. 취소하면 앱과 서버는 그대로 계속 동작합니다.", "終了するとこのPCのサーバーも止まります。アプリを再び起動するまで、管理中の機器はオフラインになり、新しい予約・解除・PIN確認を受け取れず、サーバーにも接続できません。機器に保存済みの予約は引き続き鳴ります。キャンセルするとアプリとサーバーはそのまま動き続けます。", "退出后本机的服务器也会停止。在再次运行应用之前，受管设备将离线，无法收到新的预约、解除和 PIN 确认，也无法连接服务器。设备上已保存的预约仍会响铃。取消则应用和服务器继续运行。", "Quitting also stops this PC's server. Until the app runs again, managed devices go offline: they cannot receive new schedules, releases or PIN confirmations and cannot reach the server. Schedules already saved on a device still ring. Cancel keeps the app and the server running."];
+    quit_server_confirm: ["서버를 끄고 종료", "サーバーを止めて終了", "停止服务器并退出", "Stop server and quit"];
+    forced_client: ["관리 알림이 남아 클라이언트로 실행 중", "管理通知が残っているためクライアントで実行中", "尚有管理通知，正以客户端运行", "Running as Client: managed notices remain"];
+    forced_client_body(mode, n): ["저장된 모드는 {mode}이지만 서버에 아직 확인하지 못한 관리 알림이 {n}건 남아 이번 실행은 클라이언트로 동작합니다. 모두 처리하거나 '서버 연결' 창에서 '관리 연결 폐기…'를 한 뒤 다시 시작하면 저장된 모드를 따릅니다.", "保存済みモードは{mode}ですが、サーバーへ未確認の管理通知が{n}件残っているため、今回はクライアントで動作します。すべて処理するか「サーバー接続」画面で「接続を解除…」を行ってから再起動すると、保存済みモードに従います。", "已保存模式为{mode}，但仍有 {n} 条管理通知未向服务器确认，本次以客户端运行。全部处理或在“连接服务器”窗口中“移除管理…”后重新启动，将按已保存模式运行。", "The saved mode is {mode}, but {n} managed notice(s) are not yet confirmed to the server, so this run works as Client. Settle them or use 'Decommission…' in the Server link window, then restart to follow the saved mode."];
+    mode_ambiguous: ["작동 모드를 정할 수 없어 로컬로 시작함", "動作モードを決められずローカルで起動", "无法确定工作模式，已以本地启动", "Mode not set: started as Local"];
+    mode_ambiguous_body: ["설정에 작동 모드가 없고 클라이언트·서버 데이터가 모두 있습니다. 설정에서 작동 모드를 고르세요. 어떤 파일도 바꾸지 않았습니다.", "設定に動作モードがなく、クライアントとサーバーのデータが両方あります。設定で動作モードを選んでください。ファイルは変更していません。", "设置中没有工作模式，且同时存在客户端与服务器数据。请在设置中选择工作模式。未更改任何文件。", "No working mode is saved and both client and server data exist. Choose a mode in Settings. No file was changed."];
+    obligations_unreadable: ["관리 의무를 읽지 못함", "管理義務を読めません", "无法读取管理义务", "Cannot read managed obligations"];
+    server_start_failed: ["서버를 시작하지 못함", "サーバーを起動できません", "无法启动服务器", "Server did not start"];
+    server_start_failed_body(mode, e): ["작동 모드는 {mode}이지만 서버가 켜지지 않았습니다. 기기는 연결할 수 없고, 다른 모드로 대신 동작하지도 않습니다. ({e})", "動作モードは{mode}ですがサーバーが起動していません。機器は接続できず、別のモードで代わりに動作もしません。（{e}）", "工作模式为{mode}，但服务器未启动。设备无法连接，也不会改以其他模式运行。（{e}）", "The mode is {mode} but the server is not running. Devices cannot connect and the app does not fall back to another mode. ({e})"];
+    server_console: ["서버 관제", "サーバー管制", "服务器监控", "Server console"];
+    #[cfg(any(windows, target_os = "macos", test))]
+    tray_console: ["서버 관제…", "サーバー管制…", "服务器监控…", "Server console…"];
+}
+
+pub fn mode_name(m: Mode) -> &'static str {
+    match m {
+        Mode::Local => mode_local(),
+        Mode::Client => mode_client(),
+        Mode::Server => mode_server(),
+    }
+}
+
+/// 카드 보조 표기(영문 대문자 이름).
+pub fn mode_caption(m: Mode) -> &'static str {
+    match m {
+        Mode::Local => "LOCAL",
+        Mode::Client => "CLIENT",
+        Mode::Server => "SERVER",
+    }
+}
+
+pub fn mode_desc(m: Mode) -> &'static str {
+    match m {
+        Mode::Local => mode_local_desc(),
+        Mode::Client => mode_client_desc(),
+        Mode::Server => mode_server_desc(),
+    }
+}
+
+/// 전환 거부 사유를 사용자 언어로. 미결 의무 수를 이름으로 알린다.
+pub fn mode_reject(r: Reject, pending: usize) -> String {
+    match r {
+        Reject::PendingObligations => mode_reject_pending(pending),
+        other => mode_reject_other(format!("{other:?}")),
+    }
 }
 
 pub fn fmt_secs(mut secs: u64) -> Option<String> {
@@ -550,6 +678,27 @@ pub fn notice_body(n: &Notice) -> &str {
 
 // The CLI and store expose text errors. Adapt only their fixed diagnostics at this
 // boundary; field selection is done by the caller, not inferred from this text.
+/// `local_pin::PinError`(행 번호 0부터)를 현재 언어로.
+pub fn pin_error(e: &seal_timer::local_pin::PinError) -> String {
+    use seal_timer::local_pin::PinError as E;
+    match e {
+        E::Format(i) => pin_err_format(i + 1),
+        E::Duplicate(i) => pin_err_dup(i + 1),
+        E::Gap(i) => pin_err_gap(i + 1),
+        E::Empty => pin_err_empty().into(),
+        E::Stale => pin_err_stale().into(),
+        E::Ineligible => pin_err_ineligible().into(),
+    }
+}
+
+/// 저장소 오류 중 `PinError`는 번역하고 나머지는 `diagnostic`.
+pub fn pin_failure(e: &(dyn std::error::Error + Send + Sync + 'static)) -> String {
+    match e.downcast_ref::<seal_timer::local_pin::PinError>() {
+        Some(p) => pin_error(p),
+        None => diagnostic(e),
+    }
+}
+
 pub fn diagnostic(error: impl Display) -> String {
     let raw = error.to_string();
     if lang() == Ko {
@@ -562,6 +711,10 @@ pub fn diagnostic(error: impl Display) -> String {
         "기간은 최대 365일" => max_duration().into(),
         "UTF-8이 아닌 경로" => not_utf8().into(),
         "명령이 비어 있음" => blank_command().into(),
+        seal_timer::local_pin::ERR_COMMAND => pin_no_command().into(),
+        seal_timer::local_pin::ERR_REUSE => pin_reuse_needs_pin().into(),
+        "확인할 회차가 없음(이미 확인됐거나 없는 회차)" => pin_gone().into(),
+        "아직 표시되지 않은 회차" => pin_not_shown().into(),
         _ => {
             if let Some(x) = s.strip_prefix("기간 형식 오류: ") {
                 if let Some(x) = x.strip_suffix(" (단위 필요, 예: 30s, 5m, 1h30m)") {
@@ -604,6 +757,11 @@ pub fn diagnostic(error: impl Display) -> String {
 
 #[cfg(test)]
 pub const CAPTIONS: &[&str] = &[
+    "OPERATING MODE",
+    "SERVER START FAILED",
+    "RUNNING AS CLIENT",
+    "MODE NOT SET",
+    "OBLIGATIONS UNREADABLE",
     "CODE:102",
     "CONDITION:RED",
     "EMERGENCY",

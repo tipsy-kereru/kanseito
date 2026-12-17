@@ -20,6 +20,7 @@ fn timer(schedule: Schedule, created: &str) -> Timer {
         last_due: None,
         retry_at: None,
         approved_at: None,
+        pin_left: None,
         notify: Default::default(),
     }
 }
