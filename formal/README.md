@@ -1,13 +1,13 @@
-# seal-timer 형식 명세 (N1a)
+# kanseito 형식 명세 (N1a)
 
-타이머 하나의 상태 머신을 Lean 4(코어만, 외부 패키지 없음)로 모델링하고 불변식 I1~I4를 증명한다. 같은 모델이 Rust conformance 테스트의 정답지 `fixtures/traces.json`을 생성한다(계획 결정 13, 방식 A). 근거: `docs/2026-12-10-seal-timer-discovery-and-plan.md`의 결정 3·5·8·13·14와 노드 N1a. 계획 문장에 없어 해석한 결정은 [FINDINGS.md](FINDINGS.md)에 있다.
+타이머 하나의 상태 머신을 Lean 4(코어만, 외부 패키지 없음)로 모델링하고 불변식 I1~I4를 증명한다. 같은 모델이 Rust conformance 테스트의 정답지 `fixtures/traces.json`을 생성한다(계획 결정 13, 방식 A). 근거: `docs/2026-12-10-kanseito-discovery-and-plan.md`의 결정 3·5·8·13·14와 노드 N1a. 계획 문장에 없어 해석한 결정은 [FINDINGS.md](FINDINGS.md)에 있다.
 
 | 파일 | 내용 |
 |---|---|
-| `SealTimer/Model.lean` | 상태·이벤트, `step`, 불변식 `Inv`와 그 판정 함수 `State.valid`, 로드 정규화 `State.normalize`, 도달 가능성 `Reachable` |
-| `SealTimer/Theorems.lean` | 정리 I1~I4, 크래시 복구·로드 검증 정리, 비공허성 `example` |
-| `SealTimer/Traces.lean` | 시나리오 생성과 JSON 직렬화 |
-| `SealTimer/Mode.lean` | 모드 전환 규칙(NET-02, D3): 모델 `modeStep`, 정리, 비공허성(mutant), `mode.json` 생성 |
+| `Kanseito/Model.lean` | 상태·이벤트, `step`, 불변식 `Inv`와 그 판정 함수 `State.valid`, 로드 정규화 `State.normalize`, 도달 가능성 `Reachable` |
+| `Kanseito/Theorems.lean` | 정리 I1~I4, 크래시 복구·로드 검증 정리, 비공허성 `example` |
+| `Kanseito/Traces.lean` | 시나리오 생성과 JSON 직렬화 |
+| `Kanseito/Mode.lean` | 모드 전환 규칙(NET-02, D3): 모델 `modeStep`, 정리, 비공허성(mutant), `mode.json` 생성 |
 | `Main.lean` | `gen-traces` 실행 파일 |
 | `fixtures/traces.json` | 생성된 정답지(직접 수정 금지, 다시 생성) |
 | `fixtures/mode.json` | 모드 전환 정답지(NET-02). 같은 방식으로 생성 |
@@ -58,7 +58,7 @@ N2의 `transition()`은 Lean `step`과 1:1이다. 이름은 아래 표를 따르
 |---|---|---|---|
 | `approve h` | `{"approve": h}` | `Event::Approve(Hash)` | GUI 승인 대화상자(표시한 내용의 해시) |
 | `editCommand h` | `{"editCommand": h}` | `Event::EditCommand(Hash)` | 명령·cwd·타임아웃 변경(CLI/MCP/GUI). 제목·주기 등 다른 필드 편집은 이 이벤트를 내지 않는다(F9) |
-| `fire` | `"fire"` | `Event::Fire` | `seal-timer fire <id>` 하나: 스케줄 회차, 재시도 실행, "지금 실행"(CLI `fire`, MCP `timer_fire_now`) 모두 |
+| `fire` | `"fire"` | `Event::Fire` | `kanseito fire <id>` 하나: 스케줄 회차, 재시도 실행, "지금 실행"(CLI `fire`, MCP `timer_fire_now`) 모두 |
 | `exit k` | `{"exit": "ok" \| "fail" \| "timeout"}` | `Event::Exit(ExitKind)` | 프로세스 종료(exit 0 / 비0 / 타임아웃 kill). `spawn()` 실패는 `fire` 직후 `exit fail`(F19) |
 | `recover` | `"recover"` | `Event::Recover` | store 락 안에서 `running > 0`인 타이머의 run 락을 잡을 수 있을 때(러너가 exit 없이 사라짐, F18) |
 | `retryDue` | `"retryDue"` | `Event::RetryDue` | 백오프 대기 종료(그 뒤 스케줄러가 `fire`) |
@@ -143,7 +143,7 @@ State = {"phase", "command", "approved", "running", "failures", "retryWait", "la
 - 근거: `step`은 관찰 가능한 상태만의 함수다. Rust `transition()`이 같은 상태만의 순수 함수이고 모든 도달 가능 (상태, 이벤트) 쌍에서 일치하면, 이 알파벳 위의 어떤 길이의 이벤트 열에서도 모델과 일치한다. 따라서 깊이 제한보다 강한 덮음이다. 전제: Rust 상태에 비교되지 않는 숨은 필드가 전이에 영향을 주면 이 논증은 깨진다.
 - 이름 있는 시나리오: `success-path`, `notify-only`, `i1-fire-before-approval`, `i1-stale-approval-after-edit`, `i1-tampered-store-fire-refused`, `i2-concurrent-fire-skipped`, `i2-edit-during-run-blocks-restart`, `i2-fire-during-backoff-dropped`, `i3-backoff-then-paused`, `i3-success-resets-failures`, `i4-edit-from-every-phase`, `pause-during-run`, `crash-recover-running`, `crash-recover-orphan`, `spawn-failure`, `reuse-notify-only`, `reuse-command-needs-reapproval`, `reuse-refused-unless-active`, `reuse-keeps-orphan-run`.
 
-## 모드 전환 모델과 fixture (`SealTimer/Mode.lean`, `fixtures/mode.json`, schema 1)
+## 모드 전환 모델과 fixture (`Kanseito/Mode.lean`, `fixtures/mode.json`, schema 1)
 
 NET-02 계획 D3의 모드 전환 규칙이 원천이다. 타이머 상태 머신과는 별개이며 Rust는 `mode` 모듈의 순수 함수 하나로 구현하고 이 fixture와 대조한다.
 

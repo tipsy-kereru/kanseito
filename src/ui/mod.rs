@@ -10,19 +10,19 @@ mod sound;
 mod tray;
 mod window;
 
-pub use seal_timer::home;
-use seal_timer::scheduler::{self, Notice};
-use seal_timer::store::Store;
+pub use kanseito::home;
+use kanseito::scheduler::{self, Notice};
+use kanseito::store::Store;
 use std::sync::Arc;
 
 /// 앱 실행. `hidden`이면 창 없이 상주하고 이미 실행 중이어도 창을 띄우지 않는다.
 pub fn run(hidden: bool, auto_toast: bool) {
-    // 확인용 갤러리(N10a): SEAL_TIMER_GALLERY=1일 때만. 저장소·스케줄러·단일 인스턴스를 건드리지 않는다.
+    // 확인용 갤러리(N10a): KANSEITO_GALLERY=1일 때만. 저장소·스케줄러·단일 인스턴스를 건드리지 않는다.
     if gallery::requested() {
         return gallery::run();
     }
     // 이미 실행 중이면 그쪽 창을 띄우고(hidden이 아니면) 종료한다.
-    let rx = match seal_timer::instance::acquire(!hidden) {
+    let rx = match kanseito::instance::acquire(!hidden) {
         Ok(Some(rx)) => rx,
         Ok(None) => return,
         Err(e) => {
@@ -37,7 +37,7 @@ pub fn run(hidden: bool, auto_toast: bool) {
             std::process::exit(1);
         }
     };
-    tr::activate(seal_timer::settings::load(&home).settings.language);
+    tr::activate(kanseito::settings::load(&home).settings.language);
     let store = match Store::open(&home) {
         Ok(s) => s,
         Err(e) => {

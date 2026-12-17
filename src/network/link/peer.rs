@@ -266,11 +266,11 @@ fn exchange(
     let io = |e: std::io::Error| format!("LINK_IO: {e}");
     tcp.set_read_timeout(Some(READ_TIMEOUT)).map_err(io)?;
     tcp.set_write_timeout(Some(WRITE_TIMEOUT)).map_err(io)?;
-    let name = ServerName::try_from("seal-timer").map_err(|e| e.to_string())?;
+    let name = ServerName::try_from("kanseito").map_err(|e| e.to_string())?;
     let conn = rustls::ClientConnection::new(cfg.clone(), name).map_err(|e| e.to_string())?;
     let mut tls = rustls::StreamOwned::new(conn, tcp);
     let mut head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: seal-timer\r\nConnection: close\r\nContent-Length: {}\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: kanseito\r\nConnection: close\r\nContent-Length: {}\r\n",
         body.len()
     );
     if !body.is_empty() {
@@ -315,7 +315,7 @@ fn exchange(
     })
 }
 
-/// 상태 줄과 `Content-Length`(필수), `x-seal-addrs`(선택). 청크 전송은 받지 않는다.
+/// 상태 줄과 `Content-Length`(필수), `x-kanseito-addrs`(선택). 청크 전송은 받지 않는다.
 fn parse_head(head: &[u8]) -> Result<(u16, usize, Option<Vec<String>>), String> {
     let invalid = || "INVALID_RESPONSE".to_string();
     let text = std::str::from_utf8(head).map_err(|_| invalid())?;
@@ -334,7 +334,7 @@ fn parse_head(head: &[u8]) -> Result<(u16, usize, Option<Vec<String>>), String> 
             len = Some(v.parse::<usize>().map_err(|_| invalid())?);
         } else if k.eq_ignore_ascii_case("transfer-encoding") {
             return Err(invalid());
-        } else if k.eq_ignore_ascii_case("x-seal-addrs") {
+        } else if k.eq_ignore_ascii_case("x-kanseito-addrs") {
             let list: Vec<String> = v.split(',').map(str::to_owned).collect();
             if list.is_empty() || list.len() > 8 || list.iter().any(|a| peer_addr(a).is_err()) {
                 return Err(invalid());

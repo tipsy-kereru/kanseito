@@ -1,4 +1,4 @@
-"""seal-timer HUD: uvx --with fonttools==4.69.1 python tools/fonts/build_fonts.py
+"""kanseito HUD: uvx --with fonttools==4.69.1 python tools/fonts/build_fonts.py
 
 고정 원본은 target/font-src에만 캐시한다. KR/EN 기존 산출물을 유지하고 JP/SC는
 가변 폰트를 먼저 서브셋한 뒤 정적 인스턴스로 만든다. --catalog 경로를 주면
@@ -168,7 +168,7 @@ def set_names(font: TTFont, family: str, style: str, weight: int) -> None:
             name.removeNames(nameID=rec.nameID)
     name.setName(family if ribbi else full, 1, 3, 1, 0x409)
     name.setName(style if ribbi else "Regular", 2, 3, 1, 0x409)
-    name.setName(f"{ps};seal-timer", 3, 3, 1, 0x409)
+    name.setName(f"{ps};kanseito", 3, 3, 1, 0x409)
     name.setName(full, 4, 3, 1, 0x409)
     name.setName(ps, 6, 3, 1, 0x409)
     name.setName(family, 16, 3, 1, 0x409)
@@ -260,8 +260,8 @@ def main() -> int:
     for w, style in ((400, "Regular"), (500, "Medium")):
         src = CACHE / f"IBMPlexSansKR-{style}.ttf"
         f = subset_font(TTFont(src, recalcTimestamp=False), ko_text)
-        set_names(f, "Seal Sans KR", style, w)
-        built.append((save(f, f"SealSansKR-{style}.subset.ttf"), "Seal Sans KR", src.name))
+        set_names(f, "Kanseito Sans KR", style, w)
+        built.append((save(f, f"KanseitoSansKR-{style}.subset.ttf"), "Kanseito Sans KR", src.name))
 
     licenses = ["NotoSerifKR", "IBMPlexSansKR", "ArchivoNarrow"]
     for region in ("JP", "SC"):
@@ -300,9 +300,9 @@ def main() -> int:
         (OUT / f"OFL-{stem}.txt").write_bytes(norm_text(data))
 
     lines = [
-        "seal-timer 번들 폰트 (tools/fonts/build_fonts.py 생성, 손으로 고치지 않는다)",
+        "kanseito 번들 폰트 (tools/fonts/build_fonts.py 생성, 손으로 고치지 않는다)",
         f"google/fonts commit {GF_COMMIT}; JetBrains Mono release {JB_TAG}",
-        "IBM Plex Sans KR 서브셋은 OFL §3(RFN \"Plex\")에 따라 패밀리 이름 \"Seal Sans KR\"로 바꿨다.",
+        "IBM Plex Sans KR 서브셋은 OFL §3(RFN \"Plex\")에 따라 패밀리 이름 \"Kanseito Sans KR\"로 바꿨다.",
         "OFL-*.txt는 원문 그대로이고 줄 끝 공백·CRLF만 정리했다(원본 sha256은 [sources]).",
         "",
         "[sources]",

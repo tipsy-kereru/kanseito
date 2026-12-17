@@ -52,6 +52,7 @@ impl CommandSpec {
     /// 정규 직렬화의 SHA-256(F15). 필드마다 태그 1바이트 + 길이(u64 LE) + 바이트라 구분자 충돌이 없다.
     pub fn hash(&self) -> Hash {
         let mut h = Sha256::new();
+        // 이전 제품명(seal-timer)의 도메인 라벨을 유지한다: 바꾸면 저장된 명령 승인 해시가 모두 무효가 된다.
         h.update(b"seal-timer/command/v1");
         let mut field = |tag: u8, bytes: &[u8]| {
             h.update([tag]);

@@ -6,8 +6,8 @@
 
 use super::console;
 use gpui::{App, Global};
-use seal_timer::mode::{self, Mode, Startup};
-use seal_timer::network::Server;
+use kanseito::mode::{self, Mode, Startup};
+use kanseito::network::Server;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -60,7 +60,7 @@ pub fn open_console(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use seal_timer::settings::{self, Settings};
+    use kanseito::settings::{self, Settings};
 
     fn home_with(mode: Mode) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

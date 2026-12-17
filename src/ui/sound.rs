@@ -9,10 +9,10 @@ use std::sync::mpsc::{Receiver, RecvError, SyncSender, sync_channel};
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use seal_timer::schedule::ScheduleKind;
-use seal_timer::settings::{AlertTone, Volume};
+use kanseito::schedule::ScheduleKind;
+use kanseito::settings::{AlertTone, Volume};
 
-pub const SOUND_LOG_ENV: &str = "SEAL_TIMER_SOUND_LOG";
+pub const SOUND_LOG_ENV: &str = "KANSEITO_SOUND_LOG";
 
 #[cfg(any(windows, target_os = "macos", test))]
 #[path = "code102.rs"]
@@ -123,7 +123,7 @@ fn code102_source() -> Option<&'static [u8]> {
     if let Some(wav) = SOURCE.get() {
         return Some(wav);
     }
-    let wav = code102::read(&seal_timer::home().ok()?.join("theme/code102.wav"))?;
+    let wav = code102::read(&kanseito::home().ok()?.join("theme/code102.wav"))?;
     Some(SOURCE.get_or_init(|| wav))
 }
 
@@ -371,7 +371,7 @@ static SIREN: Mutex<Option<(SoundCue, Volume)>> = Mutex::new(None);
 static AUDIO_TX: LazyLock<SyncSender<AudioRequest>> = LazyLock::new(|| {
     let (tx, rx) = sync_channel(8);
     let _ = std::thread::Builder::new()
-        .name("seal-timer-audio".into())
+        .name("kanseito-audio".into())
         .spawn(move || {
             let mut request = rx.recv();
             while let Ok(job) = request {
@@ -487,7 +487,7 @@ fn cached_wav_bytes(cue: SoundCue, volume: Volume) -> &'static [u8] {
 #[cfg(target_os = "macos")]
 fn sound_file(cue: SoundCue, volume: Volume) -> std::io::Result<tempfile::NamedTempFile> {
     let mut tmp = tempfile::Builder::new()
-        .prefix("seal-timer-sound-")
+        .prefix("kanseito-sound-")
         .suffix(".wav")
         .tempfile()?;
     tmp.write_all(cached_wav_bytes(cue, volume))?;
@@ -635,7 +635,7 @@ mod tests {
     fn code102_keeps_stereo_source_and_limits_the_preview() {
         let loop_cue = SoundCue::Code102Loop;
         let Some(source) = code102_source() else {
-            assert!(option_env!("SEAL_TIMER_CODE102_WAV").is_none());
+            assert!(option_env!("KANSEITO_CODE102_WAV").is_none());
             assert_eq!(cache_cue(loop_cue), SoundCue::Alarm);
             assert!(
                 synthesize_at(loop_cue, Volume::Normal)

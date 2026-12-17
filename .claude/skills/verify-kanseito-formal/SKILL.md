@@ -1,15 +1,15 @@
 ---
-name: verify-seal-formal
-description: "seal-timer 타이머 상태 머신의 형식 검증(Lean 증명 I1~I4 + Lean이 생성한 fixture로 Rust transition() 대조)을 다시 돌리고 결과를 해석한다. formal/**, src/model.rs, 또는 Timer::apply·store 로드 검증·runner의 fire/recover 락 순서를 바꾸는 변경 전후에, 그리고 conformance 테스트가 실패했을 때 사용한다."
+name: verify-kanseito-formal
+description: "kanseito 타이머 상태 머신의 형식 검증(Lean 증명 I1~I4 + Lean이 생성한 fixture로 Rust transition() 대조)을 다시 돌리고 결과를 해석한다. formal/**, src/model.rs, 또는 Timer::apply·store 로드 검증·runner의 fire/recover 락 순서를 바꾸는 변경 전후에, 그리고 conformance 테스트가 실패했을 때 사용한다."
 ---
 
-# verify-seal-formal
+# verify-kanseito-formal
 
 ## 지키는 약속
 
 명령이 달린 타이머는 사람이 GUI에서 승인한 바로 그 명령만, 한 번에 하나씩, 정해진 횟수까지만 실행된다. 깨지면 에이전트가 CLI/MCP로 넣은 명령이 승인 없이 돌거나(백도어), 같은 명령이 겹쳐 돌거나, 실패한 명령이 끝없이 재시도된다.
 
-| 불변식 | 한 문장 | Lean 정리(`formal/SealTimer/Theorems.lean`) | Rust 가드 |
+| 불변식 | 한 문장 | Lean 정리(`formal/Kanseito/Theorems.lean`) | Rust 가드 |
 |---|---|---|---|
 | I1 | 프로세스는 승인 해시 = 명령 해시일 때만 시작 | `i1_spawn_needs_approval`, `i1_armed_approved`, `i1_running_approved`, `i1_pending_never_starts` | `model::transition`의 `Event::Fire`·`Event::Approve` 분기, `store::Locked::load`의 명령 해시 재계산 |
 | I2 | 타이머당 실행 중 프로세스 ≤ 1, 실행 중 fire는 `skippedOverlap` | `i2_*` | `model::fire_record`의 `s.running != 0` 분기, `runner::fire`의 run 락 `try_lock` |
@@ -29,13 +29,13 @@ description: "seal-timer 타이머 상태 머신의 형식 검증(Lean 증명 I1
 저장소 루트에서 한 명령(약 1분, 빌드 캐시가 있으면 수십 초):
 
 ```powershell
-pwsh -NoProfile -File .claude/skills/verify-seal-formal/check.ps1
+pwsh -NoProfile -File .claude/skills/verify-kanseito-formal/check.ps1
 ```
 
 순서와 통과 기준(어느 하나라도 실패하면 `FAIL: <단계>`, exit 1):
 
 1. `formal/`에서 `lake build` exit 0, 출력에 `sorry` 없음.
-2. `formal/SealTimer/*.lean`의 모든 `theorem`에 `#print axioms` → `propext`, `Quot.sound`, `Classical.choice`만.
+2. `formal/Kanseito/*.lean`의 모든 `theorem`에 `#print axioms` → `propext`, `Quot.sound`, `Classical.choice`만.
 3. `lake exe gen-traces` 두 번 → SHA-256 동일, 그리고 `git diff --quiet -- formal/fixtures/traces.json`(커밋본과 같음).
 4. `cargo test --test conformance -- --nocapture` exit 0. 출력 `conformance: inits 2 · loadChecks 16 · scenarios 15 · traces 3048 · steps 24339`로 전부 재생했음을 확인한다(모델을 바꾸면 숫자가 바뀌며, 바뀐 숫자는 새 fixture와 같아야 한다).
 
@@ -54,7 +54,7 @@ pwsh -NoProfile -File .claude/skills/verify-seal-formal/check.ps1
 
 conformance 실패 메시지는 `<trace 이름> 단계 <i> 이벤트 <Event>: Rust와 Lean이 다름`과 left(Rust)/right(Lean 기대) 상태다. 해시 `h1`, `h2`는 fixture의 라벨 1, 2다.
 
-1. **Rust만 바꿨다** → Rust 버그로 본다. 이벤트와 직전 상태를 `formal/SealTimer/Model.lean`의 `step` 해당 분기와 나란히 놓고 Rust 분기를 Lean에 맞춘다. 테스트나 fixture를 고쳐 통과시키지 않는다.
+1. **Rust만 바꿨다** → Rust 버그로 본다. 이벤트와 직전 상태를 `formal/Kanseito/Model.lean`의 `step` 해당 분기와 나란히 놓고 Rust 분기를 Lean에 맞춘다. 테스트나 fixture를 고쳐 통과시키지 않는다.
 2. **의도한 동작 변경이다**(예: 재시도 횟수 정책) → Rust보다 Lean을 먼저 바꾼다: `Model.lean`의 `step`, 깨지는 정리·`example`, 계획 문장에 없던 해석은 `formal/FINDINGS.md`에 F-번호로 기록하고 사용자 결정을 받는다. 그다음 `lake exe gen-traces`로 fixture를 다시 만들고 Rust를 맞춘다. `traces.json`을 손으로 고치지 않는다.
 3. **Lean 증명이 깨졌다**(`lake build` 실패) → 모델 변경이 불변식을 어긴 것이다. 정리를 약하게 고치지 말고 그 반례(Lean 오류 메시지의 목표 상태)를 "어떤 상태에서 어떤 이벤트가 오면 무엇이 깨지는가"로 옮겨 사용자에게 보고한다.
 4. **fixture가 커밋본과 다름**(3단계) → `formal/`이 바뀌었는데 fixture를 다시 커밋하지 않았거나 생성이 비결정적이다. 두 SHA가 다르면 비결정성 버그, 같으면 새 fixture를 커밋한다.

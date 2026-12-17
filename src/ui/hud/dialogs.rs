@@ -15,14 +15,14 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
 use jiff::{Timestamp, Zoned};
-use seal_timer::mode::{self, Mode, SwitchError, Verdict};
-use seal_timer::schedule::ScheduleKind;
-use seal_timer::scheduler::Notice;
-use seal_timer::settings::{
+use kanseito::mode::{self, Mode, SwitchError, Verdict};
+use kanseito::schedule::ScheduleKind;
+use kanseito::scheduler::Notice;
+use kanseito::settings::{
     self, AlertScreen, AlertStyle, AlertTone, CloseAction, KindDefaults, KindNotify, NotifyMethod,
     NotifyOverride, Settings, Volume,
 };
-use seal_timer::store::{CommandSpec, Store, Timer};
+use kanseito::store::{CommandSpec, Store, Timer};
 
 use super::super::model::{self, Done, Kind};
 use super::super::sound::{self, SoundCue};
@@ -74,7 +74,7 @@ impl NoticeData {
 }
 
 /// 승인 대화상자의 "승인"(UC-05 → UC-06). 기존 `approve_now` 문구를 그대로 유지한다.
-pub fn approve_now(store: &Store, id: &str, shown: &seal_timer::model::Hash) -> NoticeData {
+pub fn approve_now(store: &Store, id: &str, shown: &kanseito::model::Hash) -> NoticeData {
     match store.approve(id, shown, &Zoned::now()) {
         Ok(t) if t.state.approved.as_ref() == Some(shown) => {
             if t.schedule.one_shot() && model::done(&t, &Zoned::now()) == Done::Missed {
@@ -177,7 +177,7 @@ pub struct FormSubmitOutcome {
     /// 명령 타이머에서 알림 설정만 바꿔 승인이 유지됐는지(UC-21).
     pub notify_only_kept_approval: bool,
     /// 로컬 PIN을 고른 새 타이머: 아직 저장하지 않았다. PIN 설정 모달이 PIN과 함께 등록한다(`id`는 빈 값).
-    pub pin_draft: Option<seal_timer::local_pin::Draft>,
+    pub pin_draft: Option<kanseito::local_pin::Draft>,
 }
 
 /// UC-04 + UC-21 + F9/F11 편집 저장 계획(순수 함수 출력).
@@ -677,7 +677,7 @@ impl HudFormView {
                                 tr::pin_no_command().into(),
                             ));
                         }
-                        if !seal_timer::local_pin::eligible(&sched, false) {
+                        if !kanseito::local_pin::eligible(&sched, false) {
                             return Err(FormError(
                                 FormErrorField::When,
                                 tr::pin_err_ineligible().into(),
@@ -686,7 +686,7 @@ impl HudFormView {
                         return Ok(FormSubmitOutcome {
                             id: String::new(),
                             notify_only_kept_approval: false,
-                            pin_draft: Some(seal_timer::local_pin::Draft {
+                            pin_draft: Some(kanseito::local_pin::Draft {
                                 title,
                                 schedule: sched,
                                 notify: ov,
@@ -3035,7 +3035,7 @@ impl Render for SettingsDialogView {
 pub struct ApproveState {
     pub id: String,
     pub title: String,
-    pub schedule: seal_timer::schedule::Schedule,
+    pub schedule: kanseito::schedule::Schedule,
     pub spec: CommandSpec,
     pub snapshot: ApproveSnapshot,
     pub store_dir: PathBuf,
@@ -3553,7 +3553,7 @@ enum ApprovalPopupMode {
 pub struct ApprovalPopupItem {
     pub id: String,
     pub title: String,
-    pub schedule: seal_timer::schedule::Schedule,
+    pub schedule: kanseito::schedule::Schedule,
     pub spec: CommandSpec,
     pub snapshot: ApproveSnapshot,
     pub store_dir: PathBuf,
@@ -4302,7 +4302,7 @@ impl Render for PopupView {
             (tr::close(), "CLOSE")
         };
         let raw_gif = match self.notice.kind {
-            seal_timer::scheduler::NoticeKind::Fired => "fired",
+            kanseito::scheduler::NoticeKind::Fired => "fired",
             _ => "failed",
         };
         let has_media = has_state_gif(&self.have_gif, raw_gif);
@@ -4673,7 +4673,7 @@ mod tests {
 
     #[test]
     fn mode_cards_show_a_pending_rejection_with_the_count_and_the_one_escape() {
-        use seal_timer::mode::State;
+        use kanseito::mode::State;
         let client = |pending| State {
             mode: Mode::Client,
             pending,
@@ -4706,12 +4706,12 @@ mod tests {
         tr::activate(tr::UiLang::Ko);
     }
     use jiff::SignedDuration;
-    use seal_timer::model::Phase;
-    use seal_timer::schedule::Schedule;
+    use kanseito::model::Phase;
+    use kanseito::schedule::Schedule;
 
     fn temp_store(tag: &str) -> (PathBuf, Store) {
         let dir = std::env::temp_dir().join(format!(
-            "seal-n10c-{tag}-{}-{}",
+            "kanseito-n10c-{tag}-{}-{}",
             std::process::id(),
             Timestamp::now().as_nanosecond()
         ));

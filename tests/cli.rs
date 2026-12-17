@@ -1,11 +1,11 @@
-//! CLI 통합 테스트: 실제 바이너리를 임시 `SEAL_TIMER_HOME`으로 실행한다. 사용자 데이터 폴더는 쓰지 않고
-//! 앱 자동 실행은 `SEAL_TIMER_NO_LAUNCH=1`로 끈다. `--json` 출력 스키마는 여기서 고정한다.
+//! CLI 통합 테스트: 실제 바이너리를 임시 `KANSEITO_HOME`으로 실행한다. 사용자 데이터 폴더는 쓰지 않고
+//! 앱 자동 실행은 `KANSEITO_NO_LAUNCH=1`로 끈다. `--json` 출력 스키마는 여기서 고정한다.
 
 use std::collections::BTreeSet;
 use std::process::Command;
 
 use jiff::Zoned;
-use seal_timer::store::Store;
+use kanseito::store::Store;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -23,10 +23,10 @@ impl Out {
 }
 
 fn seal(home: &TempDir, args: &[&str]) -> Out {
-    let o = Command::new(env!("CARGO_BIN_EXE_seal-timer"))
+    let o = Command::new(env!("CARGO_BIN_EXE_kanseito"))
         .args(args)
-        .env("SEAL_TIMER_HOME", home.path())
-        .env("SEAL_TIMER_NO_LAUNCH", "1")
+        .env("KANSEITO_HOME", home.path())
+        .env("KANSEITO_NO_LAUNCH", "1")
         .output()
         .unwrap();
     Out {
@@ -406,10 +406,10 @@ fn cli_has_no_approve() {
 
 #[test]
 fn empty_home_env_is_an_input_error() {
-    let o = Command::new(env!("CARGO_BIN_EXE_seal-timer"))
+    let o = Command::new(env!("CARGO_BIN_EXE_kanseito"))
         .args(["list"])
-        .env("SEAL_TIMER_HOME", "")
-        .env("SEAL_TIMER_NO_LAUNCH", "1")
+        .env("KANSEITO_HOME", "")
+        .env("KANSEITO_NO_LAUNCH", "1")
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(1));
@@ -440,10 +440,10 @@ fn concurrent_rm_has_exactly_one_winner() {
         add(&h, &["--title", "r", "--in", "1h"]);
         let id = format!("t{}", round + 1);
         let spawn = || {
-            Command::new(env!("CARGO_BIN_EXE_seal-timer"))
+            Command::new(env!("CARGO_BIN_EXE_kanseito"))
                 .args(["rm", &id])
-                .env("SEAL_TIMER_HOME", h.path())
-                .env("SEAL_TIMER_NO_LAUNCH", "1")
+                .env("KANSEITO_HOME", h.path())
+                .env("KANSEITO_NO_LAUNCH", "1")
                 .output()
                 .unwrap()
                 .status
@@ -482,10 +482,10 @@ fn consumed_one_shot_is_labelled_done() {
 #[test]
 fn hidden_app_cwd_is_data_dir_or_exe_dir() {
     let h = tempfile::tempdir().unwrap();
-    let got = seal_timer::cli::hidden_spawn_dir_for(Some(h.path().to_path_buf()));
+    let got = kanseito::cli::hidden_spawn_dir_for(Some(h.path().to_path_buf()));
     assert_eq!(got.as_deref(), Some(h.path()));
     let missing = h.path().join("없음");
-    let got = seal_timer::cli::hidden_spawn_dir_for(Some(missing)).unwrap();
+    let got = kanseito::cli::hidden_spawn_dir_for(Some(missing)).unwrap();
     assert_eq!(got, std::env::current_exe().unwrap().parent().unwrap());
 }
 
@@ -496,10 +496,10 @@ fn concurrent_pause_and_resume_have_one_winner() {
     add(&h, &["--title", "p", "--every", "1m"]);
     for (verb, want) in [("pause", "paused"), ("resume", "active")] {
         let spawn = || {
-            Command::new(env!("CARGO_BIN_EXE_seal-timer"))
+            Command::new(env!("CARGO_BIN_EXE_kanseito"))
                 .args([verb, "t1"])
-                .env("SEAL_TIMER_HOME", h.path())
-                .env("SEAL_TIMER_NO_LAUNCH", "1")
+                .env("KANSEITO_HOME", h.path())
+                .env("KANSEITO_NO_LAUNCH", "1")
                 .output()
                 .unwrap()
                 .status

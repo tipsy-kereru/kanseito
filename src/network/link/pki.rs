@@ -29,7 +29,7 @@ fn err(e: impl std::fmt::Display) -> String {
 fn host_params() -> CertificateParams {
     let mut p = CertificateParams::default();
     p.distinguished_name
-        .push(DnType::CommonName, "seal-timer host");
+        .push(DnType::CommonName, "kanseito host");
     p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     p.key_usages = vec![
         KeyUsagePurpose::KeyCertSign,

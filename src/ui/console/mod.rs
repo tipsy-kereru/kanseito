@@ -57,7 +57,7 @@ pub fn open(cx: &mut App, call: Call, host_error: Option<String>) {
             ))),
             window_min_size: Some(size(px(view::W), px(view::H))),
             titlebar: Some(TitlebarOptions {
-                title: Some("seal-timer / SERVER".into()),
+                title: Some("kanseito / SERVER".into()),
                 ..Default::default()
             }),
             ..Default::default()

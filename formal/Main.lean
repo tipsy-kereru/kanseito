@@ -1,6 +1,6 @@
-import SealTimer
+import Kanseito
 
-open SealTimer
+open Kanseito
 
 /-- `gen-traces [out]`: write the conformance scenarios, by default to `fixtures/traces.json`. -/
 def main (args : List String) : IO UInt32 := do

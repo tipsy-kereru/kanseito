@@ -26,15 +26,15 @@ use gpui_component::Root;
 use gpui_component::scroll::ScrollableElement;
 use jiff::{Timestamp, Zoned};
 // Windows HWND 조회(`hwnd_of`)·macOS NSView 조회(`with_ns_window`)에서만 쓴다.
+use kanseito::gif::THEME_NAMES;
+use kanseito::local_pin::{self, Alert};
+use kanseito::mode::{Mode, Notice as ModeNotice};
+use kanseito::model::Phase;
+use kanseito::scheduler::{FIRED_BODY, Notice, NoticeKind};
+use kanseito::settings::{self, CloseAction, Settings};
+use kanseito::store::{HistoryEntry, Store, Timer, Timers};
 #[cfg(any(windows, target_os = "macos"))]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use seal_timer::gif::THEME_NAMES;
-use seal_timer::local_pin::{self, Alert};
-use seal_timer::mode::{Mode, Notice as ModeNotice};
-use seal_timer::model::Phase;
-use seal_timer::scheduler::{FIRED_BODY, Notice, NoticeKind};
-use seal_timer::settings::{self, CloseAction, Settings};
-use seal_timer::store::{HistoryEntry, Store, Timer, Timers};
 
 use super::hud::debug_notify;
 use super::hud::dialogs::{
@@ -408,7 +408,7 @@ impl SharedApprovalPopup {
 
         #[cfg(windows)]
         let titlebar = Some(TitlebarOptions {
-            title: Some("seal-timer approval".into()),
+            title: Some("kanseito approval".into()),
             appears_transparent: true,
             traffic_light_position: None,
         });
@@ -2234,7 +2234,7 @@ impl Main {
                             .text_color(t.ink)
                             .hud_type(HudType::Brand)
                             .whitespace_nowrap()
-                            .child("SEAL-TIMER"),
+                            .child("KANSEITO"),
                     )
                     .when(!narrow_hdr, |d| {
                         d.child(
@@ -2432,7 +2432,7 @@ impl Main {
                                     .text_color(t.ground)
                                     .px(px(10.))
                                     .hud_type(HudType::EnLg)
-                                    .child("SEAL  /  TIMER"),
+                                    .child("KANSEITO"),
                             )
                             .child(div().flex_1().h(px(2.)).bg(t.ink))
                             .child(hazard(6., 11., t.ink).w(px(116.)).h(px(18.))),
@@ -2888,7 +2888,7 @@ fn open_minibar(
 
     #[cfg(windows)]
     let titlebar = Some(TitlebarOptions {
-        title: Some("seal-timer minibar".into()),
+        title: Some("kanseito minibar".into()),
         appears_transparent: true,
         traffic_light_position: None,
     });
@@ -3051,7 +3051,7 @@ fn open_banner(ctx: &Ctx, notice: Notice, slots: &BannerSlots, cx: &mut App) {
 
     #[cfg(windows)]
     let titlebar = Some(TitlebarOptions {
-        title: Some(format!("seal-timer banner · {}", notice.title).into()),
+        title: Some(format!("kanseito banner · {}", notice.title).into()),
         appears_transparent: true,
         traffic_light_position: None,
     });
@@ -3106,9 +3106,9 @@ fn open_glow(
     let titlebar = Some(TitlebarOptions {
         title: Some(
             if red {
-                "seal-timer red-alert"
+                "kanseito red-alert"
             } else {
-                "seal-timer edge-glow"
+                "kanseito edge-glow"
             }
             .into(),
         ),
@@ -3427,7 +3427,7 @@ fn open_pin_window(
     let slot = pins.clone();
     #[cfg(windows)]
     let titlebar = Some(TitlebarOptions {
-        title: Some("seal-timer · LOCAL PIN".into()),
+        title: Some("kanseito · LOCAL PIN".into()),
         appears_transparent: true,
         traffic_light_position: None,
     });
@@ -3505,7 +3505,7 @@ fn open_popup(
     // 비-Windows에서는 titlebar: None으로 완전 프레임리스 팝업을 띄운다(Windows는 UIA 제목 식별을 위해 유지).
     #[cfg(windows)]
     let titlebar = Some(TitlebarOptions {
-        title: Some(format!("seal-timer · {}", notice.title).into()),
+        title: Some(format!("kanseito · {}", notice.title).into()),
         appears_transparent: true,
         traffic_light_position: None,
     });
@@ -3573,7 +3573,7 @@ fn open_popup(
 
 // ───── 토스트·창 표시·가시성 판정 (#9) ─────
 
-/// shortcut: 발신자 AUMID는 notify-rust 기본값(Windows PowerShell). seal-timer AUMID는 시작 메뉴 바로가기나
+/// shortcut: 발신자 AUMID는 notify-rust 기본값(Windows PowerShell). kanseito AUMID는 시작 메뉴 바로가기나
 /// HKCU 등록이 있어야 토스트가 표시되는데, 이는 전역 설정 변경이라 사용자 승인 후(N7 자동시작과 함께) 한다.
 fn toast(summary: &str, body: &str) -> Result<(), String> {
     notify_rust::Notification::new()
@@ -3797,7 +3797,7 @@ pub fn run(
                 is_minimizable: false,
                 window_decorations: Some(WindowDecorations::Client),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("seal-timer".into()),
+                    title: Some("kanseito".into()),
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(12.), px(20.))),
                 }),
@@ -3845,7 +3845,7 @@ pub fn run(
                 runtime::open_console(cx);
             }
         }
-        if auto_toast && let Err(e) = toast("seal-timer", tr::toast_check()) {
+        if auto_toast && let Err(e) = toast("kanseito", tr::toast_check()) {
             eprintln!("{}", tr::toast_error(e));
         }
         let tray_for_notice = tray.clone();

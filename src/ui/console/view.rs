@@ -738,8 +738,8 @@ impl ConsoleView {
                 window,
                 cx,
             ),
-            Modal::Stop => match seal_timer::home().and_then(|home| {
-                seal_timer::mode::switch(&home, seal_timer::mode::Mode::Local, true)
+            Modal::Stop => match kanseito::home().and_then(|home| {
+                kanseito::mode::switch(&home, kanseito::mode::Mode::Local, true)
                     .map_err(|e| e.to_string())
             }) {
                 Ok(_) => self.done(tr::stop_saved()),
@@ -1171,7 +1171,7 @@ impl ConsoleView {
                             .h(px(16.0))
                             .child(draw::hazard(4.0, 8.0, t.ink).size_full()),
                     )
-                    .child(txt("SEAL-TIMER / SERVER", Ty::Brand, t.ink))
+                    .child(txt("KANSEITO / SERVER", Ty::Brand, t.ink))
                     .children(sub.map(|s| badge(s, t.ink)))
                     .child(
                         div()

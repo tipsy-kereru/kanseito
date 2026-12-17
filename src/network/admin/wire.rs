@@ -160,6 +160,7 @@ fn load_key(home: &Path, name: &str) -> Result<Option<[u8; KEY]>, String> {
 fn mac(key: &[u8; KEY], label: &[u8], name: &str, nc: &[u8], ns: &[u8], body: &[u8]) -> HmacSha {
     let mut m = <HmacSha as Mac>::new_from_slice(key).expect("HMAC은 모든 키 길이를 받는다");
     // 라벨·이름은 NUL로 끝나고 nonce는 고정 길이라 경계가 모호하지 않다.
+    // `seal-admin/v1/`은 이전 이름의 프로토콜 도메인 라벨이며 와이어 호환을 위해 유지한다.
     for part in [
         b"seal-admin/v1/".as_slice(),
         label,
@@ -186,7 +187,7 @@ fn endpoint(home: &Path) -> Result<Name<'static>, String> {
         .map_err(|e| format!("데이터 폴더 경로 오류: {e}"))?;
     let digest = Sha256::digest(p.to_string_lossy().to_lowercase().as_bytes());
     let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    format!("seal-timer-admin-{hex}")
+    format!("kanseito-admin-{hex}")
         .to_ns_name::<GenericNamespaced>()
         .map_err(|e| format!("파이프 이름 오류: {e}"))
 }
@@ -450,7 +451,7 @@ pub fn serve(home: &Path, handler: Handler) -> Result<(), String> {
     let (listener, guard) = listen(home)?;
     let home = home.to_path_buf();
     std::thread::Builder::new()
-        .name("seal-admin".into())
+        .name("kanseito-admin".into())
         .spawn(move || {
             let _guard = guard;
             let active = Arc::new(AtomicUsize::new(0));
@@ -469,7 +470,7 @@ pub fn serve(home: &Path, handler: Handler) -> Result<(), String> {
                 }
                 let (home, handler, active) = (home.clone(), handler.clone(), active.clone());
                 let spawned = std::thread::Builder::new()
-                    .name("seal-admin-conn".into())
+                    .name("kanseito-admin-conn".into())
                     .spawn(move || {
                         if let Err(e) = session(conn, &home, &handler) {
                             eprintln!("관리 채널 요청 종료: {e}");

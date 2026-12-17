@@ -1,5 +1,5 @@
 //! 단일 인스턴스. 로컬 소켓이 받는 신호는 "창 보이기"(`show\n`) 하나뿐이다(결정 7 수정: 명령 IPC 없음).
-//! 소켓 이름은 데이터 폴더 경로의 해시라 `SEAL_TIMER_HOME`이 다르면 서로 격리된다.
+//! 소켓 이름은 데이터 폴더 경로의 해시라 `KANSEITO_HOME`이 다르면 서로 격리된다.
 
 use futures::channel::mpsc::{Receiver, channel};
 use interprocess::local_socket::{
@@ -28,7 +28,7 @@ fn socket_name(home: &Path) -> Result<String, String> {
         .map_err(|e| format!("데이터 폴더 경로 오류: {e}"))?;
     let digest = Sha256::digest(p.to_string_lossy().to_lowercase().as_bytes());
     let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    Ok(format!("seal-timer-{hex}.sock"))
+    Ok(format!("kanseito-{hex}.sock"))
 }
 
 fn ns_name(name: String) -> Result<Name<'static>, String> {
@@ -72,7 +72,7 @@ pub fn connect_at(home: &Path) -> Result<Stream, String> {
     Stream::connect(ns_name(name)?).map_err(|e| e.to_string())
 }
 
-/// 현재 `SEAL_TIMER_HOME`(또는 기본 폴더) 기준 `acquire_at`.
+/// 현재 `KANSEITO_HOME`(또는 기본 폴더) 기준 `acquire_at`.
 pub fn acquire(signal: bool) -> Result<Option<Receiver<()>>, String> {
     acquire_at(&crate::home()?, signal)
 }

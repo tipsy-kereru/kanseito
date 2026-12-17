@@ -7,7 +7,7 @@
 //! - `취소`/`Esc`/바깥 클릭 → `saved_when` 복원 후 닫음.
 //! - 입력 칸 직접 타이핑 → 유효하면 피커 드래프트에 즉시 양방향 동기화.
 
-use seal_timer::cli::{parse_at, parse_duration};
+use kanseito::cli::{parse_at, parse_duration};
 
 /// 카운트다운·반복 빠른 선택 프리셋 6종(UC-18).
 pub const DURATION_PRESETS: [u64; 6] = [60, 300, 600, 900, 1800, 3600];

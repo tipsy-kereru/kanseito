@@ -399,13 +399,13 @@ fn hosting_a_server_twice_fails_visibly_instead_of_falling_back() {
         Some("SERVER_ALREADY_RUNNING")
     );
 }
-/// GUI 스모크용 픽스처 생성기(평소엔 실행하지 않음, `-- --ignored`): `SEAL_TIMER_SMOKE_HOME`에 미결 관리 의무가 1건 있는
+/// GUI 스모크용 픽스처 생성기(평소엔 실행하지 않음, `-- --ignored`): `KANSEITO_SMOKE_HOME`에 미결 관리 의무가 1건 있는
 /// 클라이언트 캐시를 앱과 같은 경로(`Client::open`·`apply`·`shown`·`confirm`)로 만든다. 회차를 확인했지만 그 확인이 서버에
 /// 전달되지 않은 상태라 표시할 알림(창·소리)이 없다.
 #[test]
 #[ignore]
 fn smoke_fixture_with_one_obligation() {
-    let dir = std::env::var_os("SEAL_TIMER_SMOKE_HOME").expect("SEAL_TIMER_SMOKE_HOME");
+    let dir = std::env::var_os("KANSEITO_SMOKE_HOME").expect("KANSEITO_SMOKE_HOME");
     let c = cache(Path::new(&dir));
     arrive(&c, &["a1"]);
     c.shown("a1", true).unwrap();

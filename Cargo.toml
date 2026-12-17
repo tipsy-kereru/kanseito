@@ -1,7 +1,10 @@
 [package]
-name = "seal-timer"
+name = "kanseito"
 version = "0.3.0"
 edition = "2024"
+description = "Kanseito (管制塔): desktop timer and alarm app with a managed server console, personal CLI and MCP server"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/tipsy-kereru/kanseito"
 
 [dependencies]
 gpui-component = "0.13.0"

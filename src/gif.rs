@@ -2,7 +2,7 @@ use image::codecs::gif::{GifEncoder, Repeat};
 use image::{Delay, Frame, RgbaImage};
 use std::path::Path;
 
-/// GUI가 읽는 상태 GIF 이름(`~/.seal-timer/theme/<이름>.gif`, 결정 6).
+/// GUI가 읽는 상태 GIF 이름(`~/.kanseito/theme/<이름>.gif`, 결정 6).
 pub const THEME_NAMES: [&str; 6] = ["idle", "running", "fired", "success", "failed", "pending"];
 
 /// 색이 바뀌는 4프레임짜리 테스트 GIF(자체 생성, 외부 이미지 아님).
@@ -71,7 +71,7 @@ mod tests {
 
     #[test]
     fn gif_has_four_frames() {
-        let p = std::env::temp_dir().join(format!("seal-n3-{}.gif", std::process::id()));
+        let p = std::env::temp_dir().join(format!("kanseito-n3-{}.gif", std::process::id()));
         write_test_gif(&p).unwrap();
         let n = frames(&p);
         std::fs::remove_file(&p).ok();
@@ -80,7 +80,7 @@ mod tests {
 
     #[test]
     fn test_theme_writes_all_six() {
-        let d = std::env::temp_dir().join(format!("seal-n5-theme-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("kanseito-n5-theme-{}", std::process::id()));
         write_test_theme(&d).unwrap();
         for n in THEME_NAMES {
             assert_eq!(frames(&d.join(format!("{n}.gif"))), 4, "{n}");

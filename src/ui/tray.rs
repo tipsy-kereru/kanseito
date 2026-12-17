@@ -7,8 +7,8 @@
 
 use crate::ui::hud::i18n as tr;
 use jiff::Zoned;
-use seal_timer::model::{PauseReason, Phase};
-use seal_timer::store::Timers;
+use kanseito::model::{PauseReason, Phase};
+use kanseito::store::Timers;
 
 use super::model::Done;
 
@@ -251,9 +251,9 @@ pub use imp::TrayController;
 mod tests {
     use super::*;
     use jiff::Timestamp;
-    use seal_timer::model::TimerState;
-    use seal_timer::schedule::Schedule;
-    use seal_timer::store::Timer;
+    use kanseito::model::TimerState;
+    use kanseito::schedule::Schedule;
+    use kanseito::store::Timer;
 
     fn mk_timer(phase: Phase) -> Timer {
         Timer {
@@ -284,7 +284,7 @@ mod tests {
         let mut map = Timers::new();
         assert_eq!(
             compute_tray_state(&map, &now),
-            (TrayState::Normal, "seal-timer · 활성 0".into())
+            (TrayState::Normal, "kanseito · 활성 0".into())
         );
 
         map.insert("t1".into(), mk_timer(Phase::Active));
@@ -292,26 +292,26 @@ mod tests {
         map.insert("t3".into(), mk_timer(Phase::Paused(PauseReason::User)));
         assert_eq!(
             compute_tray_state(&map, &now),
-            (TrayState::Normal, "seal-timer · 활성 2".into())
+            (TrayState::Normal, "kanseito · 활성 2".into())
         );
 
         map.insert("t4".into(), mk_timer(Phase::Pending));
         assert_eq!(
             compute_tray_state(&map, &now),
-            (TrayState::Pending, "seal-timer · 승인 대기 1".into())
+            (TrayState::Pending, "kanseito · 승인 대기 1".into())
         );
 
         map.insert("t5".into(), mk_timer(Phase::Paused(PauseReason::Failed)));
         assert_eq!(
             compute_tray_state(&map, &now),
-            (TrayState::Failed, "seal-timer · 실패 정지 1".into())
+            (TrayState::Failed, "kanseito · 실패 정지 1".into())
         );
     }
 
     #[test]
     fn tray_state_excludes_completed_and_missed_one_shot_timers() {
         use jiff::SignedDuration;
-        use seal_timer::model::Outcome;
+        use kanseito::model::Outcome;
 
         let now = Zoned::now();
         let past = now.timestamp() - SignedDuration::from_secs(120);
@@ -332,14 +332,14 @@ mod tests {
         map.insert("miss1".into(), missed);
         assert_eq!(
             compute_tray_state(&map, &now),
-            (TrayState::Normal, "seal-timer · 활성 0".into())
+            (TrayState::Normal, "kanseito · 활성 0".into())
         );
 
         // 실행 중인 일반 타이머 1개를 추가하면 끝난 2개를 제외한 1만 집계.
         map.insert("live1".into(), mk_timer(Phase::Active));
         assert_eq!(
             compute_tray_state(&map, &now),
-            (TrayState::Normal, "seal-timer · 활성 1".into())
+            (TrayState::Normal, "kanseito · 활성 1".into())
         );
     }
 
@@ -369,7 +369,7 @@ mod tests {
             tr::activate(lang);
             assert_eq!(
                 compute_tray_state(&timers, &now),
-                (TrayState::Normal, format!("seal-timer · {label} 1"))
+                (TrayState::Normal, format!("kanseito · {label} 1"))
             );
         }
     }
@@ -383,16 +383,13 @@ mod tests {
             let mut map = Timers::new();
             assert_eq!(
                 compute_tray_state(&map, &now).1,
-                format!(
-                    "seal-timer · {} 0",
-                    ["활성", "作動中", "运行中", "ACTIVE"][i]
-                )
+                format!("kanseito · {} 0", ["활성", "作動中", "运行中", "ACTIVE"][i])
             );
             map.insert("t1".into(), mk_timer(Phase::Pending));
             assert_eq!(
                 compute_tray_state(&map, &now).1,
                 format!(
-                    "seal-timer · {} 1",
+                    "kanseito · {} 1",
                     ["승인 대기", "承認待ち", "待批", "PENDING"][i]
                 )
             );
@@ -400,7 +397,7 @@ mod tests {
             assert_eq!(
                 compute_tray_state(&map, &now).1,
                 format!(
-                    "seal-timer · {} 1",
+                    "kanseito · {} 1",
                     ["실패 정지", "異常停止", "异常", "FAILED"][i]
                 )
             );

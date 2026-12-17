@@ -1,12 +1,12 @@
 use super::*;
 use crate::ui::hud::parts::{chamfer_double_frame, mirrored_hazard_band};
 use gpui_component::input::{Input, InputState};
-use seal_timer::network::{
+use kanseito::network::{
     Ack,
     client::{Client, Status},
 };
-use seal_timer::schedule::ScheduleKind;
-use seal_timer::scheduler::NoticeKind;
+use kanseito::schedule::ScheduleKind;
+use kanseito::scheduler::NoticeKind;
 use std::sync::Arc;
 
 fn text(ko: &'static str, ja: &'static str, zh: &'static str, en: &'static str) -> &'static str {
@@ -183,9 +183,9 @@ fn refresh(hub: &Rc<RefCell<Hub>>, s: Status, cx: &mut App) {
                     is_resizable: !alarm,
                     titlebar: Some(TitlebarOptions {
                         title: Some(if alarm {
-                            "seal-timer / ALERT".into()
+                            "kanseito / ALERT".into()
                         } else {
-                            "seal-timer / LINK".into()
+                            "kanseito / LINK".into()
                         }),
                         appears_transparent: alarm,
                         traffic_light_position: None,
@@ -439,7 +439,7 @@ impl Panel {
                     .on_click(cx.listener(|p, _, w, cx| {
                         let name = p.name.read(cx).value().to_string();
                         let invite = p.input.read(cx).value().to_string();
-                        match seal_timer::network::link::server_identity(&invite) {
+                        match kanseito::network::link::server_identity(&invite) {
                             Ok(info) if info == p.identity => {}
                             Ok(info) => {
                                 p.identity = info;
@@ -561,9 +561,9 @@ impl Panel {
                             };
                             p.perform(cx, move |c| {
                                 if paired {
-                                    seal_timer::local_pin::authenticate_owner(
+                                    kanseito::local_pin::authenticate_owner(
                                         parent,
-                                        "Seal Timer / Decommission",
+                                        "Kanseito / Decommission",
                                     )
                                     .map_err(|_| "AUTHENTICATION_REQUIRED")?;
                                 }

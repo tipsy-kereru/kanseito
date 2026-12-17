@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
-  <title>seal-timer tray: approval pending</title>
+  <title>kanseito tray: approval pending</title>
   <!-- tray pending: 3x3 amber square inset 1px inside dark tile (10.66:1 on #080705), top-right position + square shape distinct from failed -->
   <rect width="16" height="16" rx="2" fill="#080705"/>
   <path fill="#e8652a" d="M3 2H10V4H5V7H10V14H3V12H8V9H3Z"/>

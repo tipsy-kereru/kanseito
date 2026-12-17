@@ -4,10 +4,10 @@
 use jiff::civil::Time;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp, Zoned};
-use seal_timer::model::{Outcome, PauseReason, Phase};
-use seal_timer::runner::{FireResult, due, fire};
-use seal_timer::schedule::{Schedule, finished, next_due};
-use seal_timer::store::{CommandSpec, HistoryEntry, Kind, Store};
+use kanseito::model::{Outcome, PauseReason, Phase};
+use kanseito::runner::{FireResult, due, fire};
+use kanseito::schedule::{Schedule, finished, next_due};
+use kanseito::store::{CommandSpec, HistoryEntry, Kind, Store};
 use tempfile::TempDir;
 
 fn store() -> (TempDir, Store) {

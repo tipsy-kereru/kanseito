@@ -3,16 +3,16 @@
 use super::hud::logic::{FormError, FormErrorField as Field};
 use crate::ui::hud::i18n as tr;
 use jiff::{Timestamp, Zoned};
-use seal_timer::cli::{normalize_cwd, parse_at, parse_duration};
-use seal_timer::model::{Outcome, PauseReason, Phase};
-use seal_timer::schedule::{Schedule, next_due};
-use seal_timer::store::{CommandSpec, MAX_TIMEOUT_SECS, Timer};
+use kanseito::cli::{normalize_cwd, parse_at, parse_duration};
+use kanseito::model::{Outcome, PauseReason, Phase};
+use kanseito::schedule::{Schedule, next_due};
+use kanseito::store::{CommandSpec, MAX_TIMEOUT_SECS, Timer};
 
 // CLI(`cli.rs`)와 같은 입력 한도.
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_CMD_CHARS: usize = 8000;
 
-/// 상태 GIF 이름(`seal_timer::gif::THEME_NAMES` 중 하나). F17: `last`보다 `phase` 우선.
+/// 상태 GIF 이름(`kanseito::gif::THEME_NAMES` 중 하나). F17: `last`보다 `phase` 우선.
 pub fn gif_name(t: &Timer) -> &'static str {
     match t.state.phase {
         Phase::Pending => "pending",
@@ -270,7 +270,7 @@ pub fn approval(t: &Timer, now: &Zoned) -> (String, bool) {
 mod tests {
     use super::*;
     use jiff::SignedDuration;
-    use seal_timer::model::TimerState;
+    use kanseito::model::TimerState;
 
     fn timer(schedule: Schedule, cmd: bool) -> Timer {
         let spec = cmd.then(|| CommandSpec {

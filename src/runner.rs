@@ -1,4 +1,4 @@
-//! `seal-timer fire <id>` 러너와 스케줄 구동. 락 순서는 `formal/README.md` "2단계 락"(F21) 그대로다.
+//! `kanseito fire <id>` 러너와 스케줄 구동. 락 순서는 `formal/README.md` "2단계 락"(F21) 그대로다.
 //!
 //! - store 락(`Store::lock`): 모든 `load → transition → save`를 직렬화. run 락의 획득·해제도 이 안에서만.
 //! - run 락(`run/<id>.lock`, `File::try_lock`): 명령 프로세스가 사는 동안만 쥔다. 러너가 죽으면 OS가 푼다.
@@ -132,7 +132,7 @@ pub fn due(store: &Store, now: &Zoned) -> Result<Vec<String>> {
     Ok(ids)
 }
 
-/// `seal-timer fire <id>`(결정 8). 명령이 있으면 끝날 때까지(최대 타임아웃) 기다린다.
+/// `kanseito fire <id>`(결정 8). 명령이 있으면 끝날 때까지(최대 타임아웃) 기다린다.
 /// 로컬 PIN 타이머는 거부한다(창 없이 회차를 소비하지 않게, 계획 §6).
 pub fn fire(store: &Store, id: &str) -> Result<FireResult> {
     let now = Timestamp::now();

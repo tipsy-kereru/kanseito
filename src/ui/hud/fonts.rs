@@ -6,7 +6,7 @@
 
 use crate::ui::hud::i18n as tr;
 use gpui::FontFallbacks;
-use seal_timer::settings::UiLang;
+use kanseito::settings::UiLang;
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
@@ -15,7 +15,7 @@ use gpui::{App, FontFeatures, FontWeight, Styled, px};
 /// 명조(제목·라벨). Noto Serif KR 700·900 서브셋.
 pub const SERIF: &str = "Noto Serif KR";
 /// 본문 고딕. IBM Plex Sans KR 400·500 서브셋(이름만 바꿈).
-pub const SANS: &str = "Seal Sans KR";
+pub const SANS: &str = "Kanseito Sans KR";
 /// 좁은 고딕(영문만, 예외: 브랜드). Archivo Narrow 400·500.
 pub const NARROW: &str = "Archivo Narrow";
 /// 고정폭(명령·경로·해시). JetBrains Mono 400·500, 합자 끔.
@@ -32,12 +32,12 @@ pub const FONT_FILES: [(&str, &[u8]); 16] = [
         include_bytes!("../../../assets/fonts/NotoSerifKR-Black.subset.ttf"),
     ),
     (
-        "SealSansKR-Regular.subset.ttf",
-        include_bytes!("../../../assets/fonts/SealSansKR-Regular.subset.ttf"),
+        "KanseitoSansKR-Regular.subset.ttf",
+        include_bytes!("../../../assets/fonts/KanseitoSansKR-Regular.subset.ttf"),
     ),
     (
-        "SealSansKR-Medium.subset.ttf",
-        include_bytes!("../../../assets/fonts/SealSansKR-Medium.subset.ttf"),
+        "KanseitoSansKR-Medium.subset.ttf",
+        include_bytes!("../../../assets/fonts/KanseitoSansKR-Medium.subset.ttf"),
     ),
     (
         "NotoSerifJP-Bold.subset.ttf",
@@ -552,7 +552,7 @@ mod tests {
     #[test]
     fn localized_narrow_labels_use_bundled_cjk_runs() {
         use crate::ui::hud::logic::minibar_slot_tag;
-        use seal_timer::schedule::Schedule;
+        use kanseito::schedule::Schedule;
 
         for (lang, family) in [
             (UiLang::Ko, SANS),

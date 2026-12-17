@@ -5,7 +5,7 @@ use super::data::{
     TextError,
 };
 use Lang::*;
-pub use seal_timer::settings::UiLang as Lang;
+pub use kanseito::settings::UiLang as Lang;
 use std::fmt::Display;
 
 pub const LANGS: [(Lang, &str); 4] = [(Ko, "한국어"), (Ja, "日本語"), (Zh, "中文"), (En, "EN")];

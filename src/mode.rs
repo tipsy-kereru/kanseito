@@ -1,6 +1,6 @@
 //! 앱의 작동 모드(`local` / `client` / `server`)와 모드 전환 규칙(NET-02, 결정 D1~D3).
 //!
-//! 원천은 Lean 모델 `formal/SealTimer/Mode.lean`의 `modeStep`이고, `apply`는 그것과 1:1이다
+//! 원천은 Lean 모델 `formal/Kanseito/Mode.lean`의 `modeStep`이고, `apply`는 그것과 1:1이다
 //! (`tests/conformance.rs`가 `formal/fixtures/mode.json`의 모든 전이를 대조한다). 앱의 모드 전환 UI·저장
 //! 경로는 규칙을 다시 구현하지 않고 이 함수만 거친다.
 //!

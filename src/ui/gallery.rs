@@ -1,4 +1,4 @@
-//! 확인용 갤러리 창(N10a). `SEAL_TIMER_GALLERY=1`일 때만 열린다. 저장소·스케줄러·단일 인스턴스를 쓰지 않는다.
+//! 확인용 갤러리 창(N10a). `KANSEITO_GALLERY=1`일 때만 열린다. 저장소·스케줄러·단일 인스턴스를 쓰지 않는다.
 //! 시안 Spec·토큰 / Spec·글자 / Spec·부품 상태 아트보드와 나란히 비교하는 화면이다.
 
 use crate::ui::hud::i18n as tr;
@@ -11,7 +11,7 @@ use gpui::{
 };
 use gpui_component::Root;
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
-use seal_timer::model::{PauseReason, Phase};
+use kanseito::model::{PauseReason, Phase};
 
 use super::hud;
 use super::hud::fonts::{FONT_FILES, HudText, HudType, MONO, NARROW, SANS, SERIF};
@@ -26,9 +26,9 @@ use super::hud::parts::{
 };
 use super::hud::theme::{HudTheme, RAIL_STOPS, dim, opacity};
 
-pub const ENV: &str = "SEAL_TIMER_GALLERY";
+pub const ENV: &str = "KANSEITO_GALLERY";
 
-/// `SEAL_TIMER_GALLERY=1`일 때만 참. 그 밖의 값·없음이면 기본 실행 경로 그대로.
+/// `KANSEITO_GALLERY=1`일 때만 참. 그 밖의 값·없음이면 기본 실행 경로 그대로.
 pub fn requested() -> bool {
     std::env::var_os(ENV).is_some_and(|v| v == "1")
 }
@@ -47,7 +47,7 @@ fn pages() -> [(&'static str, &'static str); 5] {
 pub fn run() {
     gpui_platform::application().run(|cx: &mut App| {
         if let Ok(dir) = super::home() {
-            tr::activate(seal_timer::settings::load(&dir).settings.language);
+            tr::activate(kanseito::settings::load(&dir).settings.language);
         }
         gpui_component::init(cx);
         hud::fonts::register(cx);
@@ -60,7 +60,7 @@ pub fn run() {
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("seal-timer gallery".into()),
+                    title: Some("kanseito gallery".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -316,9 +316,9 @@ impl Gallery {
             ))
             .child(sample(format!("{SERIF} 900 · NotoSerifKR-Black.subset"), SERIF, 900., "잔여 승인요청 진행률 임박 · 0123 ABC", false))
             .child(sample(format!("{SERIF} 700 · NotoSerifKR-Bold.subset"), SERIF, 700., "정기점검 다음 발화 일시정지 월 화 수", false))
-            .child(sample(format!("{SANS} 500 · SealSansKR-Medium.subset"), SANS, 500., "시간이 되었습니다 · 승인: 12-10 21:04:11", false))
-            .child(sample(format!("{SANS} 400 · SealSansKR-Regular.subset"), SANS, 400., "비우면 데이터 폴더 · cwd: 타임아웃: 2분 ← → ↑ ↓", false))
-            .child(sample(format!("{NARROW} 500 · ArchivoNarrow-Medium"), NARROW, 500., "SEAL-TIMER 0 · 5 · 10 · DUE", false))
+            .child(sample(format!("{SANS} 500 · KanseitoSansKR-Medium.subset"), SANS, 500., "시간이 되었습니다 · 승인: 12-10 21:04:11", false))
+            .child(sample(format!("{SANS} 400 · KanseitoSansKR-Regular.subset"), SANS, 400., "비우면 데이터 폴더 · cwd: 타임아웃: 2분 ← → ↑ ↓", false))
+            .child(sample(format!("{NARROW} 500 · ArchivoNarrow-Medium"), NARROW, 500., "KANSEITO 0 · 5 · 10 · DUE", false))
             .child(sample(format!("{NARROW} 400 · ArchivoNarrow-Regular"), NARROW, 400., "REMAIN · APPROVAL REQUIRED · NEXT FIRE", false))
             .child(sample(format!("{MONO} 400 · 합자 끔(calt 0)"), MONO, 400., "ping -n 1 example.com -> != => <= === www", true))
             .child(sample(format!("{MONO} 500 · 합자 끔(calt 0)"), MONO, 500., "ping -n 1 example.com -> != => <= === www", true))
@@ -348,7 +348,7 @@ impl Gallery {
                     HudType::Verdict => "TIME UP",
                     HudType::VerdictSm => "EXEC FAILED",
                     HudType::Stamp => "MISSED",
-                    HudType::Brand => "SEAL-TIMER",
+                    HudType::Brand => "KANSEITO",
                     HudType::EnLg => "REMAIN",
                     HudType::En => "APPROVAL REQUIRED",
                     HudType::EnBold => "ALERT · WARNING",
@@ -1270,7 +1270,7 @@ impl Gallery {
                     .mb(px(dim::S3))
                     .border_b_2()
                     .border_color(header_line)
-                    .child(div().flex_1().hud_type(HudType::Brand).child("SEAL-TIMER"))
+                    .child(div().flex_1().hud_type(HudType::Brand).child("KANSEITO"))
                     .child(note(
                         format!(
                             "헤더 선: {} (깜빡임 없이 한 번)",
@@ -1365,7 +1365,7 @@ impl Render for Gallery {
                             .flex()
                             .flex_col()
                             .items_end()
-                            .child(div().hud_type(HudType::Brand).child("SEAL-TIMER"))
+                            .child(div().hud_type(HudType::Brand).child("KANSEITO"))
                             .child(
                                 div()
                                     .text_color(t.ink_soft)

@@ -7,8 +7,8 @@ use std::{env, path::PathBuf};
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/ui/code102.rs");
-    println!("cargo:rerun-if-env-changed=SEAL_TIMER_CODE102_WAV");
-    let wav = env::var_os("SEAL_TIMER_CODE102_WAV")
+    println!("cargo:rerun-if-env-changed=KANSEITO_CODE102_WAV");
+    let wav = env::var_os("KANSEITO_CODE102_WAV")
         .map(|path| {
             let path = PathBuf::from(path);
             println!("cargo:rerun-if-changed={}", path.display());
@@ -26,9 +26,9 @@ fn main() {
 
 #[cfg(windows)]
 fn windows_icon() {
-    println!("cargo:rerun-if-changed=assets/icons/seal-timer.ico");
+    println!("cargo:rerun-if-changed=assets/icons/kanseito.ico");
     let mut res = winresource::WindowsResource::new();
-    res.set_icon("assets/icons/seal-timer.ico");
+    res.set_icon("assets/icons/kanseito.ico");
     if let Err(e) = res.compile() {
         panic!("Windows 아이콘 리소스 임베딩 실패: {e}");
     }

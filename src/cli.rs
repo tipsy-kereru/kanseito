@@ -1,4 +1,4 @@
-//! `seal-timer <서브커맨드>`. 저장소를 직접(store 락) 다루고 앱 IPC는 거치지 않는다(결정 7 수정).
+//! `kanseito <서브커맨드>`. 저장소를 직접(store 락) 다루고 앱 IPC는 거치지 않는다(결정 7 수정).
 //! 승인(approve) 수단은 일부러 없다(결정 3): 명령 타이머는 GUI에서만 승인된다.
 //!
 //! exit code: 0 성공 · 1 사용자 입력 오류 · 2 상태 때문에 거부 · 3 내부 오류.
@@ -27,11 +27,7 @@ const MAX_TITLE_CHARS: usize = 200;
 const MAX_CMD_CHARS: usize = 8000;
 
 #[derive(Parser)]
-#[command(
-    name = "seal-timer",
-    version,
-    about = "타이머·알람 + 발화 시 명령 실행"
-)]
+#[command(name = "kanseito", version, about = "타이머·알람 + 발화 시 명령 실행")]
 pub struct Cli {
     /// 창 없이 상주로 시작(앱 실행일 때만).
     #[arg(long)]
@@ -88,7 +84,7 @@ pub enum Cmd {
     },
     /// stdio MCP 서버(하네스가 spawn). 승인·명령 편집 도구는 없다.
     Mcp,
-    /// 서버 관리 CLI(`seal-timer server --help`). 작동 모드가 server인 앱의 관리 채널로만 동작한다.
+    /// 서버 관리 CLI(`kanseito server --help`). 작동 모드가 server인 앱의 관리 채널로만 동작한다.
     #[command(disable_help_flag = true, disable_version_flag = true)]
     Server {
         #[arg(
@@ -273,7 +269,7 @@ pub fn run(cmd: Cmd) -> i32 {
     }
 }
 
-/// `seal-timer server <인자…>`: 서버 관리 CLI(`network::admin`)에 위임한다. 출력·종료 코드는 그쪽 계약이고,
+/// `kanseito server <인자…>`: 서버 관리 CLI(`network::admin`)에 위임한다. 출력·종료 코드는 그쪽 계약이고,
 /// 적용 모드(`settings::effective_mode`)가 server일 때만 관리 채널에 연결한다.
 fn server(args: Vec<OsString>) -> i32 {
     let home = match crate::home() {
@@ -409,14 +405,14 @@ fn autostart(cmd: AutostartCmd) -> Res {
             }
             crate::autostart::on(&exe)?;
             println!("자동 시작 등록: {}", crate::autostart::command_for(&arg));
-            if std::env::var_os("SEAL_TIMER_HOME").is_some() {
+            if std::env::var_os("KANSEITO_HOME").is_some() {
                 let home = if cfg!(windows) {
-                    r"%USERPROFILE%\.seal-timer"
+                    r"%USERPROFILE%\.kanseito"
                 } else {
-                    "~/.seal-timer"
+                    "~/.kanseito"
                 };
                 eprintln!(
-                    "경고: SEAL_TIMER_HOME은 등록에 포함되지 않습니다. 로그인 시 실행은 기본 데이터 폴더({home})를 씁니다."
+                    "경고: KANSEITO_HOME은 등록에 포함되지 않습니다. 로그인 시 실행은 기본 데이터 폴더({home})를 씁니다."
                 );
             }
         }
@@ -438,7 +434,7 @@ fn autostart(cmd: AutostartCmd) -> Res {
                 }
                 if s.registered && !s.matches_current {
                     println!(
-                        "주의: 등록된 값이 지금 실행 파일과 다르거나 seal-timer 값이 아닙니다. `autostart on`은 seal-timer 값만 바꿉니다."
+                        "주의: 등록된 값이 지금 실행 파일과 다르거나 kanseito 값이 아닙니다. `autostart on`은 kanseito 값만 바꿉니다."
                     );
                 }
             }
@@ -622,9 +618,9 @@ pub fn find(store: &Store, id: &str) -> Res<Timer> {
 }
 
 /// 쓰기 명령 뒤 앱이 안 떠 있으면 `--hidden`으로 분리 실행한다. 실패해도 명령 결과는 그대로(경고만).
-/// `SEAL_TIMER_NO_LAUNCH`가 설정되어 있으면 하지 않는다(테스트·E2E).
+/// `KANSEITO_NO_LAUNCH`가 설정되어 있으면 하지 않는다(테스트·E2E).
 pub fn ensure_app() {
-    if std::env::var_os("SEAL_TIMER_NO_LAUNCH").is_some() || crate::instance::is_running() {
+    if std::env::var_os("KANSEITO_NO_LAUNCH").is_some() || crate::instance::is_running() {
         return;
     }
     if let Err(e) = spawn_hidden() {

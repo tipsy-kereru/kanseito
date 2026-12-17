@@ -1,5 +1,5 @@
 //! store·runner 통합 테스트. 실제 프로세스를 띄우고, 데이터 폴더는 항상 임시 폴더다
-//! (사용자 `%USERPROFILE%\.seal-timer`를 쓰지 않음). 불변식 대응은 테스트 이름의 i1~i4.
+//! (사용자 `%USERPROFILE%\.kanseito`를 쓰지 않음). 불변식 대응은 테스트 이름의 i1~i4.
 
 use std::fs::{self, OpenOptions};
 use std::sync::{Arc, Barrier};
@@ -7,10 +7,10 @@ use std::thread;
 
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
-use seal_timer::model::{Outcome, PauseReason, Phase};
-use seal_timer::runner::{FireResult, TAIL_BYTES, due, fire, recover_all};
-use seal_timer::schedule::Schedule;
-use seal_timer::store::{CommandSpec, Kind, Store};
+use kanseito::model::{Outcome, PauseReason, Phase};
+use kanseito::runner::{FireResult, TAIL_BYTES, due, fire, recover_all};
+use kanseito::schedule::Schedule;
+use kanseito::store::{CommandSpec, Kind, Store};
 use tempfile::TempDir;
 
 #[cfg(windows)]
@@ -58,7 +58,7 @@ fn approved(s: &Store, c: CommandSpec) -> String {
     id
 }
 
-fn ran(r: FireResult) -> seal_timer::store::HistoryEntry {
+fn ran(r: FireResult) -> kanseito::store::HistoryEntry {
     match r {
         FireResult::Ran(e) => e,
         other => panic!("실행되지 않음: {other:?}"),
@@ -428,7 +428,7 @@ fn secs(t: Timestamp, s: i64) -> Timestamp {
 }
 
 /// 저장 상태를 직접 바꾼다(디스크 상태 재현용, 바꾼 뒤에도 valid여야 함).
-fn set_state(s: &Store, id: &str, f: impl FnOnce(&mut seal_timer::model::TimerState)) {
+fn set_state(s: &Store, id: &str, f: impl FnOnce(&mut kanseito::model::TimerState)) {
     let l = s.lock().unwrap();
     let mut timers = l.load(now()).unwrap();
     f(&mut timers.get_mut(id).unwrap().state);

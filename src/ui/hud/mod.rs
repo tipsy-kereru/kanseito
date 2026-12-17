@@ -50,7 +50,7 @@ pub fn apply_component_theme(cx: &mut App, t: &HudTheme) {
     });
 }
 
-/// DoD 4 검증용 선택적 디버그 카운터. `SEAL_TIMER_DEBUG_NOTIFY=<파일경로>` 환경 변수가 있을 때만 기록한다.
+/// DoD 4 검증용 선택적 디버그 카운터. `KANSEITO_DEBUG_NOTIFY=<파일경로>` 환경 변수가 있을 때만 기록한다.
 pub mod debug_notify {
     use super::*;
 
@@ -64,7 +64,7 @@ pub mod debug_notify {
     fn log_path() -> Option<&'static PathBuf> {
         LOG_PATH
             .get_or_init(|| {
-                std::env::var_os("SEAL_TIMER_DEBUG_NOTIFY")
+                std::env::var_os("KANSEITO_DEBUG_NOTIFY")
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from)
             })

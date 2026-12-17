@@ -167,7 +167,7 @@ impl Shared {
     fn ok(&self, v: Value) -> Response {
         let mut r = Json(v).into_response();
         r.headers_mut()
-            .insert("x-seal-addrs", self.addrs_header.clone());
+            .insert("x-kanseito-addrs", self.addrs_header.clone());
         r
     }
 
@@ -371,7 +371,7 @@ async fn accept_loop(
             Ok(x) => x,
             Err(e) => {
                 // 연결 직후 끊김·핸들 고갈 등. 잠시 쉬고 계속 받는다.
-                eprintln!("seal-link accept 실패: {e}");
+                eprintln!("kanseito-link accept 실패: {e}");
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;
             }
@@ -473,7 +473,7 @@ impl Host {
         let tls = TlsAcceptor::from(pki::server_config(&key, &cert)?);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .thread_name("seal-link")
+            .thread_name("kanseito-link")
             .enable_all()
             .build()
             .map_err(|e| format!("네트워크 런타임 시작 실패: {e}"))?;

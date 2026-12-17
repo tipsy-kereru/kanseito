@@ -1,4 +1,4 @@
-//! 서버 관리 CLI(`seal-timer server <명령>`)와 서버 PC 전용 로컬 관리 채널(계획 §5).
+//! 서버 관리 CLI(`kanseito server <명령>`)와 서버 PC 전용 로컬 관리 채널(계획 §5).
 //! 인가·DB·프로필 정책은 `serve`에 넘기는 handler가 맡는다. 여기는 인자 해석·형식 검사·전송·출력만 한다.
 //!
 //! 출력: `--json`이면 성공·오류 모두 stdout에 envelope 한 줄, 아니면 성공 data를 보기 좋게, 오류는 stderr.
@@ -96,11 +96,11 @@ const CODES: &[(&str, i32, &str, bool, &str)] = &[
     ("INTERNAL", 3, "internal", false, "서버 내부 오류"),
 ];
 
-/// `seal-timer server`의 인자(`args`, 프로그램 이름 제외)를 처리한다(도움말 포함). 반환값이 프로세스
+/// `kanseito server`의 인자(`args`, 프로그램 이름 제외)를 처리한다(도움말 포함). 반환값이 프로세스
 /// 종료 코드다. `server_mode`가 아니면 인자 검사까지만 하고 관리 채널·DB를 건드리지 않은 채
 /// `SERVER_UNAVAILABLE`로 끝난다(`--help`·`--version`과 입력 오류는 모드와 무관).
 pub fn cli(home: &Path, args: Vec<OsString>, server_mode: bool) -> i32 {
-    let argv: Vec<_> = std::iter::once(OsString::from("seal-timer server"))
+    let argv: Vec<_> = std::iter::once(OsString::from("kanseito server"))
         .chain(args)
         .collect();
     let json = argv.iter().skip(1).any(|a| a == "--json");

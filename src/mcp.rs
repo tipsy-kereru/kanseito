@@ -1,4 +1,4 @@
-//! `seal-timer mcp`: stdio MCP 서버. 저장소를 CLI처럼 직접(store 락) 다룬다(결정 15, IPC 없음).
+//! `kanseito mcp`: stdio MCP 서버. 저장소를 CLI처럼 직접(store 락) 다룬다(결정 15, IPC 없음).
 //!
 //! 도구는 `cli`의 공용 동작(`svc_*`)만 부른다: 입력 검증·상태 거부·JSON 스키마를 CLI와 공유한다.
 //! 승인(approve)·명령 편집 도구는 일부러 없다(결정 3): 명령 타이머는 GUI에서만 승인된다.
@@ -38,7 +38,7 @@ pub struct AddParams {
     pub days: Option<String>,
     /// Shell command to run when the timer fires. Makes the timer `pending` until the user approves it in the GUI.
     pub cmd: Option<String>,
-    /// Working directory of the command (existing directory). Default: the seal-timer data folder.
+    /// Working directory of the command (existing directory). Default: the kanseito data folder.
     pub cwd: Option<String>,
     /// Command timeout (e.g. "30s"), 1..=600s. Default: the interval, at most 600s.
     pub timeout: Option<String>,
@@ -73,11 +73,11 @@ pub struct RunsParams {
 }
 
 #[derive(Clone)]
-pub struct SealMcp {
+pub struct KanseitoMcp {
     tool_router: ToolRouter<Self>,
 }
 
-impl SealMcp {
+impl KanseitoMcp {
     pub fn new() -> Self {
         Self {
             tool_router: Self::tool_router(),
@@ -85,7 +85,7 @@ impl SealMcp {
     }
 }
 
-impl Default for SealMcp {
+impl Default for KanseitoMcp {
     fn default() -> Self {
         Self::new()
     }
@@ -128,10 +128,10 @@ where
 }
 
 #[tool_router]
-impl SealMcp {
+impl KanseitoMcp {
     #[tool(
         description = "Add a timer or alarm (countdown `in`, repeating `every`, or `at` HH:MM with optional `days`). \
-Returns the timer JSON (same schema as `seal-timer list --json`). With `cmd` the timer is created `pending`: \
+Returns the timer JSON (same schema as `kanseito list --json`). With `cmd` the timer is created `pending`: \
 명령이 있는 타이머는 사용자가 GUI에서 승인해야 실행된다. Changing a command later also requires re-approval. \
 Notification-only timers are active immediately. Optional message is displayed at alert time. Use tone=ding, standard, or code102 (full desktop siren). \
 For a single popup use screen=popup. Sound follows the user setting unless specified. Starts the app hidden if needed."
@@ -170,7 +170,7 @@ unless screen or methods is supplied. Does not change schedule, command or appro
     }
 
     #[tool(
-        description = "List all timers as a JSON array (same schema as `seal-timer list --json`).",
+        description = "List all timers as a JSON array (same schema as `kanseito list --json`).",
         annotations(read_only_hint = true)
     )]
     async fn timer_list(&self) -> CallToolResult {
@@ -186,7 +186,7 @@ unless screen or methods is supplied. Does not change schedule, command or appro
     }
 
     #[tool(
-        description = "Show one timer (same schema as `seal-timer show --json`), including its command, cwd, timeout and approval state.",
+        description = "Show one timer (same schema as `kanseito show --json`), including its command, cwd, timeout and approval state.",
         annotations(read_only_hint = true)
     )]
     async fn timer_show(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
@@ -250,7 +250,7 @@ Refused with a `state` error while the timer is pending, paused or already runni
     }
 
     #[tool(
-        description = "Run history of a timer: the latest `limit` entries (default 20), oldest first (same schema as `seal-timer runs --json`).",
+        description = "Run history of a timer: the latest `limit` entries (default 20), oldest first (same schema as `kanseito runs --json`).",
         annotations(read_only_hint = true)
     )]
     async fn timer_runs(&self, Parameters(p): Parameters<RunsParams>) -> CallToolResult {
@@ -263,15 +263,14 @@ Refused with a `state` error while the timer is pending, paused or already runni
 }
 
 #[tool_handler(router = self.tool_router)]
-impl ServerHandler for SealMcp {
+impl ServerHandler for KanseitoMcp {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            format!("seal-timer: timers and alarms. {NEEDS_GUI_APPROVAL}"),
-        )
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_instructions(format!("kanseito: timers and alarms. {NEEDS_GUI_APPROVAL}"))
     }
 }
 
-/// `seal-timer mcp`. stdout은 프로토콜 전용이므로 진단은 stderr로만 쓴다. 반환값은 exit code.
+/// `kanseito mcp`. stdout은 프로토콜 전용이므로 진단은 stderr로만 쓴다. 반환값은 exit code.
 pub fn run() -> i32 {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_time() // rmcp의 종료 flush가 timeout을 쓴다(없으면 EOF 때 패닉)
@@ -284,7 +283,7 @@ pub fn run() -> i32 {
         }
     };
     let r: Result<(), Box<dyn std::error::Error>> = rt.block_on(async {
-        let service = SealMcp::new().serve(rmcp::transport::stdio()).await?;
+        let service = KanseitoMcp::new().serve(rmcp::transport::stdio()).await?;
         service.waiting().await?;
         Ok(())
     });

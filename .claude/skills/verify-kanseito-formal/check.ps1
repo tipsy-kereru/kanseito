@@ -1,5 +1,5 @@
-# verify-seal-formal: Lean 증명 → 공리 → fixture 결정성·커밋본 일치 → Rust conformance.
-# 사용: pwsh -File .claude/skills/verify-seal-formal/check.ps1   (저장소 루트 어디서든)
+# verify-kanseito-formal: Lean 증명 → 공리 → fixture 결정성·커밋본 일치 → Rust conformance.
+# 사용: pwsh -File .claude/skills/verify-kanseito-formal/check.ps1   (저장소 루트 어디서든)
 # 하나라도 실패하면 "FAIL: <단계>"를 찍고 exit 1, 모두 통과하면 "PASS"와 exit 0.
 $ErrorActionPreference = 'Stop'
 $Root = (git rev-parse --show-toplevel).Trim()
@@ -14,11 +14,11 @@ if ($LASTEXITCODE -ne 0) { Fail 'lake build' }
 if ($build -match 'sorry') { Fail 'lake build 출력에 sorry' }
 
 # 2. 모든 theorem의 공리가 표준 공리(propext, Quot.sound, Classical.choice) 안인지.
-$names = Select-String -Path 'SealTimer/*.lean' -Pattern '^theorem\s+(\S+)' |
+$names = Select-String -Path 'Kanseito/*.lean' -Pattern '^theorem\s+(\S+)' |
     ForEach-Object { $_.Matches[0].Groups[1].Value }
 if ($names.Count -eq 0) { Fail 'theorem을 찾지 못함' }
-$ax = Join-Path ([IO.Path]::GetTempPath()) 'seal-timer-axioms.lean'
-(@('import SealTimer', 'open SealTimer') + ($names | ForEach-Object { "#print axioms $_" })) |
+$ax = Join-Path ([IO.Path]::GetTempPath()) 'kanseito-axioms.lean'
+(@('import Kanseito', 'open Kanseito') + ($names | ForEach-Object { "#print axioms $_" })) |
     Set-Content -Encoding utf8 $ax
 $out = lake env lean $ax 2>&1 | Out-String
 Write-Host $out

@@ -10,9 +10,9 @@ agrees with every trace agrees with the model on every event sequence over this 
 -/
 import Lean.Data.Json
 import Std.Data.HashMap
-import SealTimer.Model
+import Kanseito.Model
 
-namespace SealTimer
+namespace Kanseito
 open Lean
 
 /-- Two command hashes suffice to tell the current command from a previous one. -/
@@ -192,4 +192,4 @@ def render (j : Json) : String :=
     "{\n" ++ ",\n".intercalate fields ++ "\n}\n"
   | _ => j.compress ++ "\n"
 
-end SealTimer
+end Kanseito

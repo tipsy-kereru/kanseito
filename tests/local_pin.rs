@@ -5,15 +5,15 @@ use std::sync::{Arc, Mutex};
 
 use jiff::civil::time;
 use jiff::{SignedDuration, Timestamp, Zoned};
-use seal_timer::cli::{CliError, svc_fire};
-use seal_timer::local_pin::{
+use kanseito::cli::{CliError, svc_fire};
+use kanseito::local_pin::{
     self, Draft, Key, MAX_SLOTS, PinError, Verdict, check_pins, occurrences, valid_pin, wait_after,
 };
-use seal_timer::runner::{due, fire};
-use seal_timer::schedule::Schedule;
-use seal_timer::scheduler::{Notify, tick};
-use seal_timer::settings::NotifyOverride;
-use seal_timer::store::{CommandSpec, Store};
+use kanseito::runner::{due, fire};
+use kanseito::schedule::Schedule;
+use kanseito::scheduler::{Notify, tick};
+use kanseito::settings::NotifyOverride;
+use kanseito::store::{CommandSpec, Store};
 use tempfile::TempDir;
 
 fn store() -> (TempDir, Store) {
@@ -296,7 +296,7 @@ fn last_pin_holds_next_occurrence_until_refill_from_future() {
     let later = at(&now, 1300);
     let t = s.get(&id, later.timestamp()).unwrap().unwrap();
     let visible = |t| {
-        seal_timer::cli::view_json(&id, t, &later, &Default::default()).unwrap()["nextDue"].clone()
+        kanseito::cli::view_json(&id, t, &later, &Default::default()).unwrap()["nextDue"].clone()
     };
     assert!(visible(&t).is_null());
     let next = occurrences(&t, &later, 2);

@@ -2,9 +2,9 @@
 
 use jiff::civil::Time;
 use jiff::{Timestamp, Zoned};
-use seal_timer::model::TimerState;
-use seal_timer::schedule::{Schedule, next_due};
-use seal_timer::store::Timer;
+use kanseito::model::TimerState;
+use kanseito::schedule::{Schedule, next_due};
+use kanseito::store::Timer;
 
 fn z(s: &str) -> Zoned {
     s.parse().unwrap()

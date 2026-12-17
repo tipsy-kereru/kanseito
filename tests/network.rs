@@ -1,16 +1,15 @@
 //! Two isolated peers and a real CLI subprocess. No installed apps, real user data or loud alerts.
-use seal_timer::network::{Ack, Server, client::Client, link::Peer};
+use kanseito::network::{Ack, Server, client::Client, link::Peer};
 use serde_json::{Value, json};
 use std::{path::Path, process::Command};
 
-fn seal_timer(root: &Path) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_seal-timer"));
-    c.env("SEAL_TIMER_HOME", root)
-        .env("SEAL_TIMER_NO_LAUNCH", "1");
+fn kanseito(root: &Path) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_kanseito"));
+    c.env("KANSEITO_HOME", root).env("KANSEITO_NO_LAUNCH", "1");
     c
 }
 fn cli(root: &Path, args: &[&str], status: i32) -> Value {
-    let out = seal_timer(root)
+    let out = kanseito(root)
         .arg("server")
         .args(args)
         .args(["--profile", "dinner", "--json"])
@@ -30,7 +29,7 @@ fn cli(root: &Path, args: &[&str], status: i32) -> Value {
 #[test]
 fn server_subcommand_refuses_outside_server_mode_without_touching_anything() {
     let root = tempfile::tempdir().unwrap();
-    let out = seal_timer(root.path())
+    let out = kanseito(root.path())
         .args(["server", "device", "list", "--profile", "dinner", "--json"])
         .output()
         .unwrap();
@@ -46,7 +45,7 @@ fn server_subcommand_refuses_outside_server_mode_without_touching_anything() {
     assert_ne!(message, "서버 관리 채널에 연결할 수 없음");
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     // 입력 오류는 모드와 무관하게 1.
-    let out = seal_timer(root.path())
+    let out = kanseito(root.path())
         .args(["server", "device", "list", "--json"])
         .output()
         .unwrap();
@@ -60,14 +59,14 @@ fn server_subcommand_refuses_outside_server_mode_without_touching_anything() {
 fn server_help_and_version_work_in_any_mode_and_name_the_subcommand() {
     let root = tempfile::tempdir().unwrap();
     for flag in ["--help", "--version"] {
-        let out = seal_timer(root.path())
+        let out = kanseito(root.path())
             .args(["server", flag])
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(0), "{flag}");
         let text = String::from_utf8_lossy(&out.stdout);
-        assert!(text.contains("seal-timer server"), "{text}");
-        assert!(!text.contains("seal-timer-server"), "{text}");
+        assert!(text.contains("kanseito server"), "{text}");
+        assert!(!text.contains("kanseito-server"), "{text}");
     }
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
 }
@@ -77,7 +76,7 @@ fn operator_pairing_scoped_bot_and_real_device_receipts() {
     let home = root.path();
     let server = Server::open(&home.join("server")).unwrap();
     server.start().unwrap();
-    let addr = std::env::var("SEAL_TEST_BIND").unwrap_or_else(|_| "127.0.0.1:0".into());
+    let addr = std::env::var("KANSEITO_TEST_BIND").unwrap_or_else(|_| "127.0.0.1:0".into());
     server.operator(json!({"op":"bind","name":addr})).unwrap();
     let pair = |name: &str| {
         let invite = server.operator(json!({"op":"invite"})).unwrap();

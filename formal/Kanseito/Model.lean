@@ -1,14 +1,14 @@
 /-
-seal-timer: the state machine of one timer.
+kanseito: the state machine of one timer.
 
-Source: `docs/2026-12-10-seal-timer-discovery-and-plan.md`, decisions 3, 5, 8 and 13 and node N1a.
+Source: `docs/2026-12-10-kanseito-discovery-and-plan.md`, decisions 3, 5, 8 and 13 and node N1a.
 Readings the plan does not state are recorded as F1, F2, ... in `formal/FINDINGS.md`.
 
 Time, processes, locks, the schedule (`next_due`) and file IO are outside the model. One `step`
 is one store-lock section in Rust (`formal/README.md`, lock protocol). A command is represented
 by its hash; the notification-only timer has no command.
 -/
-namespace SealTimer
+namespace Kanseito
 
 /-- Hash of the approved content (Rust: SHA-256 of a canonical serialization of the command,
 cwd and timeout, F15). -/
@@ -56,7 +56,7 @@ inductive Event where
   | approve (h : Hash)
   /-- The command was set or changed to `h`. -/
   | editCommand (h : Hash)
-  /-- `seal-timer fire <id>`: a schedule occurrence, a retry run or "fire now" (decision 8, F2).
+  /-- `kanseito fire <id>`: a schedule occurrence, a retry run or "fire now" (decision 8, F2).
   The only event that spawns. -/
   | fire
   /-- The process ended. A failed `spawn()` is `fire` followed by `exit .fail` (F19). -/
@@ -279,4 +279,4 @@ theorem reachable_inv {s : State} (h : Reachable s) : Inv s := by
   | load s => exact inv_normalize s
   | step _ _ ih => exact inv_step ih
 
-end SealTimer
+end Kanseito

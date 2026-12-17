@@ -1,4 +1,4 @@
-//! `seal-timer server` 관리 명령의 인자와 요청 검사. 서버도 받은 요청을 같은 `check`로 다시 거른다.
+//! `kanseito server` 관리 명령의 인자와 요청 검사. 서버도 받은 요청을 같은 `check`로 다시 거른다.
 
 use crate::cli::{parse_at, parse_days, parse_duration};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -15,10 +15,10 @@ const MAX_DEVICES: usize = 32;
 
 #[derive(Parser)]
 #[command(
-    name = "seal-timer server",
-    bin_name = "seal-timer server",
+    name = "kanseito server",
+    bin_name = "kanseito server",
     version,
-    about = "씰 타이머 서버 관리 CLI(서버 PC의 로컬 관리 채널 전용)"
+    about = "칸세이토 서버 관리 CLI(서버 PC의 로컬 관리 채널 전용)"
 )]
 pub struct Cli {
     /// 자동화 프로필 이름. 자격은 서버 GUI가 발급하며 이름만 받는다.
@@ -691,7 +691,7 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Plan, String> {
         let cli =
-            Cli::try_parse_from(std::iter::once("seal-timer server").chain(args.iter().copied()))
+            Cli::try_parse_from(std::iter::once("kanseito server").chain(args.iter().copied()))
                 .map_err(|e| e.to_string())?;
         build(cli.cmd.ok_or("no cmd")?)
     }

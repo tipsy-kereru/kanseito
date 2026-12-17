@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Deterministic app & tray icon generator for seal-timer.
+// Deterministic app & tray icon generator for kanseito.
 // Renders SVG sources via headless Chrome (DevTools pipe) to PNGs (16–1024),
 // then packs Windows multi-res .ico (16–256), macOS AppIcon.icns (icp4–icp6, ic07–ic14),
 // and tray icon PNG/ICO sets. Re-running produces identical SHA-256 hashes.
@@ -60,7 +60,7 @@ function findChrome() {
 async function withChrome(fn) {
   const chrome = findChrome()
   if (!chrome) throw new Error('Chrome/Chromium/Edge not found. Set CHROME_PATH.')
-  const profile = mkdtempSync(join(tmpdir(), 'seal-icons-'))
+  const profile = mkdtempSync(join(tmpdir(), 'kanseito-icons-'))
   const browser = spawn(
     chrome,
     [
@@ -267,8 +267,8 @@ async function renderSheet(send, outPath, appPngs, trayPngs) {
     .tgroup{display:flex;align-items:center;gap:12px}
     .tk{font:600 12px/16px monospace;min-width:96px}
   </style></head><body>
-    <h1>seal-timer App &amp; Tray Icon Visual Verification Sheet</h1>
-    <p>Sizes 16–40 from seal-timer-small.svg (16px pixel grid); sizes 48–1024 from seal-timer.svg (eva-hud tokens). Tray icons shown at 16px (1x), 32px (2x), and 16px zoomed 3x.</p>
+    <h1>kanseito App &amp; Tray Icon Visual Verification Sheet</h1>
+    <p>Sizes 16–40 from kanseito-small.svg (16px pixel grid); sizes 48–1024 from kanseito.svg (hud tokens). Tray icons shown at 16px (1x), 32px (2x), and 16px zoomed 3x.</p>
     ${appStrip('#000000', '#ededed', 'App Icon · Pure Black (#000000)')}
     ${appStrip('#1c1c1c', '#ededed', 'App Icon · Dark Windows Taskbar (#1c1c1c)')}
     ${appStrip('#f3f3f3', '#1a1a1a', 'App Icon · Light Windows Taskbar (#f3f3f3)')}
@@ -298,8 +298,8 @@ async function main() {
   const sheetIdx = args.indexOf('--sheet')
   const sheetPath = sheetIdx >= 0 ? resolve(args[sheetIdx + 1]) : null
 
-  const mainSvg = readFileSync(join(ICON_DIR, 'seal-timer.svg'), 'utf8')
-  const smallSvg = readFileSync(join(ICON_DIR, 'seal-timer-small.svg'), 'utf8')
+  const mainSvg = readFileSync(join(ICON_DIR, 'kanseito.svg'), 'utf8')
+  const smallSvg = readFileSync(join(ICON_DIR, 'kanseito-small.svg'), 'utf8')
   const traySvgs = {
     tray: readFileSync(join(ICON_DIR, 'tray.svg'), 'utf8'),
     'tray-pending': readFileSync(join(ICON_DIR, 'tray-pending.svg'), 'utf8'),
@@ -316,9 +316,9 @@ async function main() {
       const svg = size <= 40 ? smallSvg : mainSvg
       const png = await renderSvgToPng(send, svg, size)
       appPngs.set(size, png)
-      const p = join(PNG_DIR, `seal-timer-${size}.png`)
+      const p = join(PNG_DIR, `kanseito-${size}.png`)
       writeFileSync(p, png)
-      written.push([`assets/icons/png/seal-timer-${size}.png`, png])
+      written.push([`assets/icons/png/kanseito-${size}.png`, png])
     }
 
     for (const [name, svg] of Object.entries(traySvgs)) {
@@ -339,8 +339,8 @@ async function main() {
     }
 
     const appIco = packIco(ICO_SIZES.map((size) => ({ size, png: appPngs.get(size) })))
-    writeFileSync(join(ICON_DIR, 'seal-timer.ico'), appIco)
-    written.push(['assets/icons/seal-timer.ico', appIco])
+    writeFileSync(join(ICON_DIR, 'kanseito.ico'), appIco)
+    written.push(['assets/icons/kanseito.ico', appIco])
 
     const appIcns = packIcns(ICNS_ENTRIES.map(([type, size]) => ({ type, png: appPngs.get(size) })))
     writeFileSync(join(ICON_DIR, 'AppIcon.icns'), appIcns)
@@ -351,7 +351,7 @@ async function main() {
     }
   })
 
-  const icoInfo = parseIco(readFileSync(join(ICON_DIR, 'seal-timer.ico')))
+  const icoInfo = parseIco(readFileSync(join(ICON_DIR, 'kanseito.ico')))
   const icnsInfo = parseIcns(readFileSync(join(ICON_DIR, 'AppIcon.icns')))
   const summary = {
     files: Object.fromEntries(written.map(([rel, buf]) => [rel, { bytes: buf.length, sha256: sha256(buf) }])),

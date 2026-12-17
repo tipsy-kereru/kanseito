@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
-  <title>seal-timer</title>
-  <!-- eva-hud tokens: ground #080705 (--taste-ground), ink #e8652a (--taste-ink), mint #35ffb0 (--taste-done), amber #f2b134 (--taste-amber), off .16 (--hud-o-off), dim .28 (--hud-o-dim) -->
+  <title>kanseito</title>
+  <!-- hud tokens: ground #080705 (--taste-ground), ink #e8652a (--taste-ink), mint #35ffb0 (--taste-done), amber #f2b134 (--taste-amber), off .16 (--hud-o-off), dim .28 (--hud-o-dim) -->
   <rect width="1024" height="1024" rx="128" fill="#080705"/>
   <path fill="#e8652a" fill-rule="evenodd" d="M64 64H960V960H64Z M104 104V920H920V104Z"/>
   <polygon points="176,717.4 352,655 352,696.6 176,759" fill="#35ffb0"/><polygon points="180,717.6 211,706.4 211,721.4 180,732.6" fill="#f2b134"/><polygon points="176,552.4 352,490 352,531.6 176,594" fill="#35ffb0"/><polygon points="180,552.6 211,541.4 211,556.4 180,567.6" fill="#f2b134"/><polygon points="176,387.4 352,325 352,366.6 176,429" fill="#35ffb0"/><polygon points="180,387.6 211,376.4 211,391.4 180,402.6" fill="#f2b134"/><polygon points="176,222.4 352,160 352,201.6 176,264" fill="#35ffb0" opacity=".28"/><polygon points="180,222.6 211,211.4 211,226.4 180,237.6" fill="#f2b134"/>

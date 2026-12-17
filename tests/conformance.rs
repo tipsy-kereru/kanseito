@@ -3,8 +3,8 @@
 //! fixture의 해시 n(자연수 라벨)은 단사 함수 `h{n}`으로 바꿔 쓴다(`formal/README.md`).
 //! 또 `formal/fixtures/mode.json`(모드 전환, NET-02)을 `mode::apply`에 대조한다.
 
-use seal_timer::mode::{self, Event as ModeEvent, Mode, Reject, State as ModeState};
-use seal_timer::model::{Event, TimerState, transition};
+use kanseito::mode::{self, Event as ModeEvent, Mode, Reject, State as ModeState};
+use kanseito::model::{Event, TimerState, transition};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -21,7 +21,7 @@ struct Fixture {
 
 #[derive(Deserialize)]
 struct Init {
-    command: Option<seal_timer::model::Hash>,
+    command: Option<kanseito::model::Hash>,
     state: TimerState,
 }
 

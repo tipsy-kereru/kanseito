@@ -1,13 +1,13 @@
-//! 로그인 자동 시작 등록(`seal-timer autostart`). Windows는 `HKCU\...\Run` 값, macOS는 LaunchAgent plist다.
+//! 로그인 자동 시작 등록(`kanseito autostart`). Windows는 `HKCU\...\Run` 값, macOS는 LaunchAgent plist다.
 //! 등록은 사용자가 `autostart on|off`를 실행할 때만 바뀐다. 등록 명령은 현재 exe 절대 경로 + `--hidden`.
-//! 기존 값이 seal-timer 형식(exe 이름 `seal-timer`, 인자 `--hidden` 하나)이 아니면 건드리지 않는다.
+//! 기존 값이 kanseito 형식(exe 이름 `kanseito`, 인자 `--hidden` 하나)이 아니면 건드리지 않는다.
 
 use std::path::Path;
 
 use serde::Serialize;
 
 /// Run 값 이름이자 LaunchAgent 식별자.
-pub const NAME: &str = "seal-timer";
+pub const NAME: &str = "kanseito";
 
 #[derive(Debug)]
 pub enum Error {
@@ -73,7 +73,7 @@ pub fn location_warning(exe: &str, temp: &Path) -> Option<&'static str> {
     (build || e.starts_with(&t)).then_some("실행 파일이 빌드·임시 위치에 있습니다. 설치 위치로 옮긴 뒤 다시 `autostart on`을 권장합니다.")
 }
 
-/// seal-timer가 만든 값인지: 실행 파일 이름이 `seal-timer`(.exe)이고 인자가 `--hidden` 하나뿐.
+/// kanseito가 만든 값인지: 실행 파일 이름이 `kanseito`(.exe)이고 인자가 `--hidden` 하나뿐.
 fn is_ours(argv: &[String]) -> bool {
     let [exe, flag] = argv else { return false };
     flag == "--hidden"
@@ -91,7 +91,7 @@ fn ensure_ours(reg: &Registered) -> Result<(), Error> {
         Ok(())
     } else {
         Err(Error::Refused(format!(
-            "기존 {NAME} 값이 seal-timer 형식이 아니라 건드리지 않음: {}",
+            "기존 {NAME} 값이 kanseito 형식이 아니라 건드리지 않음: {}",
             reg.display
         )))
     }
@@ -107,7 +107,7 @@ pub fn judge(reg: Option<Registered>, exe: &str) -> Status {
     }
 }
 
-/// 현재 exe를 로그인 시 `--hidden`으로 실행하도록 등록(seal-timer 값이면 덮어쓴다).
+/// 현재 exe를 로그인 시 `--hidden`으로 실행하도록 등록(kanseito 값이면 덮어쓴다).
 pub fn on(exe: &Path) -> Result<(), Error> {
     let exe = exe_arg(exe)?;
     if let Some(reg) = platform::read()? {
@@ -457,14 +457,14 @@ mod tests {
     #[test]
     fn command_quotes_path_with_spaces() {
         assert_eq!(
-            command_for(r"C:\Program Files\seal timer\seal-timer.exe"),
-            r#""C:\Program Files\seal timer\seal-timer.exe" --hidden"#
+            command_for(r"C:\Program Files\kanseito\kanseito.exe"),
+            r#""C:\Program Files\kanseito\kanseito.exe" --hidden"#
         );
     }
 
     #[test]
     fn judge_off_when_nothing_registered() {
-        let s = judge(None, r"C:\a\seal-timer.exe");
+        let s = judge(None, r"C:\a\kanseito.exe");
         assert_eq!(
             s,
             Status {
@@ -477,10 +477,10 @@ mod tests {
 
     #[test]
     fn judge_matches_only_same_exe_and_flag() {
-        let exe = r"C:\a b\seal-timer.exe";
+        let exe = r"C:\a b\kanseito.exe";
         assert!(judge(reg(&command_for(exe)), exe).matches_current);
         // 경로가 바뀌었으면 재등록이 필요하다.
-        assert!(!judge(reg(&command_for(exe)), r"C:\old\seal-timer.exe").matches_current);
+        assert!(!judge(reg(&command_for(exe)), r"C:\old\kanseito.exe").matches_current);
         // --hidden이 없거나 인자가 더 있으면 같은 exe라도 다르다.
         assert!(!judge(reg(&format!("\"{exe}\"")), exe).matches_current);
         assert!(!judge(reg(&format!("\"{exe}\" --hidden --x")), exe).matches_current);
@@ -489,8 +489,8 @@ mod tests {
     #[test]
     fn status_json_keys_are_fixed() {
         let s = judge(
-            reg(&command_for(r"C:\a\seal-timer.exe")),
-            r"C:\a\seal-timer.exe",
+            reg(&command_for(r"C:\a\kanseito.exe")),
+            r"C:\a\kanseito.exe",
         );
         let v = serde_json::to_value(&s).unwrap();
         let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
@@ -501,36 +501,36 @@ mod tests {
     #[test]
     fn parse_cmdline_quoted_and_bare() {
         assert_eq!(
-            parse_cmdline(r#""C:\a b\seal-timer.exe" --hidden"#),
-            [r"C:\a b\seal-timer.exe", "--hidden"]
+            parse_cmdline(r#""C:\a b\kanseito.exe" --hidden"#),
+            [r"C:\a b\kanseito.exe", "--hidden"]
         );
         assert_eq!(
-            parse_cmdline(r"C:\a\seal-timer.exe --hidden"),
-            [r"C:\a\seal-timer.exe", "--hidden"]
+            parse_cmdline(r"C:\a\kanseito.exe --hidden"),
+            [r"C:\a\kanseito.exe", "--hidden"]
         );
     }
 
     #[test]
-    fn ownership_accepts_only_seal_timer_shape() {
+    fn ownership_accepts_only_kanseito_shape() {
         // `is_ours`는 `Path::file_name`으로 이름을 본다. 경로 구분자가 OS마다 달라 테스트 폴더도 OS 형식으로 쓴다.
         const DIR: &str = if cfg!(windows) { r"C:\x\" } else { "/x/" };
         let own = |s: &str| is_ours(&parse_cmdline(s));
-        assert!(own(&format!(r#""{DIR}seal-timer.exe" --hidden"#)));
-        assert!(own(&format!(r#""{DIR}SEAL-TIMER.EXE" --hidden"#)));
+        assert!(own(&format!(r#""{DIR}kanseito.exe" --hidden"#)));
+        assert!(own(&format!(r#""{DIR}KANSEITO.EXE" --hidden"#)));
         assert!(
             !own(&format!(r#""{DIR}other.exe" --hidden"#)),
             "다른 프로그램"
         );
-        assert!(!own(&format!(r#""{DIR}seal-timer.exe""#)), "--hidden 없음");
+        assert!(!own(&format!(r#""{DIR}kanseito.exe""#)), "--hidden 없음");
         assert!(
-            !own(&format!(r#""{DIR}seal-timer.exe" --hidden --x"#)),
+            !own(&format!(r#""{DIR}kanseito.exe" --hidden --x"#)),
             "추가 인자"
         );
         // macOS 실행 파일은 확장자가 없다.
         #[cfg(not(windows))]
-        assert!(own(r#""/x/seal-timer" --hidden"#));
+        assert!(own(r#""/x/kanseito" --hidden"#));
         assert!(
-            !own(r"C:\Program Files\seal-timer.exe --hidden"),
+            !own(r"C:\Program Files\kanseito.exe --hidden"),
             "따옴표 없는 공백 경로"
         );
     }
@@ -540,41 +540,39 @@ mod tests {
     #[test]
     fn exe_arg_validates_and_strips_verbatim_prefix() {
         assert_eq!(
-            exe_arg(Path::new(r"\\?\C:\a\seal-timer.exe")).unwrap(),
-            r"C:\a\seal-timer.exe"
+            exe_arg(Path::new(r"\\?\C:\a\kanseito.exe")).unwrap(),
+            r"C:\a\kanseito.exe"
         );
-        assert!(exe_arg(Path::new(r"relative\seal-timer.exe")).is_err());
-        assert!(exe_arg(Path::new("C:\\a\"b\\seal-timer.exe")).is_err());
-        assert!(exe_arg(Path::new("C:\\a\u{7}\\seal-timer.exe")).is_err());
+        assert!(exe_arg(Path::new(r"relative\kanseito.exe")).is_err());
+        assert!(exe_arg(Path::new("C:\\a\"b\\kanseito.exe")).is_err());
+        assert!(exe_arg(Path::new("C:\\a\u{7}\\kanseito.exe")).is_err());
     }
 
     #[cfg(not(windows))]
     #[test]
     fn exe_arg_validates_unix_paths() {
         assert_eq!(
-            exe_arg(Path::new("/a b/seal-timer")).unwrap(),
-            "/a b/seal-timer"
+            exe_arg(Path::new("/a b/kanseito")).unwrap(),
+            "/a b/kanseito"
         );
-        assert!(exe_arg(Path::new("relative/seal-timer")).is_err());
-        assert!(exe_arg(Path::new("/a\"b/seal-timer")).is_err());
-        assert!(exe_arg(Path::new("/a\u{7}/seal-timer")).is_err());
+        assert!(exe_arg(Path::new("relative/kanseito")).is_err());
+        assert!(exe_arg(Path::new("/a\"b/kanseito")).is_err());
+        assert!(exe_arg(Path::new("/a\u{7}/kanseito")).is_err());
     }
 
     #[test]
     fn location_warning_for_build_and_temp() {
         let temp = Path::new(r"C:\Users\u\AppData\Local\Temp");
-        assert!(location_warning(r"D:\w\target\release\seal-timer.exe", temp).is_some());
-        assert!(location_warning(r"D:\w\target/debug/seal-timer.exe", temp).is_some());
-        assert!(
-            location_warning(r"C:\Users\u\AppData\Local\Temp\x\seal-timer.exe", temp).is_some()
-        );
-        assert!(location_warning(r"C:\Users\u\AppData\Local\Temp2\seal-timer.exe", temp).is_none());
-        assert!(location_warning(r"C:\Program Files\seal-timer\seal-timer.exe", temp).is_none());
+        assert!(location_warning(r"D:\w\target\release\kanseito.exe", temp).is_some());
+        assert!(location_warning(r"D:\w\target/debug/kanseito.exe", temp).is_some());
+        assert!(location_warning(r"C:\Users\u\AppData\Local\Temp\x\kanseito.exe", temp).is_some());
+        assert!(location_warning(r"C:\Users\u\AppData\Local\Temp2\kanseito.exe", temp).is_none());
+        assert!(location_warning(r"C:\Program Files\kanseito\kanseito.exe", temp).is_none());
     }
 
     #[test]
     fn plist_roundtrip_and_tamper_detection() {
-        let exe = r"C:\a & <b>\seal-timer";
+        let exe = r"C:\a & <b>\kanseito";
         let argv = plist_argv(&plist_xml(exe)).unwrap();
         assert_eq!(argv, [exe, "--hidden"]);
         assert!(

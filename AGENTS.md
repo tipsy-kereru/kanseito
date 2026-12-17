@@ -1,17 +1,17 @@
-# seal-timer 프로젝트 계약
+# kanseito 프로젝트 계약
 
 필독 공통 계약: `<workspace-root>\AGENTS.md`. 이 문서와 충돌하면 공통 계약과 사용자 지시가 우선한다.
 
 ## 목표와 범위
 - 데스크톱 타이머/알람 + 발화 시 임의 명령 실행 + CLI/MCP 조작. 개인 로컬 전용(배포·원격 저장소 없음).
-- 결정·노드·DoD 원문: `docs/2026-12-10-seal-timer-discovery-and-plan.md`. 새 결정은 이 문서에 추가한다.
+- 결정·노드·DoD 원문: `docs/2026-12-10-kanseito-discovery-and-plan.md`. 새 결정은 이 문서에 추가한다.
 
 ## 경로
 - 원본: `<repo-root>` (브랜치 `main`, remote 없음). 원본에서 직접 구현하지 않는다.
 - worktree: `<worktree-path>` (브랜치 `seal/<node>`).
 - 보고·증거: `<reports-dir>\<node>\`.
-- 사용자 데이터 `%USERPROFILE%\.seal-timer\`. 테스트는 반드시 `SEAL_TIMER_HOME`을 임시 폴더로 지정한다.
-- `~/.seal-timer/theme/*.gif` 등 GIF는 저장소에 넣지 않는다(저작권).
+- 사용자 데이터 `%USERPROFILE%\.kanseito\`. 테스트는 반드시 `KANSEITO_HOME`을 임시 폴더로 지정한다.
+- `~/.kanseito/theme/*.gif` 등 GIF는 저장소에 넣지 않는다(저작권).
 
 ## DoD (모든 Rust 변경, cwd = worktree)
 - `cargo fmt --check` exit 0

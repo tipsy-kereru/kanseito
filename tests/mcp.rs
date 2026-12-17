@@ -1,5 +1,5 @@
-//! MCP 통합 테스트: `seal-timer mcp` 프로세스를 임시 `SEAL_TIMER_HOME`으로 띄워 stdio JSON-RPC로 대화한다.
-//! 사용자 데이터 폴더는 쓰지 않고 앱 자동 실행은 `SEAL_TIMER_NO_LAUNCH=1`로 끈다.
+//! MCP 통합 테스트: `kanseito mcp` 프로세스를 임시 `KANSEITO_HOME`으로 띄워 stdio JSON-RPC로 대화한다.
+//! 사용자 데이터 폴더는 쓰지 않고 앱 자동 실행은 `KANSEITO_NO_LAUNCH=1`로 끈다.
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -17,10 +17,10 @@ struct Mcp {
 
 impl Mcp {
     fn start(home: &TempDir) -> Mcp {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_seal-timer"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_kanseito"))
             .arg("mcp")
-            .env("SEAL_TIMER_HOME", home.path())
-            .env("SEAL_TIMER_NO_LAUNCH", "1")
+            .env("KANSEITO_HOME", home.path())
+            .env("KANSEITO_NO_LAUNCH", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -92,10 +92,10 @@ fn keys(v: &Value) -> BTreeSet<String> {
 }
 
 fn cli_list(home: &TempDir) -> Value {
-    let o = Command::new(env!("CARGO_BIN_EXE_seal-timer"))
+    let o = Command::new(env!("CARGO_BIN_EXE_kanseito"))
         .args(["list", "--json"])
-        .env("SEAL_TIMER_HOME", home.path())
-        .env("SEAL_TIMER_NO_LAUNCH", "1")
+        .env("KANSEITO_HOME", home.path())
+        .env("KANSEITO_NO_LAUNCH", "1")
         .output()
         .unwrap();
     serde_json::from_slice(&o.stdout).unwrap()
@@ -241,7 +241,7 @@ fn approved_fire_now_runs_the_command() {
         "timer_add",
         json!({"title": "훅", "every": "1m", "cmd": "echo hello-n6"}),
     );
-    let s = seal_timer::store::Store::open(h.path()).unwrap();
+    let s = kanseito::store::Store::open(h.path()).unwrap();
     let hash = s
         .get("t1", jiff::Timestamp::now())
         .unwrap()

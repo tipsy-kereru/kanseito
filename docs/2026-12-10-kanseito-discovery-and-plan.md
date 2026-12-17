@@ -1,12 +1,12 @@
-# seal-timer: Discovery brief + 실행 계획
+# kanseito: Discovery brief + 실행 계획
 
 Date: 2026-12-10 · Mode: build · Status: DONE (2026-12-10 사용자 승인)
 Chaldea: 0.11.1 (portable, `%USERPROFILE%\.claude\skills`) · 근거: `chal-discover`, `chal-plan`
 
 ## context_start
 
-- 작업: seal-timer discovery → plan. task/dispatch/run/round: 없음. caller: Claude Code(Opus 5.5) 코디네이터.
-- 관찰: `seal-timer` 원본 저장소 없음(신규), 작업 컨테이너 비어 있었음. ai-memory MCP 미연결 → 과거 결정 조회 불가, 사용자 답변·현재 도구 상태만 근거.
+- 작업: kanseito discovery → plan. task/dispatch/run/round: 없음. caller: Claude Code(Opus 5.5) 코디네이터.
+- 관찰: `kanseito` 원본 저장소 없음(신규), 작업 컨테이너 비어 있었음. ai-memory MCP 미연결 → 과거 결정 조회 불가, 사용자 답변·현재 도구 상태만 근거.
 - 읽은 근거: 워크스페이스 루트 `AGENTS.md`, 컨테이너 `AGENTS.md`(Chaldea 블록 + harness 정책), `chal-plan`/`chal-discover`/`chal-context`/`chal-harness` SKILL.md, `orca --help`(automations 존재), `agy models`, `orca agent installed --json`.
 - 도구: Rust 1.100 / cargo 1.100, Node 24, Lean 4.36.0 + elan/lake, crates.io: gpui-component 0.13.0, rmcp 3.13.0, interprocess 2.4.11, notify-rust 4.19.0.
 - 권한: 이 문서 단계는 계획만. 구현·git init·커밋은 승인 후.
@@ -30,9 +30,9 @@ Chaldea: 0.11.1 (portable, `%USERPROFILE%\.claude\skills`) · 근거: `chal-disc
 3. 명령 달린 타이머는 CLI/MCP로 만들면 `pending`, **GUI에서만** 명령 전문 확인 후 승인. 명령 변경 시 재승인. CLI/MCP엔 approve 없음. 알림 전용은 즉시 활성. 이유: 에이전트도 같은 CLI를 쓰므로 생성 경로로 사람/에이전트 구분 불가; 프롬프트 인젝션 시 영구 백도어 방지. 보호 범위(결정 14, F16): 공식 CLI/MCP 경로로는 GUI 승인 없이 명령이 활성화되지 않는다. 같은 사용자 권한 프로세스의 저장 파일 직접 변조는 OS 권한 경계 밖이며(DPAPI+HMAC도 같은 사용자 프로세스는 못 막음), GUI가 승인된 모든 명령의 전문·cwd·타임아웃·승인 시각을 항상 보여 변조를 드러낸다.
 4. 타입: countdown, interval(N분), alarm(시각 + 선택 요일).
 5. 실패/타임아웃(기본 = 주기, 최대 10분) → 지수 백오프 30s/60s/120s 최대 3회 → 모두 실패 시 타이머 `paused(failed)` + 알림. 놓친 회차 건너뜀. 중첩 금지(진행 중이면 이번 회차 `skipped(overlap)`).
-6. GIF: `~/.seal-timer/theme/{idle,running,fired,success,failed,pending}.gif` 로컬 폴더에서 읽음. 없으면 플레이스홀더. 저장소에 GIF 미포함(보물이 저작권).
-7. Rust 단일 바이너리: GUI(gpui + gpui-component) + 스케줄러 + 로컬 IPC. CLI 서브커맨드, `seal-timer mcp`(stdio). 앱 미실행 시 CLI가 자동 실행. 저장 JSON 원자적 쓰기.
-8. 러너는 상태 없는 진입점 `seal-timer fire <id>` + 타이머별 파일락(store 락과의 2단계 락 규약은 N2). 앱 스케줄러도 이걸 호출. 이유: "지금 실행" 겸용, 나중에 launchd/작업 스케줄러에 `fire <id>`만 등록하면 durable 확장 가능(명령 원문을 OS에 두면 승인 게이트 우회).
+6. GIF: `~/.kanseito/theme/{idle,running,fired,success,failed,pending}.gif` 로컬 폴더에서 읽음. 없으면 플레이스홀더. 저장소에 GIF 미포함(보물이 저작권).
+7. Rust 단일 바이너리: GUI(gpui + gpui-component) + 스케줄러 + 로컬 IPC. CLI 서브커맨드, `kanseito mcp`(stdio). 앱 미실행 시 CLI가 자동 실행. 저장 JSON 원자적 쓰기.
+8. 러너는 상태 없는 진입점 `kanseito fire <id>` + 타이머별 파일락(store 락과의 2단계 락 규약은 N2). 앱 스케줄러도 이걸 호출. 이유: "지금 실행" 겸용, 나중에 launchd/작업 스케줄러에 `fire <id>`만 등록하면 durable 확장 가능(명령 원문을 OS에 두면 승인 게이트 우회).
 9. 알림: OS 토스트 + GIF 창, 알람 소리 = 시스템 알림음.
 10. Windows 먼저 검증. macOS는 코드 분기만, 실기 검증 전까지 BLOCKED.
 11. 상태 머신은 D022에 따라 구현 전 Lean 4 모델로 불변식 증명.
@@ -58,10 +58,10 @@ Chaldea: 0.11.1 (portable, `%USERPROFILE%\.claude\skills`) · 근거: `chal-disc
 
 | 항목 | 값 |
 |---|---|
-| 원본 | `<저장소 루트>\seal-timer` (신규 `git init`, 기본 브랜치 `main`, remote 없음) |
+| 원본 | `<저장소 루트>\kanseito` (신규 `git init`, 기본 브랜치 `main`, remote 없음) |
 | worktree | `<작업 컨테이너>\worktrees\<node>` (브랜치 `seal/<node>`) |
 | 보고·증거 | `<작업 컨테이너>\reports\<node>\` |
-| 사용자 데이터 | `%USERPROFILE%\.seal-timer\` (테스트는 `SEAL_TIMER_HOME` 환경변수로 임시 폴더) |
+| 사용자 데이터 | `%USERPROFILE%\.kanseito\` (테스트는 `KANSEITO_HOME` 환경변수로 임시 폴더) |
 | commit | 각 worktree에서 DoD 통과 후 허용 |
 | 로컬 merge | 독립 리뷰 PASS + 같은 revision 검증 후 원본 `main`에 (워크스페이스 기본 절차) |
 | remote 생성·push·PR | 없음 (사용자: 로컬 전용) |
@@ -73,7 +73,7 @@ Chaldea: 0.11.1 (portable, `%USERPROFILE%\.claude\skills`) · 근거: `chal-disc
 ## 3. 노드
 
 ### N0 부트스트랩 — coordinator, worker light
-- 작업: 원본 저장소에서 `git init`, 단일 crate(`seal-timer` bin), `.gitignore`(`target/`), 프로젝트 `AGENTS.md`(워크스페이스 루트 `AGENTS.md` 필독 명시 + 위 경로·DoD·권한, Chaldea/harness 블록 이관), 이 문서를 `docs/`에 커밋. Orca repo 등록 + `orca repo set --repo id:<repoId> --external-worktree-visibility show --json`.
+- 작업: 원본 저장소에서 `git init`, 단일 crate(`kanseito` bin), `.gitignore`(`target/`), 프로젝트 `AGENTS.md`(워크스페이스 루트 `AGENTS.md` 필독 명시 + 위 경로·DoD·권한, Chaldea/harness 블록 이관), 이 문서를 `docs/`에 커밋. Orca repo 등록 + `orca repo set --repo id:<repoId> --external-worktree-visibility show --json`.
 - DoD: `cargo build` 0; 원본에서 `git log --oneline` 1커밋; `git worktree list --porcelain`와 `worktrees\` 폴더 대조 일치; Orca 목록에 repo 확인.
 - Lean: not applicable — 스캐폴딩.
 
@@ -98,45 +98,45 @@ Chaldea: 0.11.1 (portable, `%USERPROFILE%\.claude\skills`) · 근거: `chal-disc
 - Lean: N1a 불변식의 구현 대응을 테스트 이름에 I1~I4로 표기. `transition()`의 상태·이벤트 이름은 Lean `step`과 1:1.
 - Conformance: `tests/conformance.rs`가 `formal/fixtures/traces.json`을 재생해 모든 단계 상태가 Lean 기대값과 같아야 통과(Lean 없이 `cargo test`로 실행). Rust 가드 하나(I1~I4 중)를 일부러 깨뜨리면 conformance가 실패함을 보인 로그를 `reports\N2\`에 보존.
 - 구현 규약(N2에서 정함, 모델 밖): 데이터 폴더 = `timers.json`(임시 파일 → rename) + 별도 store 락 `store.lock` + run 락 `run/<id>.lock` + 이력 `history.jsonl`. 로드는 명령 해시를 저장된 명령 원문에서 다시 계산한 뒤 `valid`/`normalize`(원문만 바뀐 변조도 강등). 놓친 회차: 지난 회차가 여럿이면 가장 최근 하나만 한 번 늦게 발화하고 나머지는 버린다(`Timer.last_due`). countdown·요일 없는 alarm은 한 번 발화 후 `next_due == None`(F14). alarm은 로컬 시각, DST 틈은 뒤로·겹침은 앞쪽(jiff compatible), interval은 절대 초. 타임아웃 1..=600초 검증, 타임아웃 kill은 프로세스 트리(Windows `taskkill /T /F`). `cwd` 없음 = 데이터 폴더. `approve`는 코어 API `Store::approve`뿐(결정 3). (리뷰 r1) `fire` 결과는 상태 diff가 아니라 전이 분기(`model::fire_record`)로 정하고 같은 결과가 연속돼도 매번 이력에 남긴다. 스케줄러는 Pending·Paused를 발화하지 않고 회차도 소비하지 않으며, 승인·재개 때 다시 잡는다(F22, 사용자 결정 대기: 권장 해석으로 구현). 무효 스케줄은 패닉 없이 회차 없음, 로드 시 돌던 타이머는 일시정지 + 이력. 타이머 id는 `next_id` 카운터로 재사용하지 않는다.
-- 완료 후: `create-formal-verification-skill` 방식으로 프로젝트 로컬 스킬 `verify-seal-formal`(대상 파일, 실행 명령, sync commit) 생성. `formal/` 또는 `transition()` 변경 시 fixture 재생성·재검사 필수.
+- 완료 후: `create-formal-verification-skill` 방식으로 프로젝트 로컬 스킬 `verify-kanseito-formal`(대상 파일, 실행 명령, sync commit) 생성. `formal/` 또는 `transition()` 변경 시 fixture 재생성·재검사 필수.
 
 ### N3 GPUI 스파이크 — worker standard (선행: N0, N1a·N1b·N2와 병렬)
 - 목표: GO/NO-GO 판정. `gpui-component 0.13` + 해당 gpui 버전으로 Windows에서 (a) 테마 폴더 GIF를 `img().id()`로 재생, (b) 창 닫기 후 프로세스 상주·재호출 시 창 복귀, (c) OS 토스트(notify-rust Windows 확인, 불가 시 대체).
-- DoD: `cargo build --release` 0; 실제 실행 증거: GIF 재생 스크린샷/녹화, 창 닫은 뒤 `Get-Process seal-timer` 존재, 토스트 스크린샷 → `reports\N3\`. 어느 하나 실패면 NO-GO 사유와 대안을 보고하고 N5 착수 전 사용자 결정.
+- DoD: `cargo build --release` 0; 실제 실행 증거: GIF 재생 스크린샷/녹화, 창 닫은 뒤 `Get-Process kanseito` 존재, 토스트 스크린샷 → `reports\N3\`. 어느 하나 실패면 NO-GO 사유와 대안을 보고하고 N5 착수 전 사용자 결정.
 - Lean: not applicable — UI 가능성 확인.
 
 ### N4 CLI + 앱 스케줄러 — worker standard (선행: N2) · 결정 15로 IPC 서버 없음
 - `clap` 서브커맨드(같은 바이너리, 인자 없으면 앱): `add`(--title, --in/--every/--at [--days], --cmd [--cwd --timeout], --json), `list`, `show`, `rm`, `pause`, `resume`, `fire`, `runs`(--json, --limit). `approve`·명령 편집 없음(rm + add). CLI는 저장소를 직접(store 락) 다루고 `fire`는 앱 없이도 러너를 직접 실행. exit code: 0 성공 · 1 입력 오류 · 2 상태 때문에 거부(Pending·Paused `fire` 등) · 3 내부 오류. 입력 검증: 기간 1초..365일, `--cwd`는 존재하는 디렉터리의 절대 경로로 정규화, `--timeout` 기본 = 주기(최대 10분), 제목 200자·명령 8000자.
-- 앱: 시작 시 `runner::recover_all`, 1초마다 `runner::due` → id마다 별도 스레드 `runner::fire`. Notified·paused(failed)·missed(다른 프로세스가 남긴 이력을 오프셋으로 추적)는 토스트 1회. `--hidden`은 창 없이 상주. 쓰기 명령(add/rm/pause/resume) 뒤 앱이 안 떠 있으면(소켓 연결 probe) `--hidden`으로 분리 실행(`SEAL_TIMER_NO_LAUNCH`로 끔).
-- N3 이월 반영: 단일 인스턴스 소켓 이름 = `SEAL_TIMER_HOME` 정규화 경로의 SHA-256 앞 8바이트, 동시 연결 8개·줄 16바이트·읽기 500ms 제한. N2 이월: `Store::history`는 store 락을 쥐고 읽는다.
-- DoD: 공통 DoD + 통합 테스트(임시 `SEAL_TIMER_HOME`, `SEAL_TIMER_NO_LAUNCH=1`): 명령 타이머 `add` → pending, pending `fire` → exit 2와 "GUI에서 승인 필요", 알림 전용 `add` → active, `list --json` 스키마 고정, 잘못된 기간·cwd → exit 1, 코어 API로 승인한 뒤 CLI `fire` → `runs --json`에 exit·출력, `rm` 후 `show` → 없음, `pause`/`resume`. Windows release E2E(`reports\N4\`).
+- 앱: 시작 시 `runner::recover_all`, 1초마다 `runner::due` → id마다 별도 스레드 `runner::fire`. Notified·paused(failed)·missed(다른 프로세스가 남긴 이력을 오프셋으로 추적)는 토스트 1회. `--hidden`은 창 없이 상주. 쓰기 명령(add/rm/pause/resume) 뒤 앱이 안 떠 있으면(소켓 연결 probe) `--hidden`으로 분리 실행(`KANSEITO_NO_LAUNCH`로 끔).
+- N3 이월 반영: 단일 인스턴스 소켓 이름 = `KANSEITO_HOME` 정규화 경로의 SHA-256 앞 8바이트, 동시 연결 8개·줄 16바이트·읽기 500ms 제한. N2 이월: `Store::history`는 store 락을 쥐고 읽는다.
+- DoD: 공통 DoD + 통합 테스트(임시 `KANSEITO_HOME`, `KANSEITO_NO_LAUNCH=1`): 명령 타이머 `add` → pending, pending `fire` → exit 2와 "GUI에서 승인 필요", 알림 전용 `add` → active, `list --json` 스키마 고정, 잘못된 기간·cwd → exit 1, 코어 API로 승인한 뒤 CLI `fire` → `runs --json`에 exit·출력, `rm` 후 `show` → 없음, `pause`/`resume`. Windows release E2E(`reports\N4\`).
 
 ### N5 GUI — worker hard (선행: N3 GO, N4)
 - 타이머 목록(제목·남은 시간·상태 GIF), 추가/편집 폼, 승인 대화상자(명령·cwd·타임아웃 전문 + 승인/거부; 거부 동작은 FINDINGS F20), 승인된 모든 명령의 전문·cwd·타임아웃·승인 시각 상시 표시(결정 14), 실행 이력, 발화 팝업(GIF + 닫기). 창 닫기 = 숨김, 상주.
 - DoD: 공통 DoD + Windows 실제 시나리오(증거 `reports\N5\`):
-  1. `seal-timer add --title "PP A팀" --every 1m --cmd "echo hi"` → GUI에 pending + pending GIF → GUI 승인 → 1분 내 실행, 이력 exit 0, success GIF.
+  1. `kanseito add --title "PP A팀" --every 1m --cmd "echo hi"` → GUI에 pending + pending GIF → GUI 승인 → 1분 내 실행, 이력 exit 0, success GIF.
   2. `--cmd "exit 1"` → 백오프 3회 → paused + 토스트 + failed GIF.
   3. `--in 10s` 알림 전용 → 토스트 + fired GIF.
   4. `--at <지금+1분>` 알람 → 발화.
   5. 창 닫은 상태에서 시나리오 3 → 토스트 발생.
   6. 승인된 명령 타이머마다 명령 전문·cwd·타임아웃·승인 시각이 목록 또는 상세 화면에 항상 보임(결정 14, F16).
-- 구현 규약(N5에서 정함): 창은 저장소를 0.5초마다 백그라운드에서 다시 읽는다(결정 15, IPC 없음). 데이터·테마 폴더는 시작 시 한 번 정하고 GIF 존재는 박자마다 확인, 없으면 상태 이름 플레이스홀더. 상태 GIF는 `phase` 우선(F17): pending→pending, running→running, retrying·paused(failed)→failed, paused(user)→idle, active는 `last`(success→success, notified→fired, failed·timedOut·lost→failed, 그 외 idle). 단발 완료(F14)는 "완료", 회차가 소비됐는데 `last`가 없으면 "완료(missed)"(F22, 이력 조회 없는 근사). 명령 전문·cwd·타임아웃·승인 시각은 목록 행에 줄임 없이 항상 표시(결정 14). 승인 대화상자는 연 시점의 명령에서 해시를 만들어 `Store::approve`에 넘기고, 그 뒤 바뀌었으면 승인 실패 안내(F12). 거부 = 확인 후 삭제(F20). 편집은 명령·cwd·타임아웃만(`Store::set_command` = editCommand, 같은 내용이어도 재승인 F9, 일시정지 해제 안내 F10, 빈 명령 불가 F11); 제목·일정 변경은 저장소 API가 없어 삭제 후 재추가. 알림: 토스트(창 숨김 중에도) + 알림 전용 발화·실패 일시정지는 GIF 팝업 창(닫기). 시작 복구(`recover_all`)로 paused(failed)가 되면 토스트·팝업(N4-R1 이월). 창 닫기 = 숨김, "종료" 버튼 = 프로세스 종료. 토스트 발신자는 notify-rust 기본(Windows PowerShell): seal-timer AUMID는 시작 메뉴 바로가기·HKCU 등록이 필요해 사용자 승인 대상(N7과 함께). `image`는 숨은 CLI `gen-gif`(`src/cli.rs`, N6 소유)가 쓰고 gpui의 기존 의존성이라 일반 의존성으로 유지.
+- 구현 규약(N5에서 정함): 창은 저장소를 0.5초마다 백그라운드에서 다시 읽는다(결정 15, IPC 없음). 데이터·테마 폴더는 시작 시 한 번 정하고 GIF 존재는 박자마다 확인, 없으면 상태 이름 플레이스홀더. 상태 GIF는 `phase` 우선(F17): pending→pending, running→running, retrying·paused(failed)→failed, paused(user)→idle, active는 `last`(success→success, notified→fired, failed·timedOut·lost→failed, 그 외 idle). 단발 완료(F14)는 "완료", 회차가 소비됐는데 `last`가 없으면 "완료(missed)"(F22, 이력 조회 없는 근사). 명령 전문·cwd·타임아웃·승인 시각은 목록 행에 줄임 없이 항상 표시(결정 14). 승인 대화상자는 연 시점의 명령에서 해시를 만들어 `Store::approve`에 넘기고, 그 뒤 바뀌었으면 승인 실패 안내(F12). 거부 = 확인 후 삭제(F20). 편집은 명령·cwd·타임아웃만(`Store::set_command` = editCommand, 같은 내용이어도 재승인 F9, 일시정지 해제 안내 F10, 빈 명령 불가 F11); 제목·일정 변경은 저장소 API가 없어 삭제 후 재추가. 알림: 토스트(창 숨김 중에도) + 알림 전용 발화·실패 일시정지는 GIF 팝업 창(닫기). 시작 복구(`recover_all`)로 paused(failed)가 되면 토스트·팝업(N4-R1 이월). 창 닫기 = 숨김, "종료" 버튼 = 프로세스 종료. 토스트 발신자는 notify-rust 기본(Windows PowerShell): kanseito AUMID는 시작 메뉴 바로가기·HKCU 등록이 필요해 사용자 승인 대상(N7과 함께). `image`는 숨은 CLI `gen-gif`(`src/cli.rs`, N6 소유)가 쓰고 gpui의 기존 의존성이라 일반 의존성으로 유지.
 
 ### N6 MCP — worker standard (선행: N4)
-- `seal-timer mcp` stdio(`rmcp`): `timer_add`, `timer_list`, `timer_show`, `timer_remove`, `timer_pause`, `timer_resume`, `timer_fire_now`, `timer_runs`. approve 도구 없음. 내부는 N4처럼 저장소를 직접 사용(결정 15, IPC 없음).
+- `kanseito mcp` stdio(`rmcp`): `timer_add`, `timer_list`, `timer_show`, `timer_remove`, `timer_pause`, `timer_resume`, `timer_fire_now`, `timer_runs`. approve 도구 없음. 내부는 N4처럼 저장소를 직접 사용(결정 15, IPC 없음).
 - DoD: 공통 DoD + 통합 테스트: 프로세스 spawn → `initialize` → `tools/list`에 approve 부재 확인 → `tools/call timer_add`(명령 포함) → pending.
 - 하네스 등록(`claude mcp add` 등)은 사용자 별도 승인 후 수동 단계로 안내만.
 - 구현(N6): `rmcp 3.13.0`(crates.io 최신 안정판, `server`+`transport-io`, stdio 서버·`#[tool]` 매크로 제공). 도구는 `cli::svc_*` 공용 동작만 호출해 입력 검증·상태 거부·`--json` 스키마를 CLI와 공유한다. 오류는 `isError` 결과 `{"error":{"kind":"input|state|internal"}}`(CLI exit 1·2·3). approve·명령 편집 도구 없음. N4 minor 5건(days=[0] underflow, rm 존재확인·삭제 한 락 구간, pause/resume 결과로 판정, 완료 라벨, 숨김 앱 cwd=데이터 폴더, 카운트다운 기본 타임아웃=최대치 — 결정 5의 "기본 = 주기"는 반복 타입에만 해당하는 것으로 해석)을 함께 수정.
 
 ### N7 자동시작 — worker light (선행: N5)
-- `seal-timer autostart on|off|status`: Windows `HKCU\...\Run` 값, macOS LaunchAgent plist(코드만). 사용자가 명령을 실행할 때만 기록.
+- `kanseito autostart on|off|status`: Windows `HKCU\...\Run` 값, macOS LaunchAgent plist(코드만). 사용자가 명령을 실행할 때만 기록.
 - DoD: 공통 DoD + Windows에서 on → 레지스트리 값 확인 → off → 제거 확인(`reg query`).
 
 ### N8 macOS 검증 — BLOCKED
 - 맥 접근 수단 없음. 맥 확보 시 `cargo build`, N5 시나리오 재실행.
 
 ### N9 durable OS 등록 — 범위 밖(후속 선택)
-- launchd / Windows 작업 스케줄러에 `seal-timer fire <id>`만 등록. 필요해질 때 별도 승인.
+- launchd / Windows 작업 스케줄러에 `kanseito fire <id>`만 등록. 필요해질 때 별도 승인.
 
 ### 의존성
 ```
@@ -151,7 +151,7 @@ N8 BLOCKED · N9 out of scope
 
 - Testing: 노드별 DoD 명령을 해당 worktree head에서 실행, exit code·출력은 `reports\<node>\`. 미검증 범위: macOS 전체(N8), 트레이, 장시간(수일) 상주 안정성.
 - Risk: 최대 신뢰 경계는 명령 실행(N2)과 IPC/MCP 진입(N4/N6). 로컬 소켓은 같은 사용자의 모든 프로세스가 접근 가능하므로 실제 통제는 GUI 승인 게이트 + 승인 해시. 이 통제의 보호 범위는 공식 CLI/MCP 경로다. 같은 사용자 권한 프로세스는 저장 JSON을 직접 고쳐 승인을 위조할 수 있고 이는 OS 권한 경계 밖으로 수용한다(결정 14, F16). 완화는 GUI의 승인 내용 상시 표시와 로드 시 `Inv` 검증. 승인 해시 우회 테스트는 security review 필수 항목. 사용자 승인 필요: 로컬 merge 외 외부 반영 없음, MCP 하네스 등록, 자동시작 on.
-- How to revert: 원본 `main`에서 해당 노드 merge 커밋 `git revert -m 1 <sha>`(코디네이터, 리뷰 FAIL·회귀 발견 시), `cargo test` 재실행으로 확인. 사용자 데이터 `~/.seal-timer`는 revert 영향 없음. 자동시작은 `seal-timer autostart off`.
+- How to revert: 원본 `main`에서 해당 노드 merge 커밋 `git revert -m 1 <sha>`(코디네이터, 리뷰 FAIL·회귀 발견 시), `cargo test` 재실행으로 확인. 사용자 데이터 `~/.kanseito`는 revert 영향 없음. 자동시작은 `kanseito autostart off`.
 - Performance: not applicable — 성능 요구 없음. GIF 리페인트 CPU는 N5에서 관찰만.
 
 ## context_end
@@ -164,21 +164,21 @@ N8 BLOCKED · N9 out of scope
 결정(사용자 승인 범위: `reports\design\screens-plan.md` S3 절, 2026-12-11 사용자 결정).
 
 16. 디자인 기준 = `<작업 컨테이너>\design\screens\index.html` sha256 `d523e8c71b8772e3556525fcfc3e07baa6e6fef114074df35cb429989a4eda17`(S1/S1b/S1c 최종 PASS, `reports\design\system-review-r2-verdict.md`). 값·글자·부품 상태·GPUI 대응은 Spec 아트보드 4장(spec-tokens, spec-type, spec-states, spec-gpui)과 Motion 보드가 기준이고, 코드는 `src/ui/hud/`의 `HudTheme`(normal/hot)·`HudType` 17종만 쓴다(리터럴 금지). 기준 파일이 바뀌면 해시를 다시 적고 영향 노드를 재검증한다.
-17. 폰트: 4종을 바이너리에 번들(`include_bytes!` + `add_fonts`). 한글 2종(Noto Serif KR 700·900, IBM Plex Sans KR 400·500)은 정적 인스턴스 → KS X 1001 한글 2,350자 + ASCII + UI 기호(`·×–—…←→↑↓≤°`) 서브셋, 영문 2종(Archivo Narrow 400·500 = 가변 원본의 정적 인스턴스, 글리프 전부 / JetBrains Mono 400·500 = 릴리스 v2.304 TTF 그대로)은 원본. 서브셋 밖 글자는 OS 폴백. 출처는 google/fonts `0971bed9ebd93c249db44ee5a31ec097da47fe24`와 JetBrains Mono 릴리스 v2.304만, 재현 스크립트 `tools/fonts/build_fonts.py`(원본 sha256 고정, 두 번 실행 결과 동일), 출처·sha256·글리프 수는 `assets/fonts/MANIFEST.txt`, 각 OFL 파일을 함께 둔다. IBM Plex는 OFL Reserved Font Name "Plex"가 있어 서브셋(수정본)은 패밀리 이름을 `Seal Sans KR`로 바꾼다(OFL §3). 고정폭은 합자(`calt`) 끔. 서브셋 도구 fontTools는 저장소 밖 venv에서만 쓴다(PEP 668로 `--user` 설치가 막혀 같은 패키지를 격리 설치).
-18. 노드 분할: **N10a** 기반(폰트 번들, 토큰·글자, 부품 프리미티브, 표시 규칙 순수 함수, `SEAL_TIMER_GALLERY=1` 확인용 갤러리 창; 기존 창 동작 무변경) → **N10b** 메인 창(헤더·목록 행·상세 HUD·이력·완료 보드·접힘 레이아웃·UC-14/15 모션) → **N10c** 대화상자·팝업(추가/편집 폼, 승인·삭제 확인, 승인 결과 안내, 발화·실패 팝업). 세 노드 모두 Lean: not applicable(표시만, 상태 머신·저장소 API 무변경), 공통 DoD + Windows 실제 실행 증거, 승인 경로를 건드리는 N10c는 `chal-security-review` 대상.
-19. (2026-12-11 추가, N10b 구현 규약) 메인 창은 `Main`(헤더·레이아웃·이력)·`RowView`(행별 Entity)·`DetailView`(상세 HUD Entity)·`FinishedView`(완료 보드 Entity)로 분리해 1초 카운트다운과 500ms 막대 깜빡임이 목록 전체나 `Main`을 다시 그리지 않게 한다. 창이 숨김·최소화(`IsIconic`)·비활성(`is_window_active`)이면 0.5초 저장소 재읽기와 모든 모션 타이머를 즉시 해제하고, 다시 보이면 최신 스냅샷을 바로 그린다(지난 애니메이션 재생 없음). 폭 1060px 미만(최소 480×560)에서는 상세를 선택 행 안으로 접고 이력·완료 보드는 목록 자리를 대신 쓰며 "뒤로"/Esc로 돌아온다. 기존 N5 접근성 ID(`add`, `quit`, `approve-{id}`, `edit-{id}`, `history-{id}`, `pause-{id}`, `rm-{id}`)를 상세 버튼에 유지하고 행에 `row-{id}`를 부여한다(gpui AccessKit 노드 생성을 위해 `Role` 지정). N10c 전까지 기존 N5 대화상자·팝업은 `ThemeMode::Dark` 기반 `apply_component_theme`로 가독성만 맞추고 구조·동작은 변경하지 않는다. `SEAL_TIMER_DEBUG_NOTIFY=<파일>` 환경 변수가 있을 때만 활성·숨김 전환 시점의 누적 notify/poll 카운터를 기록한다(미설정 시 I/O 없음).
+17. 폰트: 4종을 바이너리에 번들(`include_bytes!` + `add_fonts`). 한글 2종(Noto Serif KR 700·900, IBM Plex Sans KR 400·500)은 정적 인스턴스 → KS X 1001 한글 2,350자 + ASCII + UI 기호(`·×–—…←→↑↓≤°`) 서브셋, 영문 2종(Archivo Narrow 400·500 = 가변 원본의 정적 인스턴스, 글리프 전부 / JetBrains Mono 400·500 = 릴리스 v2.304 TTF 그대로)은 원본. 서브셋 밖 글자는 OS 폴백. 출처는 google/fonts `0971bed9ebd93c249db44ee5a31ec097da47fe24`와 JetBrains Mono 릴리스 v2.304만, 재현 스크립트 `tools/fonts/build_fonts.py`(원본 sha256 고정, 두 번 실행 결과 동일), 출처·sha256·글리프 수는 `assets/fonts/MANIFEST.txt`, 각 OFL 파일을 함께 둔다. IBM Plex는 OFL Reserved Font Name "Plex"가 있어 서브셋(수정본)은 패밀리 이름을 `Kanseito Sans KR`로 바꾼다(OFL §3). 고정폭은 합자(`calt`) 끔. 서브셋 도구 fontTools는 저장소 밖 venv에서만 쓴다(PEP 668로 `--user` 설치가 막혀 같은 패키지를 격리 설치).
+18. 노드 분할: **N10a** 기반(폰트 번들, 토큰·글자, 부품 프리미티브, 표시 규칙 순수 함수, `KANSEITO_GALLERY=1` 확인용 갤러리 창; 기존 창 동작 무변경) → **N10b** 메인 창(헤더·목록 행·상세 HUD·이력·완료 보드·접힘 레이아웃·UC-14/15 모션) → **N10c** 대화상자·팝업(추가/편집 폼, 승인·삭제 확인, 승인 결과 안내, 발화·실패 팝업). 세 노드 모두 Lean: not applicable(표시만, 상태 머신·저장소 API 무변경), 공통 DoD + Windows 실제 실행 증거, 승인 경로를 건드리는 N10c는 `chal-security-review` 대상.
+19. (2026-12-11 추가, N10b 구현 규약) 메인 창은 `Main`(헤더·레이아웃·이력)·`RowView`(행별 Entity)·`DetailView`(상세 HUD Entity)·`FinishedView`(완료 보드 Entity)로 분리해 1초 카운트다운과 500ms 막대 깜빡임이 목록 전체나 `Main`을 다시 그리지 않게 한다. 창이 숨김·최소화(`IsIconic`)·비활성(`is_window_active`)이면 0.5초 저장소 재읽기와 모든 모션 타이머를 즉시 해제하고, 다시 보이면 최신 스냅샷을 바로 그린다(지난 애니메이션 재생 없음). 폭 1060px 미만(최소 480×560)에서는 상세를 선택 행 안으로 접고 이력·완료 보드는 목록 자리를 대신 쓰며 "뒤로"/Esc로 돌아온다. 기존 N5 접근성 ID(`add`, `quit`, `approve-{id}`, `edit-{id}`, `history-{id}`, `pause-{id}`, `rm-{id}`)를 상세 버튼에 유지하고 행에 `row-{id}`를 부여한다(gpui AccessKit 노드 생성을 위해 `Role` 지정). N10c 전까지 기존 N5 대화상자·팝업은 `ThemeMode::Dark` 기반 `apply_component_theme`로 가독성만 맞추고 구조·동작은 변경하지 않는다. `KANSEITO_DEBUG_NOTIFY=<파일>` 환경 변수가 있을 때만 활성·숨김 전환 시점의 누적 notify/poll 카운터를 기록한다(미설정 시 I/O 없음).
 20. (2026-12-11 추가, N10c 구현 규약) gpui-component의 Dialog·AlertDialog·Notification 크롬 대신 `HudDialogFrame`(뒤 막 `--hud-scrim`·국문 28/32 + 영문 부제·선택 경고 사선·하단 버튼 열)과 `HudNotice`(오른쪽 위 380px, 즉시 표시·닫기, 성공 민트/놓침 앰버/오류 빨강 사선 바)를 `Main` 모달·알림 스택으로 직접 그린다(`Root`는 창 호스트로 유지). 승인 대화상자(폭 640)는 연 시점 명령에서 `ApproveSnapshot`을 한 번만 만들어 화면 SHA-256 64자 전문과 `approve_now` 전달 해시를 단일 원천으로 묶고(F12), 숨은 문자는 `visible_with_hidden_ranges` + `StyledText` 빨강 하이라이트 + 상시 스크롤바(N5-R1-01)로 표시한다. GPUI 0.3의 `on_click` 키보드 합성을 `Interact`에서 필터링해 모든 HUD 버튼에서 `Enter` 실행을 차단하고(N5-R1-04), 승인(`approve-ok`)·거부(`approve-reject`)·삭제(`delete-ok`) 버튼은 `click_only`로 `Enter`·`Space` 모두 차단해 포인터 클릭만 허용한다(N5-R1-03). 승인창 첫 포커스 `approve-close`, 삭제 확인 첫 포커스 `delete-cancel`, 모달 `Tab`/`Shift-Tab`/`Esc`는 `"HudModal"` 키 컨텍스트 액션으로 모달 내부에만 가둔다. 발화·실패·결과 유실 팝업(380×420, GIF 160, 양옆 6단 쉐브론 1회 100ms 점등, `reduce_motion` 즉시 최종, 첫 포커스 중립 `popup-close`)은 `scheduler.rs` 무변경 조건에 따라 `notice.body == scheduler::LOST_BODY`로 `PAUSED · LOST` 부제를 분기한다. N10b 리뷰 비차단 2건도 함께 반영했다: 와이드 최소 높이(1060×560)에서 `DetailView` 본문 세로 스크롤 + 하단 동작 버튼 고정(N10b-R2-1), 축소 창·비HUD 서브뷰에서 언마운트된 `DetailView`의 `live` 정지 및 `sync_timer` 조기 반환(N10b-R2-2).
 
 ## N11 GitHub Actions 앱 빌드 + macOS 호환 감사 (2026-12-11 추가)
 
-21. (2026-12-11 사용자 지시, run `run_5dbf461cdb19` 메시지 `msg_af2a632b81c9`) Non-goal "배포/서명, 원격 저장소" 중 **CI 빌드 정의만** 추가한다. `.github/workflows/build.yml`: 트리거 `main` push·`v*` 태그·`main` 대상 PR·`workflow_dispatch`; 최상위 `permissions: contents: read`, 시크릿 없음, 릴리스 자산 업로드 없음(아티팩트만); 서드파티 액션은 `actions/checkout`·`actions/upload-artifact`·`Swatinem/rust-cache`만, 커밋 SHA 고정(태그→SHA는 인증 없는 `git ls-remote --tags`로 확인, 코디네이터 허용); Rust는 러너 기본 rustup으로 `RUST_TOOLCHAIN`(로컬 DoD와 같은 1.100.0) 고정; `persist-credentials: false`·`timeout-minutes`·같은 ref `concurrency` 취소. Windows 잡(`windows-latest`)은 fmt·clippy·test·release 빌드 → `seal-timer-windows-x86_64.zip`(exe·README·OFL·MANIFEST) + SHA-256, macOS 잡(`macos-15`, arm64 — 2026-12-12 N11-fix-1: 첫 실행에서 `macos-14` 러너 퇴역으로 취소되어 교체)은 clippy·test·release 빌드 → `Seal Timer.app`(Info.plist, `LSMinimumSystemVersion` 12.0 = gpui Metal 최소) ad-hoc 서명 → `ditto` zip + SHA-256. 테스트는 러너 임시 `SEAL_TIMER_HOME`. remote 생성·push·릴리스는 여전히 사용자 결정 전 금지이므로 워크플로는 remote가 생길 때까지 실행되지 않는다. macOS 코드 수정은 컴파일·테스트 호환(cfg)만이고 Windows 동작은 무변경, 상태 머신·보안 경계·`formal/` 무변경(Lean: not applicable). macOS 실기 동작은 여전히 N8 BLOCKED이며 CI 첫 실행이 macOS 컴파일의 첫 실증이다. 근거·감사표: `reports\N11\report.md`.
+21. (2026-12-11 사용자 지시, run `run_5dbf461cdb19` 메시지 `msg_af2a632b81c9`) Non-goal "배포/서명, 원격 저장소" 중 **CI 빌드 정의만** 추가한다. `.github/workflows/build.yml`: 트리거 `main` push·`v*` 태그·`main` 대상 PR·`workflow_dispatch`; 최상위 `permissions: contents: read`, 시크릿 없음, 릴리스 자산 업로드 없음(아티팩트만); 서드파티 액션은 `actions/checkout`·`actions/upload-artifact`·`Swatinem/rust-cache`만, 커밋 SHA 고정(태그→SHA는 인증 없는 `git ls-remote --tags`로 확인, 코디네이터 허용); Rust는 러너 기본 rustup으로 `RUST_TOOLCHAIN`(로컬 DoD와 같은 1.100.0) 고정; `persist-credentials: false`·`timeout-minutes`·같은 ref `concurrency` 취소. Windows 잡(`windows-latest`)은 fmt·clippy·test·release 빌드 → `kanseito-windows-x86_64.zip`(exe·README·OFL·MANIFEST) + SHA-256, macOS 잡(`macos-15`, arm64 — 2026-12-12 N11-fix-1: 첫 실행에서 `macos-14` 러너 퇴역으로 취소되어 교체)은 clippy·test·release 빌드 → `Kanseito.app`(Info.plist, `LSMinimumSystemVersion` 12.0 = gpui Metal 최소) ad-hoc 서명 → `ditto` zip + SHA-256. 테스트는 러너 임시 `KANSEITO_HOME`. remote 생성·push·릴리스는 여전히 사용자 결정 전 금지이므로 워크플로는 remote가 생길 때까지 실행되지 않는다. macOS 코드 수정은 컴파일·테스트 호환(cfg)만이고 Windows 동작은 무변경, 상태 머신·보안 경계·`formal/` 무변경(Lean: not applicable). macOS 실기 동작은 여전히 N8 BLOCKED이며 CI 첫 실행이 macOS 컴파일의 첫 실증이다. 근거·감사표: `reports\N11\report.md`.
 
 ## N12 트레이·설정·재사용·종류별 알림 (2026-12-12 추가)
 
 계획: `reports\N12\plan.md`(run `run_5dbf461cdb19`, 사용자 승인 "지시대로 진행"). 아래는 코어 노드 N12a-core의 결정이다. UI는 N12b·N12c.
 
 22. (N12a-core) **끝난 단발 타이머 재사용**(요구 4, `formal/FINDINGS.md` F23 — 세부 해석 (a)~(e)는 사용자 결정 대기, 모델 해석으로 구현). Lean 이벤트 `reuse`(D022: 구현 전 모델·증명): Active에서만, 결과 = `State.init command`와 같되 `running` 유지(명령 타이머 Pending·승인 해제, 알림 전용 Active, `failures`·`retryWait`·`last` 초기화). 끝남(F14 완료·F22 missed) 판정은 스케줄이라 모델 밖이며 `schedule::finished`(GUI `done`과 같은 판정)를 `Store::reuse`가 store 락 한 구간 안에서 먼저 확인한다. Rust는 `created_at`(스케줄 기준점)을 재사용 시각으로 옮기고 `last_due`·`approved_at`을 지우며, 이력은 그대로 두고 `kind = reuse` 감사 레코드(이전 기준점·마지막 회차·무효화한 승인 시각·명령 해시)를 덧붙인다. **CLI·MCP에는 노출하지 않는다(GUI 전용)**. 이유: (1) 요구가 완료 보드의 GUI 버튼이다. (2) 에이전트는 이미 `add`로 같은 설정의 새 타이머를 만들 수 있어 노출해도 능력은 늘지 않고 공격면만 는다. (3) 승인 상태를 바꾸는 진입점(`approve`, `reuse`)을 GUI에만 두어 결정 3의 CLI/MCP 보안 검토 범위를 그대로 유지한다. (4) 재사용이 명령을 다시 활성화하지 않음(Pending)은 정리 `reuse_command_pending`·`reuse_needs_new_approval`과 conformance fixture가 보장하지만, CLI/MCP 경로가 없으면 그 경로의 오용 시나리오 자체가 없다. 설정 `reuseFinished`는 GUI 버튼 표시용이고 코어는 검사하지 않는다(보안 게이트가 아님).
-23. (N12a-core) **`settings.json` 스키마**(요구 2·4·6): `SEAL_TIMER_HOME\settings.json`, 모듈 `src/settings.rs`. 필드(camelCase): `closeAction` = `"tray"`(기본) | `"quit"`, `reuseFinished`(기본 true), `notify.{countdown,interval,alarm}` = `{sound: bool, methods: ["banner"|"edge_glow"|"os_toast"|"app_popup", ...]}`(interval = 반복). 기본값은 N12 이전 동작과 같다: 모든 종류 `sound = true`(OS 토스트의 시스템 알림음, 결정 9), `methods = [os_toast, app_popup]`(앱 팝업은 지금처럼 알림 전용 발화·실패에 뜸 — 어느 알림에 어느 방식을 쓰는지는 N12c). 파일이 없거나 필드가 빠지면 serde 기본값. 알 수 없는 최상위 필드는 보존(`extra`, 다시 저장해도 유지), `notify.<종류>` 안의 알 수 없는 필드는 무시. 잘못된 값·손상 파일은 기본값 + 오류 문자열을 돌려주고 파일은 건드리지 않으며, 그 상태에서 저장하면 원본을 `settings.json.bad-<unix ms>`로 옮긴 뒤 쓴다(데이터 손실 없음). 저장은 `timers.json`과 같은 임시 파일 → fsync → rename(`store::write_atomic`). 쓰는 쪽은 단일 인스턴스 GUI뿐이라 store 락은 쓰지 않는다. CLI/MCP 노출 없음.
+23. (N12a-core) **`settings.json` 스키마**(요구 2·4·6): `KANSEITO_HOME\settings.json`, 모듈 `src/settings.rs`. 필드(camelCase): `closeAction` = `"tray"`(기본) | `"quit"`, `reuseFinished`(기본 true), `notify.{countdown,interval,alarm}` = `{sound: bool, methods: ["banner"|"edge_glow"|"os_toast"|"app_popup", ...]}`(interval = 반복). 기본값은 N12 이전 동작과 같다: 모든 종류 `sound = true`(OS 토스트의 시스템 알림음, 결정 9), `methods = [os_toast, app_popup]`(앱 팝업은 지금처럼 알림 전용 발화·실패에 뜸 — 어느 알림에 어느 방식을 쓰는지는 N12c). 파일이 없거나 필드가 빠지면 serde 기본값. 알 수 없는 최상위 필드는 보존(`extra`, 다시 저장해도 유지), `notify.<종류>` 안의 알 수 없는 필드는 무시. 잘못된 값·손상 파일은 기본값 + 오류 문자열을 돌려주고 파일은 건드리지 않으며, 그 상태에서 저장하면 원본을 `settings.json.bad-<unix ms>`로 옮긴 뒤 쓴다(데이터 손실 없음). 저장은 `timers.json`과 같은 임시 파일 → fsync → rename(`store::write_atomic`). 쓰는 쪽은 단일 인스턴스 GUI뿐이라 store 락은 쓰지 않는다. CLI/MCP 노출 없음.
 24. (N12a-core) **타이머별 알림 오버라이드**(요구 6): `Timer.notify = {sound?: bool, methods?: [...]}`, `#[serde(default)]`, 비어 있으면 저장하지 않아 기존 `timers.json`을 그대로 읽고 다시 써도 형식이 같다(이전 파일 읽기 테스트). 빠진 항목은 종류 기본값을 따른다(`Settings::notify_for`). 오버라이드는 **명령 승인 해시(F15)에 들어가지 않고** 상태 전이도 아니다(`Store::set_notify`, GUI 전용): 승인은 "무엇을 실행하는가"(명령·cwd·타임아웃)에 대한 동의이고 알림 방식은 실행 내용을 바꾸지 않으므로, 소리·알림만 바꿨다고 재승인을 요구하면 승인 대화상자의 의미가 흐려진다. 로드 검증은 명령 원문에서만 해시를 다시 계산하므로 오버라이드 변경은 강등을 일으키지 않는다(테스트).
 
 ## N13 EVA HUD 재디자인 · 고정 1100×720 · 접기 미니 바 (2026-12-12 추가)
@@ -266,12 +266,12 @@ N8 BLOCKED · N9 out of scope
   3. GUI 내부 억제(`mark_seen`): GUI 추가·편집·재사용·수동 승인 시 중복 독립 팝업 미생성.
   4. 해시 변경 재트리거 & 정리: `cmd`/`cwd`/`timeout` 변경 시 구 `(id, old_hash)` 제거 + 신 `(id, new_hash)` 재적재, 비-`Pending` 항목 정리.
   5. 결정적 `(created_at, id)` FIFO 순서, 승인·거부·닫기(보류) 시 큐 진행 및 세션 재표시 방지, `auto_approval_popup = false` 억제, `Main` 교차 동기화.
-- **실행·시각 Windows GPUI E2E(`reports\N14\verify-n14.ps1` + 회귀 `e2e.ps1`, 격리 `%TEMP%` `SEAL_TIMER_HOME`, 원자적 `heavy.lock`, live `PID 24528` 무접촉):**
-  1. **숨김/트레이 + 외부 등록 비활성화 팝업:** 트레이 상주 상태에서 외부 `seal-timer add --cmd` → 포그라운드 테스트 창의 `GetForegroundWindow()` 불변 상태에서 독립 승인 팝업 표시 → `n14-01-auto-approve-hidden.png`.
+- **실행·시각 Windows GPUI E2E(`reports\N14\verify-n14.ps1` + 회귀 `e2e.ps1`, 격리 `%TEMP%` `KANSEITO_HOME`, 원자적 `heavy.lock`, live `PID 24528` 무접촉):**
+  1. **숨김/트레이 + 외부 등록 비활성화 팝업:** 트레이 상주 상태에서 외부 `kanseito add --cmd` → 포그라운드 테스트 창의 `GetForegroundWindow()` 불변 상태에서 독립 승인 팝업 표시 → `n14-01-auto-approve-hidden.png`.
   2. **키보드 차단 + 포인터 승인:** `Enter`·`Space` 전송 시 `Phase::Pending` 유지 검증 → 실제 Win32 포인터 클릭으로 `승인 APPROVE` 실행 → `Phase::Active` 전환(`list --json`) 및 트레이 갱신 확인.
   3. **2건 연속 큐 & 보류 진행:** 외부 `add --cmd` 2건 연속 등록 → 단일 팝업 `"대기 중 1 / 2"` 표시(`n14-02-approve-queue.png`) → `닫기 CLOSE` 시 1번 `Pending` 유지·재팝업 없음 + 즉시 2번 표시 확인.
   4. **미니 바 + 독립 팝업 공존:** `접기`로 미니 바 표시 중 외부 `add --cmd` → `Main` 강제 열림 없이 미니 바 아래(`y = 76`)에 독립 팝업 공존 → `n14-03-minibar-plus-approve.png`.
-  5. **콜드 스타트 자동 실행 E2E:** 앱 미실행·격리 `SEAL_TIMER_HOME`(`SEAL_TIMER_NO_LAUNCH` 미설정)에서 외부 `seal-timer add --cmd` → `--hidden` 자동 실행 후 15초 신선도 창으로 독립 승인 팝업 자동 표시 확인 후 격리 테스트 프로세스만 종료.
+  5. **콜드 스타트 자동 실행 E2E:** 앱 미실행·격리 `KANSEITO_HOME`(`KANSEITO_NO_LAUNCH` 미설정)에서 외부 `kanseito add --cmd` → `--hidden` 자동 실행 후 15초 신선도 창으로 독립 승인 팝업 자동 표시 확인 후 격리 테스트 프로세스만 종료.
   6. **설정 토글 OFF 억제:** `UC-16` 설정 모달의 `auto_approval_popup` 토글 확인(`n14-04-settings-toggle.png`) → OFF 저장 후 추가 외부 `add --cmd` 시 자동 팝업 미표시 검증.
   7. **정적/컴파일 게이트:** `cargo fmt --check`(0), `cargo clippy --locked --all-targets -- -D warnings`(0), `cargo test --locked`(0), `cargo build --release --locked`(0), macOS `#[cfg(target_os = "macos")]` 컴파일 호환, 보호 경로(`AGENTS.md`, `src/cli.rs`, `src/mcp.rs`, `src/instance.rs`, `formal/`) 0 diff.
 
@@ -289,7 +289,7 @@ N8 BLOCKED · N9 out of scope
 
 35. **재생 조건**: 일반 발화는 타이머 종류에 따라 한 번만 재생한다. `Outcome::Failed`·`Lost`는 일반음 대신 실패음, 새 외부 명령이 독립 승인 팝업에 실제로 표시될 때는 요청음을 한 번만 낸다. 대기열 등록·재그리기·수동 승인에는 요청음을 내지 않는다. 세 경우 모두 타이머별 `sound` 우선, 없으면 종류별 기본값을 따른다. 꺼져 있으면 시각 경고가 필수여도 재생하지 않는다. 전용 스레드와 길이 8의 비차단 큐, 종류별 `OnceLock` 캐시를 쓴다. Windows는 `PlaySoundW`, macOS는 임시 파일과 `afplay`, 그 외 플랫폼은 무음이다.
 
-36. **`UC-16` 설정**: 한 번·반복·알람 행 오른쪽과 그 아래 명령 실패·승인 요청 그룹에 각각 `미리 듣기 TEST`를 둔다. 저장 전·소리 끔 상태에서도 사용자가 누른 음만 미리 듣는다. 설정이나 타이머 상태를 바꾸거나 승인·실행하지 않는다. `SEAL_TIMER_SOUND_LOG`를 지정한 경우 `ts_ms=… kind=… profile=… sound=… played=…` 순서를 유지하고 `source=event` 또는 `source=preview`를 덧붙인다. `played`는 재생 큐 접수 여부이며 실제 출력 장치의 성공을 의미하지 않는다.
+36. **`UC-16` 설정**: 한 번·반복·알람 행 오른쪽과 그 아래 명령 실패·승인 요청 그룹에 각각 `미리 듣기 TEST`를 둔다. 저장 전·소리 끔 상태에서도 사용자가 누른 음만 미리 듣는다. 설정이나 타이머 상태를 바꾸거나 승인·실행하지 않는다. `KANSEITO_SOUND_LOG`를 지정한 경우 `ts_ms=… kind=… profile=… sound=… played=…` 순서를 유지하고 `source=event` 또는 `source=preview`를 덧붙인다. `played`는 재생 큐 접수 여부이며 실제 출력 장치의 성공을 의미하지 않는다.
 
 ### N15b-impl 구현·검증 테스트 매트릭스
 
@@ -304,7 +304,7 @@ N8 BLOCKED · N9 out of scope
 
 37. **표시 언어**: `UC-16`에 한국어 · 日本語 · 中文 · EN 선택기를 둔다. `settings.json`의 `language`는 `ko`(기본)·`ja`·`zh`(간체)·`en` 중 하나다. 저장 성공 시 열린 창과 트레이에 즉시 적용하고 다음 실행에도 유지한다. 취소·저장 실패는 기존 언어를 유지한다. 제목·명령·경로·실행 결과 원문과 CLI·MCP 규격은 바꾸지 않는다. 한글 문구는 유지하고 일·중문은 굵은 명조 제목과 짧은 상태어를 쓴다. 영문은 같은 뜻의 부제를 생략한다.
 38. **글꼴**: 기존 8개에 Noto Serif JP·SC(700/900), Noto Sans JP·SC(400/500) 정적 서브셋 8개를 더한다. 일본어는 JIS X 0208 제1수준 2,965자와 그 밖의 상용한자 34자·가나, 중국어는 GB2312 제1수준 3,755자와 추가 표기, 양쪽 모두 문장부호·전각 기호·언어 이름·화면 문자를 포함한다. 언어에 맞는 자형을 먼저 쓰고 다른 번들 글꼴, 시스템 글꼴 순으로 대체한다. 한국어 자칭은 KR 글꼴로 표시한다.
-39. **재현·배포**: 결정 17과 같은 google/fonts 커밋을 사용한다. `uvx --with fonttools==4.69.1 python tools/fonts/build_fonts.py`로 재현하고 검수 시 `--catalog <검수표.md>`로 네 언어의 문자도 확인한다. 원본과 OFL의 SHA-256을 확인하고 산출물 크기·해시·글리프 수를 `assets/fonts/MANIFEST.txt`에 기록한다. OFL §3에 따라 IBM의 예약명 `Plex` 대신 `Seal Sans KR`를 유지한다. JP·SC Sans의 예약명은 `Source`이며 배포 패밀리명에 쓰지 않는다. JP·SC Serif에는 예약명이 없다. 원본 캐시는 배포하지 않는다.
+39. **재현·배포**: 결정 17과 같은 google/fonts 커밋을 사용한다. `uvx --with fonttools==4.69.1 python tools/fonts/build_fonts.py`로 재현하고 검수 시 `--catalog <검수표.md>`로 네 언어의 문자도 확인한다. 원본과 OFL의 SHA-256을 확인하고 산출물 크기·해시·글리프 수를 `assets/fonts/MANIFEST.txt`에 기록한다. OFL §3에 따라 IBM의 예약명 `Plex` 대신 `Kanseito Sans KR`를 유지한다. JP·SC Sans의 예약명은 `Source`이며 배포 패밀리명에 쓰지 않는다. JP·SC Serif에는 예약명이 없다. 원본 캐시는 배포하지 않는다.
 
 ### N16b-impl 구현·검증 테스트 매트릭스
 
@@ -335,7 +335,7 @@ N8 BLOCKED · N9 out of scope
 ## N19 데스크톱 비상 경보 (2026-12-15, 로컬 v0.2.3)
 
 46. **최대 102** — 기존 세 가지 알림음 옆에 네 번째 선택지를 둔다. 종류별 기본값과 타이머별 설정에 같은 편집기를 쓴다. 누르면 화면을 자동으로 맞추고, 이후 팝업만·적색 경보·직접 선택을 따로 고를 수 있다. 기존 타이머, 무음 여부, 음량은 유지한다.
-47. **개인용 음원** — 사용자가 지정한 [UNKNOWNMAER의 영상](https://www.youtube.com/watch?v=dfWW7oTWhMg)에서 44.1kHz 16비트 스테레오로 디코딩한 `theme/code102.wav`를 개인 데이터 폴더에 둔다. 앱은 크기를 제한하고 SHA-256으로 설치본을 확인한다. 누락·불일치 시 N18 사이렌을 사용한다. 보통 음량에서는 원음 전체 465,920프레임을 그대로 반복하고 미리 듣기·단발은 두 박자 1.32초에 마지막 20ms만 감쇠한다. 미디어는 Git에서 제외한다.
+47. **개인용 음원** — 사용자가 지정한 사용자가 지정한 영상에서 44.1kHz 16비트 스테레오로 디코딩한 `theme/code102.wav`를 개인 데이터 폴더에 둔다. 앱은 크기를 제한하고 SHA-256으로 설치본을 확인한다. 누락·불일치 시 N18 사이렌을 사용한다. 보통 음량에서는 원음 전체 465,920프레임을 그대로 반복하고 미리 듣기·단발은 두 박자 1.32초에 마지막 20ms만 감쇠한다. 미디어는 Git에서 제외한다.
 48. **화면과 종료** — 앱에서 화면마다 반투명 붉은 면과 테두리, 마주 보는 사선, 반대 방향으로 움직이는 상하 경고 띠를 그린다. 음원 강세에 맞춰 띠의 밝기만 부드럽게 조절한다. 동작 줄이기에서는 정지한다. 바탕은 클릭을 통과시키고 중앙 창에서 제목을 확인하고 경보 끄기·Esc로 닫는다. 여러 건이면 최대 단계 화면과 소리를 각각 우선하며 닫은 뒤에는 남은 경보에 맞춘다. 상태 머신, 명령 승인과 실행, CLI·IPC·MCP는 유지한다.
 
 검증 범위는 N19 음원과 알림 선택, 격리한 Windows 데스크톱의 경고 띠·팝업·종료, 빌드와 정적 검사다. 사용자 요청으로 전체 회귀 검증은 중지 상태다. macOS 실기 검증은 BLOCKED.
@@ -360,7 +360,7 @@ N8 BLOCKED · N9 out of scope
 ## N23 알림음 세 가지와 영상 사이렌 (2026-12-15, 로컬 v0.2.6)
 
 55. **알림음 통합** — 띵·기본음·사이렌(최대 102)만 제공한다. 별도 합성 사이렌을 제거하고 이전 설정, 타이머, CLI와 MCP의 `siren` 입력은 모두 `code102`로 읽는다. 개별 음량, 무음, 명시적 화면 선택과 메시지는 유지한다. 자동 화면에서는 닫을 때까지 영상 사이렌을 반복하고 미리 듣기와 팝업만 모드에서는 앞 두 박자를 재생한다.
-56. **개인 설치본** — Windows와 M5 Kereru용 로컬 빌드에서는 `SEAL_TIMER_CODE102_WAV`로 지정한 원음의 SHA-256을 검증하고 실행 파일에 포함한다. 미디어와 개인 실행 파일은 커밋·공개하지 않는다. 음원을 포함하지 않은 빌드는 외부 테마를 읽고 원음이 없으면 기본음을 쓴다. 원음을 읽지 못한 결과는 캐시하지 않는다.
+56. **개인 설치본** — Windows와 M5 Kereru용 로컬 빌드에서는 `KANSEITO_CODE102_WAV`로 지정한 원음의 SHA-256을 검증하고 실행 파일에 포함한다. 미디어와 개인 실행 파일은 커밋·공개하지 않는다. 음원을 포함하지 않은 빌드는 외부 테마를 읽고 원음이 없으면 기본음을 쓴다. 원음을 읽지 못한 결과는 캐시하지 않는다.
 57. **macOS 재시작** — 설치 중 정상 종료 뒤에도 로컬 소켓이 남아 다음 실행이 거절되는 문제를 M5 Kereru에서 재현했다. macOS에서만 홈 폴더를 잠가 같은 데이터의 동시 실행을 조정한다. 본인 홈과 소유자가 같고 단일 링크인 소켓이 연결을 거부하고 파일 식별자가 유지될 때만 남은 소켓을 정리한다. 활성 리스너, 일반 파일, 심볼릭 링크는 보존한다. 기존 창 표시 신호만 허용한다.
 
 ## NET-01 네트워크 관제 (2026-12-16, 설계 승인)
@@ -375,18 +375,18 @@ N8 BLOCKED · N9 out of scope
 사용자 요청: 앱 하나에서 설정으로 로컬·클라이언트·서버를 고른다. 아래는 승인된 결정(D1~D10)을 실제로 구현한 결과다. NET-01의 네트워크·보안 설계는 바꾸지 않는다.
 
 62. **D1 모드 저장** — `settings.json`의 `mode`(`local`/`client`/`server`, 기본 `local`). 값이 없으면 `managed.sqlite`는 `client`, `server/server.sqlite`는 `server`로 읽고, 둘 다 있으면 `local`과 경고(자동으로 파일을 쓰지 않는다). 알 수 없는 값은 `local`과 `Loaded::error`이며 파일은 그대로 둔다. 판정은 `settings::effective_mode` 한 곳이고 옛 `extra` 보존 규약은 그대로다. 모드를 바꿔도 데이터 파일은 삭제·이동하지 않는다(D8).
-63. **D2·D3 역할과 전환 규칙** — 한 PC는 역할 하나만 켠다(`Mode::runs`). 규칙의 원천은 Lean 모델 `formal/SealTimer/Mode.lean`(`modeStep`, 불변식 I1~I5와 가드를 뺀 변형 두 개로 공허하지 않음을 보임, `formal/fixtures/mode.json` 84전이)이고 Rust `mode::apply`가 1:1로 구현하며 `tests/conformance.rs`가 fixture 전체를 대조한다. 규칙: 로컬은 어디로든 허용, 클라이언트 이탈은 미결 관리 의무가 0일 때만, 서버 이탈은 오프라인 영향 확인 뒤에만, 같은 모드는 완전한 no-op, 거부된 전환은 상태·파일을 바꾸지 않는다. 우회는 기존 `관리 연결 폐기…`(`Client::forget`) 하나뿐이며 미확인으로 기록한다. 미결 의무는 새 저장소 없이 `managed.sqlite`에서 읽는다: 표시 전·후의 관리 알림과 서버에 전달하지 못한 확인·결정 이벤트(`client::mode_state`, 읽기 전용).
+63. **D2·D3 역할과 전환 규칙** — 한 PC는 역할 하나만 켠다(`Mode::runs`). 규칙의 원천은 Lean 모델 `formal/Kanseito/Mode.lean`(`modeStep`, 불변식 I1~I5와 가드를 뺀 변형 두 개로 공허하지 않음을 보임, `formal/fixtures/mode.json` 84전이)이고 Rust `mode::apply`가 1:1로 구현하며 `tests/conformance.rs`가 fixture 전체를 대조한다. 규칙: 로컬은 어디로든 허용, 클라이언트 이탈은 미결 관리 의무가 0일 때만, 서버 이탈은 오프라인 영향 확인 뒤에만, 같은 모드는 완전한 no-op, 거부된 전환은 상태·파일을 바꾸지 않는다. 우회는 기존 `관리 연결 폐기…`(`Client::forget`) 하나뿐이며 미확인으로 기록한다. 미결 의무는 새 저장소 없이 `managed.sqlite`에서 읽는다: 표시 전·후의 관리 알림과 서버에 전달하지 못한 확인·결정 이벤트(`client::mode_state`, 읽기 전용).
 64. **시작 시 재조정** — 저장 모드가 클라이언트가 아니어도 미결 의무가 있으면 이번 실행은 `client`로 동작하고 이유를 화면에 띄운다(설정은 바꾸지 않음). 폐기한 의무는 세지 않는다. 의무를 읽지 못하면 저장 모드로 시작하고 오류만 알린다(같은 DB를 `Client::open`도 열지 못한다). D1이 모호하면 `local`로 시작하고 설정에서 고르게 안내한다.
 65. **D4 관제창** — 서버 관제창은 같은 프로세스의 창(`src/ui/console/`)이다. 헤더 `SERVER` 버튼과 트레이 `서버 관제…`로 열고 이미 열려 있으면 앞으로 가져온다. 서버 모드를 창이 보이게 시작하면 관제창도 자동으로 열린다(결정: 옛 서버 앱이 곧 관제창이었다). `--hidden`이면 창 없이 서버만 돈다. 관제창의 X는 창만 닫고 서버는 계속 동작한다. 서버 중지는 관제창 `서버 중지…` → 확인 모달 → `mode::switch(home, Local, 확인)`으로 `local`을 저장하는 것이며 실제로는 다음 시작에 꺼진다. 독립 서버 프로세스와 `mode::apply`를 우회하는 정지 경로는 없다.
 66. **편차: 적용은 다음 시작** — 모드 변경은 저장하고 앱을 다시 시작해 적용한다. 서버·클라이언트 런타임에 정지 경로가 없어 실행 중에 끌 수 없고, 켜는 쪽만 즉시 반영하면 두 역할이 동시에 돌지 않는다는 보장을 복잡하게 만든다. 대신 설정 화면은 켜진 모드(`Runtime.active`)와 저장된 모드를 항상 함께 보여 주고 다르면 재시작을 안내한다. `지금 재시작` 버튼은 두지 않았다: 단일 인스턴스 리스너가 현재 프로세스에 묶여 새 인스턴스를 띄우기 전에 안전하게 해제하는 경로(Windows·macOS 공통, 고아 프로세스 방지)를 견고하게 만들 수 없어 반쯤 동작하는 기능을 내지 않았다.
 67. **편차: 서버 이탈 확인은 설정 대화상자 안의 패널** — 별도 모달 대신 대화상자 안에서 오프라인 영향을 설명하고 `취소` / `확인하고 적용`(포인터 클릭 전용)을 받는다. 기존 모달 계층·포커스 순서·aria·Enter 차단 규약을 그대로 쓰기 위해서다. 별도 모달은 필요할 때 후속으로 바꾼다.
 68. **서버 모드 앱 종료 확인** — NET-02 U3a가 앱 종료(헤더 `QUIT`, 트레이 `종료`, 닫기 동작이 `앱 종료`일 때의 창 닫기)에서 옛 서버 앱의 종료 경고를 잃었다. 켜진 모드(`Runtime.active`, 저장값이 아님)가 `server`이면 이 세 경로 모두 먼저 확인 대화상자(`hud::dialogs::render_quit_dialog`)를 띄운다: 종료하면 서버도 꺼져 앱을 다시 실행할 때까지 기기가 오프라인이 되고, 이미 기기에 저장된 예약은 계속 울린다. 취소하면 앱·서버·창이 그대로다. 로컬·클라이언트에는 확인이 없고 숨김·자동 시작에도 추가 동작은 없다. 판정은 순수 함수 `hud::logic::needs_quit_confirm`이며, 확인 대화상자는 기존 삭제·완료 비우기 확인과 같이 취소가 첫 포커스이고 Esc가 취소이며 확정은 포인터 클릭만 받는다. 한계: 로그오프·시스템 종료·프로세스 강제 종료 등 OS가 끝내는 경우는 가로챌 수 없어 확인 없이 서버가 꺼진다.
-69. **D5 서버 관리 CLI** — `seal-timer server <명령>`(`seal-timer-server` 인자·JSON·종료 코드 0/1/2/3·이벤트 계약 그대로). 앱이 서버 모드로 실행 중이 아니면 구조화된 `SERVER_UNAVAILABLE`(종료 코드 3)이며 DB 직접 편집과 몰래 서버 기동은 없다. 도움말·입력 오류 검사는 모드와 무관하게 먼저 수행한다. `seal-timer mcp`에는 관리 권한이 없다. 편차(알려진 한계): 게이트는 **저장된** 모드를 따른다. 저장은 `server`인데 미결 의무 때문에 이번 시작이 `client`가 되면 CLI는 게이트를 통과해 자격·연결 단계에서 거부되므로, 거부는 유지되지만 오류 메시지가 "서버 모드가 아님"이 아닐 수 있다.
-70. **D6 단일 바이너리** — `src/bin/` 전체와 `default-run`을 제거했다. 관제 GUI는 `src/ui/console/`로 옮겼고 글꼴·테마·언어는 앱의 하나뿐인 설정을 공유한다. 옛 이름의 shim·alias는 없다. `tests/network.rs`의 도움말에 옛 이름이 없음을 확인하는 부정 단언은 의도한 것이다. `.github/workflows/build.yml`은 처음부터 `seal-timer` 하나만 패키지하므로 바꾸지 않았다.
+69. **D5 서버 관리 CLI** — `kanseito server <명령>`(`kanseito-server` 인자·JSON·종료 코드 0/1/2/3·이벤트 계약 그대로). 앱이 서버 모드로 실행 중이 아니면 구조화된 `SERVER_UNAVAILABLE`(종료 코드 3)이며 DB 직접 편집과 몰래 서버 기동은 없다. 도움말·입력 오류 검사는 모드와 무관하게 먼저 수행한다. `kanseito mcp`에는 관리 권한이 없다. 편차(알려진 한계): 게이트는 **저장된** 모드를 따른다. 저장은 `server`인데 미결 의무 때문에 이번 시작이 `client`가 되면 CLI는 게이트를 통과해 자격·연결 단계에서 거부되므로, 거부는 유지되지만 오류 메시지가 "서버 모드가 아님"이 아닐 수 있다.
+70. **D6 단일 바이너리** — `src/bin/` 전체와 `default-run`을 제거했다. 관제 GUI는 `src/ui/console/`로 옮겼고 글꼴·테마·언어는 앱의 하나뿐인 설정을 공유한다. 옛 이름의 shim·alias는 없다. `tests/network.rs`의 도움말에 옛 이름이 없음을 확인하는 부정 단언은 의도한 것이다. `.github/workflows/build.yml`은 처음부터 `kanseito` 하나만 패키지하므로 바꾸지 않았다.
 71. **D7~D10** — 설정 화면 `작동 모드`(카드 3개, 켜짐/저장됨 표시, 거부 사유, `적용(다시 시작 후)`; ko/ja/zh/en)와 첫 실행은 `local`이며 질문 팝업이 없다(D7). 데이터 배치 불변(D8). 단일 인스턴스와 `server.lock` 불변이라 같은 폴더에서 서버를 두 번 열 수 없다(D9). 버전은 0.3.0 유지, mTLS·초대 5분·GUI 전용 승인과 PIN 열람·봇 권한 분리는 약화하지 않았다(D10). 서버·클라이언트 본체(`src/network/**`) 비테스트 코드는 바뀌지 않았다.
 
-DoD(워크트리, 임시 `SEAL_TIMER_HOME`·`SEAL_TIMER_NO_LAUNCH=1`, `--offline --locked`): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo build --bins`(실행 파일은 `seal-timer` 하나), 아래 대상 테스트, `check.ps1`(`lake build`, `sorry` 없음, 표준 공리만, `gen-traces` 결정성과 기존 fixture 불변, `mode.json` 대조), 은닉 GUI 스모크(모드별로 서버·클라이언트 런타임·관리 채널이 정확히 하나만 켜짐).
+DoD(워크트리, 임시 `KANSEITO_HOME`·`KANSEITO_NO_LAUNCH=1`, `--offline --locked`): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo build --bins`(실행 파일은 `kanseito` 하나), 아래 대상 테스트, `check.ps1`(`lake build`, `sorry` 없음, 표준 공리만, `gen-traces` 결정성과 기존 fixture 불변, `mode.json` 대조), 은닉 GUI 스모크(모드별로 서버·클라이언트 런타임·관리 채널이 정확히 하나만 켜짐).
 
-전체 `cargo test`는 N23의 전체 회귀 중지 지시가 유지되어 실행하지 않았다(BLOCKED, 통과로 쓰지 않는다). 대신 `--test network --test local_pin --test conformance --test core --test schedule --test app_scheduler --test reuse --test cli --test mcp --test settings`, `--lib`, `--bin seal-timer`를 돌렸다. `--test autostart`는 실제 레지스트리를 쓰므로 실행하지 않았다.
+전체 `cargo test`는 N23의 전체 회귀 중지 지시가 유지되어 실행하지 않았다(BLOCKED, 통과로 쓰지 않는다). 대신 `--test network --test local_pin --test conformance --test core --test schedule --test app_scheduler --test reuse --test cli --test mcp --test settings`, `--lib`, `--bin kanseito`를 돌렸다. `--test autostart`는 실제 레지스트리를 쓰므로 실행하지 않았다.
 
 열린 항목: 서로 다른 두 PC의 LAN·Tailscale 실기, macOS 빌드·실기, Windows Hello 실제 인증은 BLOCKED(장비 없음)이다. 모드 설정 화면·서버 종료 확인·`서버 중지…` 모달의 실제 화면과 키보드·스크린리더 동작은 격리 실행으로 확인해야 한다. 독립 `chal-review`·`chal-security-review`는 아직 하지 않았고, 그 전에는 커밋·통합·설치를 보류한다.

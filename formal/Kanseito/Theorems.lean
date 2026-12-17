@@ -2,9 +2,9 @@
 Invariants I1 to I4 of the plan (node N1a), proved for every reachable state or transition.
 `Reachable` includes timers loaded from the store after `State.normalize`.
 -/
-import SealTimer.Model
+import Kanseito.Model
 
-namespace SealTimer
+namespace Kanseito
 
 /-- Events that count as a failed run (decision 5; `recover` by F18). -/
 def Event.isFailure : Event → Bool
@@ -290,4 +290,4 @@ example :
     (run s [.approve 2, .fire]).last = some .skippedOverlap := by
   decide
 
-end SealTimer
+end Kanseito

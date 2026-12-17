@@ -5,14 +5,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 use jiff::{SignedDuration, Timestamp, Zoned};
-use seal_timer::mode::Mode;
-use seal_timer::model::{Hash, MAX_RETRIES, Outcome, PauseReason, Phase};
-use seal_timer::schedule::{Schedule, ScheduleKind, next_due};
-use seal_timer::scheduler::{self, Notice, NoticeKind};
-use seal_timer::settings::{
+use kanseito::mode::Mode;
+use kanseito::model::{Hash, MAX_RETRIES, Outcome, PauseReason, Phase};
+use kanseito::schedule::{Schedule, ScheduleKind, next_due};
+use kanseito::scheduler::{self, Notice, NoticeKind};
+use kanseito::settings::{
     AlertScreen, AlertTone, CloseAction, KindNotify, NotifyMethod, NotifyOverride, Settings, Volume,
 };
-use seal_timer::store::{CommandSpec, HistoryEntry, Kind as HistoryKind, Timer, Timers};
+use kanseito::store::{CommandSpec, HistoryEntry, Kind as HistoryKind, Timer, Timers};
 
 use super::super::model::{self, Done};
 use super::super::sound::SoundCue;
@@ -1681,7 +1681,7 @@ impl PendingPopupTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use seal_timer::model::PauseReason;
+    use kanseito::model::PauseReason;
 
     #[test]
     fn banner_slots_reuse_free_then_evict_oldest_by_sequence() {
@@ -1945,8 +1945,8 @@ mod tests {
     #[test]
     fn timer_display_covers_active_hot_retrying_running_and_done() {
         use jiff::{SignedDuration, Timestamp};
-        use seal_timer::model::TimerState;
-        use seal_timer::store::CommandSpec;
+        use kanseito::model::TimerState;
+        use kanseito::store::CommandSpec;
 
         let now = Zoned::now();
         let make = |sched: Schedule, cmd: bool| -> Timer {
@@ -2210,7 +2210,7 @@ mod tests {
 
     #[test]
     fn notify_dispatch_combines_methods_and_preserves_failed_missed_invariants() {
-        use seal_timer::settings::NotifyOverride;
+        use kanseito::settings::NotifyOverride;
 
         let mut cfg = Settings::default();
         cfg.notify.countdown.sound = true;
@@ -2452,7 +2452,7 @@ mod tests {
         ] {
             for on in [false, true] {
                 cfg.notify.alarm.sound = on;
-                cfg.notify.alarm.alert = seal_timer::settings::AlertStyle {
+                cfg.notify.alarm.alert = kanseito::settings::AlertStyle {
                     tone,
                     screen,
                     volume: Volume::Low,
@@ -2613,7 +2613,7 @@ mod tests {
 
     #[test]
     fn clear_done_counts_splits_command_and_notify_timers() {
-        use seal_timer::model::TimerState;
+        use kanseito::model::TimerState;
         let now = Timestamp::now();
         let mk = |cmd: bool| Timer {
             title: "t".into(),
@@ -2699,7 +2699,7 @@ mod tests {
     #[test]
     fn row_visual_state_covers_all_9_states() {
         use jiff::SignedDuration;
-        use seal_timer::model::TimerState;
+        use kanseito::model::TimerState;
 
         let now = Zoned::now();
         let mk = |sched: Schedule, cmd: bool, phase: Phase| -> Timer {
@@ -2803,7 +2803,7 @@ mod tests {
     #[test]
     fn minibar_selector_picks_soonest_with_deterministic_tiebreak_and_standby() {
         use jiff::SignedDuration;
-        use seal_timer::model::TimerState;
+        use kanseito::model::TimerState;
 
         let now = Zoned::now();
         let empty = Timers::new();
@@ -2936,7 +2936,7 @@ mod tests {
     #[test]
     fn sort_finished_recent_first_orders_descending_with_numeric_safe_tiebreak() {
         use jiff::SignedDuration;
-        use seal_timer::model::TimerState;
+        use kanseito::model::TimerState;
 
         let base = Timestamp::now();
         let mk = |created_off_s: i64, last_due_off_s: Option<i64>| Timer {
@@ -2981,7 +2981,7 @@ mod tests {
     // ---- N14 Option A: PendingPopupTracker 단위 테스트 ----
 
     fn mk_pending_cmd_timer(created_at: Timestamp, cmd: &str, phase: Phase) -> Timer {
-        use seal_timer::model::TimerState;
+        use kanseito::model::TimerState;
         let spec = CommandSpec {
             command: cmd.into(),
             cwd: None,
@@ -3457,7 +3457,7 @@ mod tests {
             title: "한국어 日本語 中文 EN".into(),
             schedule: Schedule::Countdown { secs: 60 },
             command: None,
-            state: seal_timer::model::TimerState::new(None),
+            state: kanseito::model::TimerState::new(None),
             created_at: now.timestamp(),
             last_due: None,
             retry_at: None,

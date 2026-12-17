@@ -3,7 +3,7 @@
 mod ui;
 
 use clap::Parser;
-use seal_timer::cli::Cli;
+use kanseito::cli::Cli;
 
 fn main() {
     // clap 기본 exit code(2) 대신 입력 오류 = 1(`cli` 모듈 문서).
@@ -27,6 +27,6 @@ fn main() {
             eprintln!("--hidden은 서브커맨드 없이만 쓸 수 있음");
             std::process::exit(1);
         }
-        Some(cmd) => std::process::exit(seal_timer::cli::run(cmd)),
+        Some(cmd) => std::process::exit(kanseito::cli::run(cmd)),
     }
 }

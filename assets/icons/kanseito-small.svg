@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
-  <title>seal-timer (16-40 px)</title>
-  <!-- pixel grid 16: frame 1, glyph stroke 2, mint bar 1. Same tokens as seal-timer.svg -->
+  <title>kanseito (16-40 px)</title>
+  <!-- pixel grid 16: frame 1, glyph stroke 2, mint bar 1. Same tokens as kanseito.svg -->
   <rect width="16" height="16" rx="2" fill="#080705"/>
   <path fill="#e8652a" fill-rule="evenodd" d="M1 1H15V15H1Z M2 2V14H14V2Z"/>
   <path fill="#e8652a" d="M5 3H11V5H7V6H11V11H5V9H9V8H5Z"/>

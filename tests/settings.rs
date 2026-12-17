@@ -4,13 +4,13 @@ use std::fs;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use seal_timer::mode::Mode;
-use seal_timer::model::Phase;
-use seal_timer::schedule::Schedule;
-use seal_timer::settings::{
+use kanseito::mode::Mode;
+use kanseito::model::Phase;
+use kanseito::schedule::Schedule;
+use kanseito::settings::{
     self, CloseAction, KindNotify, Loaded, NotifyMethod, NotifyOverride, Settings, UiLang,
 };
-use seal_timer::store::{CommandSpec, Store};
+use kanseito::store::{CommandSpec, Store};
 use serde_json::{Value, json};
 
 fn dir() -> tempfile::TempDir {
@@ -226,7 +226,7 @@ fn save_is_atomic_roundtrip_with_snake_case_methods() {
 
 #[test]
 fn save_creates_missing_directory_automatically() {
-    // N12A-R1-2: Store::open 없이 미존재 SEAL_TIMER_HOME에 settings::save를 직접 호출해도 성공해야 한다.
+    // N12A-R1-2: Store::open 없이 미존재 KANSEITO_HOME에 settings::save를 직접 호출해도 성공해야 한다.
     let d = dir();
     let nested = d.path().join("new-home").join("nested");
     assert!(!nested.exists());
@@ -438,8 +438,8 @@ fn notify_override_does_not_touch_approval_and_resolves_over_kind_default() {
     let t = s.set_notify(&id, half, now).unwrap();
     assert_eq!(cfg.notify_for(&t).methods, [NotifyMethod::EdgeGlow].into());
     let red = NotifyOverride {
-        alert: Some(seal_timer::settings::AlertStyle {
-            tone: seal_timer::settings::AlertTone::Code102,
+        alert: Some(kanseito::settings::AlertStyle {
+            tone: kanseito::settings::AlertTone::Code102,
             ..Default::default()
         }),
         ..t.notify
@@ -458,7 +458,7 @@ fn notify_override_does_not_touch_approval_and_resolves_over_kind_default() {
 
 #[test]
 fn alert_presets_preserve_legacy_methods_and_roundtrip_independent_choices() {
-    use seal_timer::settings::{
+    use kanseito::settings::{
         AlertScreen, AlertStyle, AlertTone, KindNotify, NotifyOverride, Volume,
     };
     use serde_json::{from_str, to_string};

@@ -1,4 +1,4 @@
-//! Lean `formal/SealTimer/Model.lean`의 1:1 대응. 이름·필드·전이는 `formal/README.md` 대응표를 따른다.
+//! Lean `formal/Kanseito/Model.lean`의 1:1 대응. 이름·필드·전이는 `formal/README.md` 대응표를 따른다.
 //! 여기 타입에는 conformance로 비교되지 않는 필드가 없다(전이에 쓰이는 정보는 전부 `TimerState`).
 //! 스케줄·명령 원문·시각 같은 부가 정보는 `store::Timer`에 있다.
 

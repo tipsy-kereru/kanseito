@@ -91,7 +91,7 @@ fn platform_key(home: &Path, label: &str) -> Result<[u8; 32], String> {
         "{:x}-{label}",
         Sha256::digest(home.as_os_str().as_encoded_bytes())
     );
-    let service = "seal-timer.network";
+    let service = "kanseito.network";
     match get_generic_password(service, &account) {
         Ok(data) => data.try_into().map_err(|_| LOCKED.into()),
         Err(e) if e.code() == -25300 => {

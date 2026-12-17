@@ -6,14 +6,14 @@ use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::Receiver;
 use jiff::{SignedDuration, Timestamp, Zoned};
-use seal_timer::instance::{acquire_at, connect_at};
-use seal_timer::model::{PauseReason, Phase};
-use seal_timer::schedule::Schedule;
-use seal_timer::scheduler::{
+use kanseito::instance::{acquire_at, connect_at};
+use kanseito::model::{PauseReason, Phase};
+use kanseito::schedule::Schedule;
+use kanseito::scheduler::{
     FAILED_BODY, FIRED_BODY, LOST_BODY, Notice, NoticeKind, Notify, poll_missed,
     recover_and_notify, tick,
 };
-use seal_timer::store::{CommandSpec, Store};
+use kanseito::store::{CommandSpec, Store};
 use std::io::Write;
 
 fn notifier() -> (Notify, StdRx<Notice>) {
@@ -41,7 +41,7 @@ fn due_notify_only_timer_fires_once_and_notifies() {
     );
     assert_eq!(
         n.schedule_kind,
-        Some(seal_timer::schedule::ScheduleKind::Countdown)
+        Some(kanseito::schedule::ScheduleKind::Countdown)
     );
     assert!(n.notify_override.is_empty());
     // 단발이라 다음 박자에는 아무것도 하지 않는다.
@@ -51,8 +51,8 @@ fn due_notify_only_timer_fires_once_and_notifies() {
 
 #[test]
 fn fired_notice_carries_schedule_kind_and_notify_override() {
-    use seal_timer::schedule::ScheduleKind;
-    use seal_timer::settings::{AlertStyle, AlertTone, NotifyMethod, NotifyOverride};
+    use kanseito::schedule::ScheduleKind;
+    use kanseito::settings::{AlertStyle, AlertTone, NotifyMethod, NotifyOverride};
 
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();

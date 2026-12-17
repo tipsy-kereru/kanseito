@@ -8,7 +8,7 @@ use gpui::{
 use std::sync::LazyLock;
 
 const SERIF: &str = "Noto Serif KR";
-const SANS: &str = "Seal Sans KR";
+const SANS: &str = "Kanseito Sans KR";
 const NARROW: &str = "Archivo Narrow";
 pub const MONO: &str = "JetBrains Mono";
 const JP: &str = "Noto Serif JP";

@@ -1,4 +1,4 @@
-//! 앱 설정 `SEAL_TIMER_HOME/settings.json`(N12 요구 2·4·6). GUI가 저장하고 CLI·MCP는 알림 기본값만 참조한다.
+//! 앱 설정 `KANSEITO_HOME/settings.json`(N12 요구 2·4·6). GUI가 저장하고 CLI·MCP는 알림 기본값만 참조한다.
 //!
 //! 규약:
 //! - 파일이 없거나 필드가 빠지면 기본값(`#[serde(default)]`). 기본값은 N12 이전 동작과 같다.

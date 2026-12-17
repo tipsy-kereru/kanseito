@@ -28,7 +28,7 @@ pub const MODES: [&str; 3] = ["normal", "pin", "server"];
 const HOST_FILE: &str = "host.json";
 const DEVICES_FILE: &str = "devices.json";
 const PEER_FILE: &str = "peer.json";
-const INVITE_PREFIX: &str = "SEAL1.";
+const INVITE_PREFIX: &str = "KANSEITO1.";
 
 fn file(home: &Path, name: &str) -> PathBuf {
     home.join("link").join(name)

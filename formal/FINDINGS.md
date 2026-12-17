@@ -1,6 +1,6 @@
 # 형식화 중 해석이 필요했던 결정 (N1a)
 
-계획(`docs/2026-12-10-seal-timer-discovery-and-plan.md`) 문장에 없어서 모델이 하나를 골라야 했던 항목이다. 각 항목은 모델이 택한 해석, 대안, 이유 순서다. N1b에서 사용자가 항목마다 결정한다(`reports\N1a\user-decisions.md`, 계획 결정 14). 결정이 모델과 다르면 모델·정리·fixture를 고친 뒤 N2를 시작한다.
+계획(`docs/2026-12-10-kanseito-discovery-and-plan.md`) 문장에 없어서 모델이 하나를 골라야 했던 항목이다. 각 항목은 모델이 택한 해석, 대안, 이유 순서다. N1b에서 사용자가 항목마다 결정한다(`reports\N1a\user-decisions.md`, 계획 결정 14). 결정이 모델과 다르면 모델·정리·fixture를 고친 뒤 N2를 시작한다.
 
 | # | 주제 | 모델이 택한 해석 | 상태 |
 |---|---|---|---|
@@ -36,7 +36,7 @@
 
 ## F2. 실행 이벤트 `fire`
 
-- 모델(r1 수정): `seal-timer fire <id>`(결정 8)가 모델의 단일 이벤트 `fire`다. 스케줄 회차, 재시도 실행, "지금 실행"(CLI `fire`, MCP `timer_fire_now`)이 모두 이것이다. 결과: Pending·Paused → 변화 없음(F13), 재시도 대기 → `skippedRetrying`, 실행 중 → `skippedOverlap`, 알림 전용 Active → `notified`, 명령 타이머 Active이고 승인 해시 = 명령 해시 → Running. 프로세스를 시작하는 이벤트는 `fire`뿐이다.
+- 모델(r1 수정): `kanseito fire <id>`(결정 8)가 모델의 단일 이벤트 `fire`다. 스케줄 회차, 재시도 실행, "지금 실행"(CLI `fire`, MCP `timer_fire_now`)이 모두 이것이다. 결과: Pending·Paused → 변화 없음(F13), 재시도 대기 → `skippedRetrying`, 실행 중 → `skippedOverlap`, 알림 전용 Active → `notified`, 명령 타이머 Active이고 승인 해시 = 명령 해시 → Running. 프로세스를 시작하는 이벤트는 `fire`뿐이다.
 - 대안: r0처럼 `due`(기록)와 `start`(spawn)를 나눔. 이 경우 `fire <id>` 하나가 두 전이가 되어 진입점과 이벤트가 1:1이 아니고, 동시 `fire`의 overlap과 알림 전용 `fire`가 `start`만으로 표현되지 않았다(리뷰 N1B-R1-01).
 - 이유: 진입점 하나 = 이벤트 하나 = store 락 한 구간이 되어 Rust 대응이 단순하고, I1 가드가 한 곳에 모인다.
 
@@ -127,8 +127,8 @@
 ## F16. 저장 파일 변조(신뢰 경계)
 
 - 사용자 결정(2026-12-10): 한계 문서화 + GUI 노출.
-- 보호 범위: 공식 `seal-timer` CLI/MCP 경로로는 GUI 승인 없이 명령 훅이 활성화되지 않는다(I1~I4). CLI/MCP에는 승인 수단이 없다.
-- 범위 밖: `%USERPROFILE%\.seal-timer\`의 저장 JSON은 같은 사용자 권한의 어떤 프로세스든(셸을 가진 에이전트 포함) 직접 고칠 수 있다. `command`와 `approved`를 같은 값으로 써 넣으면 승인된 것처럼 보인다. 이것은 OS 권한 경계 밖의 문제로 문서화한다.
+- 보호 범위: 공식 `kanseito` CLI/MCP 경로로는 GUI 승인 없이 명령 훅이 활성화되지 않는다(I1~I4). CLI/MCP에는 승인 수단이 없다.
+- 범위 밖: `%USERPROFILE%\.kanseito\`의 저장 JSON은 같은 사용자 권한의 어떤 프로세스든(셸을 가진 에이전트 포함) 직접 고칠 수 있다. `command`와 `approved`를 같은 값으로 써 넣으면 승인된 것처럼 보인다. 이것은 OS 권한 경계 밖의 문제로 문서화한다.
 - DPAPI로 보호한 키의 HMAC이나 별도 보호 파일은 이 위협을 막지 못한다. 사용자 범위 DPAPI는 다른 OS 사용자와 오프라인 디스크 탈취만 막고, 같은 사용자 프로세스는 `CryptUnprotectData`(PowerShell `ProtectedData::Unprotect`)로 키를 풀어 HMAC을 위조할 수 있다. 강한 격리가 필요하면 디스크에 저장하지 않는 사용자 비밀(Windows Hello, 패스프레이즈) 서명이나 별도 OS 계정·관리자 ACL 같은 OS 경계 변경이 필요하며, 이는 MVP 범위 밖이다.
 - 완화: GUI는 승인된 모든 명령의 전문·cwd·타임아웃·승인 시각을 항상 보여 주어 변조를 눈으로 발견할 수 있게 한다(N5 DoD). `fire`의 해시 재확인(I1)과 로드 검증(아래)은 유지한다. 로드 검증은 일관성 없는 변조만 강등하고, `command`와 `approved`를 맞춘 변조는 막지 못한다.
 
@@ -181,7 +181,7 @@
   - (d) Active이고 `failures > 0`(`retryDue` 직후 재시도 `fire` 전)이어도 끝남 판정이면 재사용을 받는다 / 거부 / 그 사이에 오는 재시도 `fire`는 Pending이라 버려지고(F13) 알림 전용에는 재시도가 없다. 모델 가드를 GUI 판정과 같게 둔다.
   - (e) 설정 `reuseFinished`(기본 true)는 GUI가 버튼 표시에만 쓴다 / `Store::reuse`가 검사 / 재사용은 승인을 해제할 뿐 보안 게이트가 아니라 코어를 설정 파일과 묶지 않는다.
 - CLI/MCP: 노출하지 않는다(계획 결정 22).
-- 구현: `formal/SealTimer/Model.lean` `step .reuse`, `src/model.rs` `Event::Reuse`, `src/schedule.rs` `finished`, `src/store.rs` `Store::reuse`. 테스트 `tests/reuse.rs`, fixture 시나리오 `reuse-*`.
+- 구현: `formal/Kanseito/Model.lean` `step .reuse`, `src/model.rs` `Event::Reuse`, `src/schedule.rs` `finished`, `src/store.rs` `Store::reuse`. 테스트 `tests/reuse.rs`, fixture 시나리오 `reuse-*`.
 
 ## 로드 검증 규약 (리뷰 N1B-R1-05, 코디네이터 triage로 확정)
 
@@ -189,7 +189,7 @@
 - 예: `{phase: running, running: 0}`, `{phase: active, command: 2, approved: 1}`, `{phase: retrying 99}`는 모두 강등된다. fixture `loadChecks`가 Rust 구현을 대조한다.
 - 강등으로 `running = 0`이 되었는데 run 락이 실제로 잡혀 있으면(손상 직후에만 생김) F21의 동치가 깨진다. 이때 `fire`는 `try_lock` 실패를 overlap으로 호출자에게 보고하고 저장 상태를 바꾸지 않는다.
 
-## NET-02 모드 전환 모델의 해석 (`SealTimer/Mode.lean`)
+## NET-02 모드 전환 모델의 해석 (`Kanseito/Mode.lean`)
 
 - `pending`은 모델에서 상한이 없고 상한 2는 fixture 탐색에만 쓴다(`mode.json`의 `cap`, `beyondCap`). 상한을 규칙에 넣으면 실제 앱이 세 번째 관리 회차를 거부하게 된다.
 - `abandon`은 모드를 바꾸지 않는 별도 이벤트다. 미결을 `abandoned` 표시로 옮기고 pending을 0으로 만든 뒤에야 `switch`가 통과한다. 표시는 지워지지 않으며 `confirm`은 pending만 줄이므로 폐기된 의무가 확인으로 집계되지 않는다. 미결이 없을 때의 `abandon`·`confirm`은 `nothingPending`으로 거부한다.

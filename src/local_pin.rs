@@ -35,6 +35,7 @@ pub const DEVICE_LIMIT: u32 = 10;
 const BASE_WAIT_SECS: i64 = 30;
 const MAX_WAIT_SECS: i64 = 300;
 const PURPOSE: &str = "local-pin";
+// 이전 제품명(seal-timer)의 도메인 라벨을 유지한다: 바꾸면 저장된 로컬 PIN 해시가 모두 무효가 된다.
 const DOMAIN: &[u8] = b"seal-timer/local-pin/v1";
 
 pub const ERR_COMMAND: &str = "로컬 PIN 타이머에는 명령을 붙일 수 없음";

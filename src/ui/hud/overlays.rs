@@ -14,8 +14,8 @@ use gpui::{
     WindowControlArea, div, linear_color_stop, linear_gradient, px,
 };
 use jiff::{Timestamp, Zoned};
-use seal_timer::scheduler::Notice;
-use seal_timer::store::Store;
+use kanseito::scheduler::Notice;
+use kanseito::store::Store;
 
 use super::fonts::{HudText, HudType, mixed};
 use super::logic::{
@@ -123,7 +123,7 @@ impl Render for BannerView {
         let lit = self.ttl.lit_cells();
         let subtitle = banner_subtitle(self.notice.schedule_kind, paused);
         let raw_gif = match self.notice.kind {
-            seal_timer::scheduler::NoticeKind::Fired => "fired",
+            kanseito::scheduler::NoticeKind::Fired => "fired",
             _ => "failed",
         };
         let has_media = has_state_gif(&self.have_gif, raw_gif);

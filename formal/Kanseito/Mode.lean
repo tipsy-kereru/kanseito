@@ -8,7 +8,7 @@ unchanged (the `Out` carries the unchanged state), so Rust applies a result only
 -/
 import Lean.Data.Json
 
-namespace SealTimer
+namespace Kanseito
 open Lean
 
 inductive Mode where
@@ -340,4 +340,4 @@ def modeJson : Json :=
     ("transitions", Json.arr (modeStates.flatMap fun s =>
       modeAlphabet.map (modeTransitionJson s ·)).toArray)]
 
-end SealTimer
+end Kanseito

@@ -14,10 +14,10 @@ use gpui::{
 };
 use gpui_component::scroll::ScrollableElement;
 use jiff::Zoned;
-use seal_timer::gif::THEME_NAMES;
-use seal_timer::model::{MAX_RETRIES, PauseReason, Phase};
-use seal_timer::settings::Settings;
-use seal_timer::store::{CommandSpec, HistoryEntry, Timer};
+use kanseito::gif::THEME_NAMES;
+use kanseito::model::{MAX_RETRIES, PauseReason, Phase};
+use kanseito::settings::Settings;
+use kanseito::store::{CommandSpec, HistoryEntry, Timer};
 
 use super::super::model::{self, Done};
 use super::debug_notify;
@@ -496,7 +496,7 @@ fn action_buttons(
         ));
     } else if timer.command.is_none()
         && done == Done::No
-        && seal_timer::local_pin::eligible(&timer.schedule, false)
+        && kanseito::local_pin::eligible(&timer.schedule, false)
     {
         // 승인 버튼은 명령 타이머 전용이라 같은 포커스 칸을 쓴다.
         out.push(mk(
@@ -2385,7 +2385,7 @@ impl Render for DetailView {
                                                                                         HudType::EnMicro,
                                                                                     )
                                                                                     .child(p_en)))
-                                                                            .when(tr::lang()!=tr::UiLang::En || matches!(timer.schedule,seal_timer::schedule::Schedule::Alarm{..}), |d|d.child(seg7(&p_val,24.0,t.ink))),
+                                                                            .when(tr::lang()!=tr::UiLang::En || matches!(timer.schedule,kanseito::schedule::Schedule::Alarm{..}), |d|d.child(seg7(&p_val,24.0,t.ink))),
                                                                     )
                                                                     .children(timer.command.is_some().then(||
                                                                         div()
@@ -2963,9 +2963,7 @@ impl Render for FinishedView {
                 let (out_ko, out_en) = finished_outcome_pill(tm);
                 let pill_col = if matches!(
                     tm.state.last,
-                    Some(
-                        seal_timer::model::Outcome::Notified | seal_timer::model::Outcome::Success
-                    )
+                    Some(kanseito::model::Outcome::Notified | kanseito::model::Outcome::Success)
                 ) || (tm.state.last.is_none() && tm.command.is_none())
                 {
                     t.done

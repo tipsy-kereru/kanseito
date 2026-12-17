@@ -1,6 +1,6 @@
 {"version": "1.3.0",
  "packagesDir": ".lake/packages",
  "packages": [],
- "name": "«seal-timer-formal»",
+ "name": "«kanseito-formal»",
  "lakeDir": ".lake",
  "fixedToolchain": false}

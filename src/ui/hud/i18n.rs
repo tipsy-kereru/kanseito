@@ -2,10 +2,10 @@
 //! format it here on delivery, never translate timer data or command text.
 use UiLang::*;
 use jiff::{Timestamp, Zoned};
-use seal_timer::mode::{Mode, Reject};
-use seal_timer::schedule::Schedule;
-use seal_timer::scheduler::{self, Notice, NoticeKind};
-pub use seal_timer::settings::UiLang;
+use kanseito::mode::{Mode, Reject};
+use kanseito::schedule::Schedule;
+use kanseito::scheduler::{self, Notice, NoticeKind};
+pub use kanseito::settings::UiLang;
 use std::cell::Cell;
 use std::fmt::{Display, Write};
 
@@ -58,14 +58,14 @@ catalog! {
     short_pending(total,pending): ["{total}개 · 승인 대기 {pending}", "{total}件 · 承認待ち {pending}", "{total} 个 · 待批 {pending}", "{total} · PENDING {pending}"];
     short_count(total): ["{total}개", "{total}件", "{total} 个", "{total}"];
     empty: ["타이머 없음", "登録なし", "暂无计时器", "NO TIMERS"];
-    example_cli: ["seal-timer add --title \"물 마시기\" --every 20m", "seal-timer add --title \"水分補給\" --every 20m", "seal-timer add --title \"喝水\" --every 20m", "seal-timer add --title \"Drink water\" --every 20m"];
+    example_cli: ["kanseito add --title \"물 마시기\" --every 20m", "kanseito add --title \"水分補給\" --every 20m", "kanseito add --title \"喝水\" --every 20m", "kanseito add --title \"Drink water\" --every 20m"];
     read_failed: ["저장소를 읽지 못함", "読込失敗", "读取失败", "STORE READ FAILED"];
     retry_read: ["목록은 마지막으로 읽은 상태입니다. 0.5초마다 다시 읽습니다.", "最終読込時の一覧です。0.5秒ごとに再試行します。", "显示上次读取的列表。每 0.5 秒重试。", "Showing the last known list. Retrying every 0.5 s."];
     #[cfg(any(windows, target_os = "macos", test))]
     open: ["열기", "開く", "打开", "Open"];
-    tray_failed(failed): ["seal-timer · 실패 정지 {failed}", "seal-timer · 異常停止 {failed}", "seal-timer · 异常 {failed}", "seal-timer · FAILED {failed}"];
-    tray_pending(pending): ["seal-timer · 승인 대기 {pending}", "seal-timer · 承認待ち {pending}", "seal-timer · 待批 {pending}", "seal-timer · PENDING {pending}"];
-    tray_active(active): ["seal-timer · 활성 {active}", "seal-timer · 作動中 {active}", "seal-timer · 运行中 {active}", "seal-timer · ACTIVE {active}"];
+    tray_failed(failed): ["kanseito · 실패 정지 {failed}", "kanseito · 異常停止 {failed}", "kanseito · 异常 {failed}", "kanseito · FAILED {failed}"];
+    tray_pending(pending): ["kanseito · 승인 대기 {pending}", "kanseito · 承認待ち {pending}", "kanseito · 待批 {pending}", "kanseito · PENDING {pending}"];
+    tray_active(active): ["kanseito · 활성 {active}", "kanseito · 作動中 {active}", "kanseito · 运行中 {active}", "kanseito · ACTIVE {active}"];
 
     review: ["승인…", "承認…", "批准…", "REVIEW"];
     edit_menu: ["편집…", "編集…", "编辑…", "EDIT"];
@@ -531,7 +531,7 @@ catalog! {
     pin_prev: ["이전 회차", "前の回", "上一次", "PREV"];
     pin_next: ["다음 회차", "次の回", "下一次", "NEXT"];
     pin_forgot: ["PIN 분실…", "PIN紛失…", "忘记 PIN…", "FORGOT"];
-    pin_auth_reason: ["seal-timer 로컬 PIN 재지정", "seal-timer ローカルPINの再設定", "seal-timer 重设本地 PIN", "seal-timer: reset a local PIN"];
+    pin_auth_reason: ["kanseito 로컬 PIN 재지정", "kanseito ローカルPINの再設定", "kanseito 重设本地 PIN", "kanseito: reset a local PIN"];
     pin_auth_wait: ["기기 소유자 인증 중…", "端末所有者を認証中…", "正在验证设备所有者…", "Verifying device owner…"];
     pin_auth_failed(e): ["소유자 인증 실패: {e}", "所有者認証失敗：{e}", "所有者验证失败：{e}", "Owner verification failed: {e}"];
     pin_rekey_help: ["새 PIN을 정하세요. 이전 PIN은 무효가 되고, 정한 뒤 새 PIN을 입력해야 확인됩니다", "新しいPINを決めてください。以前のPINは無効になり、決めた後に新しいPINを入力すると確認されます", "请设定新 PIN。原 PIN 失效，设定后须输入新 PIN 才能确认", "Set a new PIN. The old one stops working; confirm by entering the new PIN"];
@@ -679,8 +679,8 @@ pub fn notice_body(n: &Notice) -> &str {
 // The CLI and store expose text errors. Adapt only their fixed diagnostics at this
 // boundary; field selection is done by the caller, not inferred from this text.
 /// `local_pin::PinError`(행 번호 0부터)를 현재 언어로.
-pub fn pin_error(e: &seal_timer::local_pin::PinError) -> String {
-    use seal_timer::local_pin::PinError as E;
+pub fn pin_error(e: &kanseito::local_pin::PinError) -> String {
+    use kanseito::local_pin::PinError as E;
     match e {
         E::Format(i) => pin_err_format(i + 1),
         E::Duplicate(i) => pin_err_dup(i + 1),
@@ -693,7 +693,7 @@ pub fn pin_error(e: &seal_timer::local_pin::PinError) -> String {
 
 /// 저장소 오류 중 `PinError`는 번역하고 나머지는 `diagnostic`.
 pub fn pin_failure(e: &(dyn std::error::Error + Send + Sync + 'static)) -> String {
-    match e.downcast_ref::<seal_timer::local_pin::PinError>() {
+    match e.downcast_ref::<kanseito::local_pin::PinError>() {
         Some(p) => pin_error(p),
         None => diagnostic(e),
     }
@@ -711,8 +711,8 @@ pub fn diagnostic(error: impl Display) -> String {
         "기간은 최대 365일" => max_duration().into(),
         "UTF-8이 아닌 경로" => not_utf8().into(),
         "명령이 비어 있음" => blank_command().into(),
-        seal_timer::local_pin::ERR_COMMAND => pin_no_command().into(),
-        seal_timer::local_pin::ERR_REUSE => pin_reuse_needs_pin().into(),
+        kanseito::local_pin::ERR_COMMAND => pin_no_command().into(),
+        kanseito::local_pin::ERR_REUSE => pin_reuse_needs_pin().into(),
         "확인할 회차가 없음(이미 확인됐거나 없는 회차)" => pin_gone().into(),
         "아직 표시되지 않은 회차" => pin_not_shown().into(),
         _ => {
@@ -904,10 +904,9 @@ pub const CAPTIONS: &[&str] = &[
     "RUNNING",
     "SAVE",
     "ELAPSED",
-    "SEAL  /  TIMER",
     "T-MINUS",
-    "SEAL-TIMER",
-    "SEAL-TIMER 0 · 5 · 10 · DUE",
+    "KANSEITO",
+    "KANSEITO 0 · 5 · 10 · DUE",
     "SEC",
     "SECONDS",
     "SEEN",

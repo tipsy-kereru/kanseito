@@ -15,8 +15,8 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement;
 use jiff::{Timestamp, Zoned};
-use seal_timer::local_pin::{self, Alert, Draft, Key, MAX_SLOTS, OwnerProof, PinError, Verdict};
-use seal_timer::store::{Store, Timer};
+use kanseito::local_pin::{self, Alert, Draft, Key, MAX_SLOTS, OwnerProof, PinError, Verdict};
+use kanseito::store::{Store, Timer};
 
 use super::fonts::{HudText, HudType, mixed};
 use super::parts::{HudButton, HudField, chamfer_double_frame, mirrored_hazard_band};
@@ -206,7 +206,7 @@ impl PinSetupView {
         if shifted
             && matches!(
                 self.base.schedule,
-                seal_timer::schedule::Schedule::Alarm { .. }
+                kanseito::schedule::Schedule::Alarm { .. }
             )
         {
             for i in &self.inputs {

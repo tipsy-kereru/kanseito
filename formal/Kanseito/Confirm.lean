@@ -1,6 +1,6 @@
 import Lean.Data.Json
 
-namespace SealTimer
+namespace Kanseito
 
 -- A slot key includes enrollment, device, occurrence and issued version. An approved
 -- decision must additionally match its receipt. Inputs describe verified facts.
@@ -72,4 +72,4 @@ def confirmationJson : Lean.Json := Id.run do
         for i in [false, true] do
           gates := gates.push (Lean.toJson [a.toNat, v.toNat, k.toNat, i.toNat, (writeGate a v k i).ctorIdx])
   return Lean.Json.mkObj [("receipts", .arr rows), ("writes", .arr gates)]
-end SealTimer
+end Kanseito

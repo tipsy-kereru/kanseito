@@ -396,7 +396,7 @@ fn address_and_text_rules() {
         !modes_ok(&[]) && !modes_ok(&modes(&["normal", "normal"])) && !modes_ok(&modes(&["root"]))
     );
     assert!(tz_ok("Asia/Seoul") && !tz_ok("Mars/Base"));
-    assert!(decode_invite("SEAL1.!!!").is_err());
+    assert!(decode_invite("KANSEITO1.!!!").is_err());
     let public = Invite {
         a: vec!["8.8.8.8:7443".into()],
         p: b64e(&[0u8; 32]),
@@ -406,7 +406,14 @@ fn address_and_text_rules() {
     assert!(decode_invite(&encode_invite(&public).unwrap()).is_err());
     let dir = tmp();
     assert_eq!(
-        Peer::enroll(dir.path(), "SEAL1.x", "A\tB", &modes(&["normal"]), "UTC").unwrap_err(),
+        Peer::enroll(
+            dir.path(),
+            "KANSEITO1.x",
+            "A\tB",
+            &modes(&["normal"]),
+            "UTC"
+        )
+        .unwrap_err(),
         "INVALID_REQUEST"
     );
 }

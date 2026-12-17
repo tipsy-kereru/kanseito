@@ -1,9 +1,9 @@
-name = "seal-timer-formal"
+name = "kanseito-formal"
 version = "0.1.0"
-defaultTargets = ["SealTimer", "gen-traces"]
+defaultTargets = ["Kanseito", "gen-traces"]
 
 [[lean_lib]]
-name = "SealTimer"
+name = "Kanseito"
 
 [[lean_exe]]
 name = "gen-traces"
