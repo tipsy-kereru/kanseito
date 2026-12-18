@@ -3,11 +3,11 @@
 필독 공통 계약: `<workspace-root>\AGENTS.md`. 이 문서와 충돌하면 공통 계약과 사용자 지시가 우선한다.
 
 ## 목표와 범위
-- 데스크톱 타이머/알람 + 발화 시 임의 명령 실행 + CLI/MCP 조작. 개인 로컬 전용(배포·원격 저장소 없음).
+- 데스크톱 타이머/알람 + 발화 시 임의 명령 실행 + CLI/MCP 조작. 개인 로컬 사용 목적(서명·배포 없음). 원격 저장소는 GitHub `tipsy-kereru/kanseito`(`origin`).
 - 결정·노드·DoD 원문: `docs/2026-12-10-kanseito-discovery-and-plan.md`. 새 결정은 이 문서에 추가한다.
 
 ## 경로
-- 원본: `<repo-root>` (브랜치 `main`, remote 없음). 원본에서 직접 구현하지 않는다.
+- 원본: `<repo-root>` (브랜치 `main`, remote `origin` = `git@github.com:tipsy-kereru/kanseito.git`). 원본에서 직접 구현하지 않는다.
 - worktree: `<worktree-path>` (브랜치 `seal/<node>`).
 - 보고·증거: `<reports-dir>\<node>\`.
 - 사용자 데이터 `%USERPROFILE%\.kanseito\`. 테스트는 반드시 `KANSEITO_HOME`을 임시 폴더로 지정한다.
@@ -27,7 +27,7 @@
 ## 권한
 - worktree 커밋: DoD 통과 후 허용. 형식 `feat(<node>): <한국어 요약>`.
 - 원본 `main` 로컬 merge: 같은 revision에서 필수 검증(DoD) 통과 + 독립 리뷰 최종 PASS + 노드별 사용자 결정(예: N1b의 `formal/FINDINGS.md` 항목) 기록 후.
-- remote 생성·push·PR: 금지(사용자 결정). MCP 하네스 등록·자동시작 on·전역 설정 변경: 사용자 별도 승인.
+- push·PR: 사용자가 요청할 때만. 새 원격 저장소 생성은 작업공간 계약 6절대로 사전 승인 필요. 옛 이름(`seal-timer`) GitHub 저장소는 건드리지 않는다. MCP 하네스 등록·자동시작 on·전역 설정 변경: 사용자 별도 승인.
 
 <!-- chaldea:start -->
 ## Chaldea workflow routing
