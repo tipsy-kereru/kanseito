@@ -390,3 +390,8 @@ DoD(워크트리, 임시 `KANSEITO_HOME`·`KANSEITO_NO_LAUNCH=1`, `--offline --l
 전체 `cargo test`는 N23의 전체 회귀 중지 지시가 유지되어 실행하지 않았다(BLOCKED, 통과로 쓰지 않는다). 대신 `--test network --test local_pin --test conformance --test core --test schedule --test app_scheduler --test reuse --test cli --test mcp --test settings`, `--lib`, `--bin kanseito`를 돌렸다. `--test autostart`는 실제 레지스트리를 쓰므로 실행하지 않았다.
 
 열린 항목: 서로 다른 두 PC의 LAN·Tailscale 실기, macOS 빌드·실기, Windows Hello 실제 인증은 BLOCKED(장비 없음)이다. 모드 설정 화면·서버 종료 확인·`서버 중지…` 모달의 실제 화면과 키보드·스크린리더 동작은 격리 실행으로 확인해야 한다. 독립 `chal-review`·`chal-security-review`는 아직 하지 않았고, 그 전에는 커밋·통합·설치를 보류한다.
+
+
+## 원격 저장소 (2026-12-18, 결정 72)
+
+72. **원격** — 위 결정과 비용 표의 "remote 없음"·"로컬 전용"은 2026-12-18에 바뀌었다. GitHub `tipsy-kereru/kanseito`를 `origin`으로 두고 `main`과 태그 `v0.1.0`·`v0.2.0`을 올렸다(사용자 요청의 이름 변경 작업). push·PR은 사용자가 요청할 때만 하고, 새 원격 저장소 생성은 작업공간 계약 6절대로 사전 승인을 받는다. 옛 이름의 GitHub 저장소 `tipsy-kereru/seal-timer`는 `main`·`seal/quiet024`가 모두 현재 `main`의 조상이라 가져올 것이 없고 건드리지 않는다. CI(`build.yml`)는 아티팩트 업로드만 하며 릴리스·서명은 하지 않는다.
