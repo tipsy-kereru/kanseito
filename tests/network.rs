@@ -151,10 +151,9 @@ fn server_subcommand_refuses_outside_server_mode_without_touching_anything() {
     assert_ne!(message, "서버 관리 채널에 연결할 수 없음");
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     // 입력 오류는 모드와 무관하게 1.
-    let out = kanseito(root.path())
-        .args(["server", "device", "list", "--json"])
-        .output()
-        .unwrap();
+    let mut c = kanseito(root.path());
+    c.args(["server", "device", "list", "--json"]);
+    let out = output_within(c);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"]["code"],
