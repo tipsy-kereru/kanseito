@@ -2,89 +2,31 @@
 use kanseito::network::{Ack, Server, client::Client, link::Peer};
 use serde_json::{Value, json};
 use std::{
-    io::{Read, Write},
+    io::Read,
     path::Path,
     process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
 
-/// macOS 키체인 항목은 만든 실행 파일만 신뢰한다. CLI는 테스트 바이너리와 다른 실행 파일이라 승인 창이 뜨고,
-/// 창을 볼 사람이 없는 CI에서는 `SecItemCopyMatching`이 영원히 기다린다. 서버와 CLI가 공유하는 봉인 키만
-/// 모든 앱 허용(`-A`)으로 미리 만든다. 제품 코드의 항목 권한은 그대로다. 다른 OS에서는 아무 일도 하지 않는다.
-struct SharedSealingKey(Option<String>);
-impl SharedSealingKey {
-    fn seed(server_home: &Path) -> Self {
-        if !cfg!(target_os = "macos") {
-            return Self(None);
-        }
-        use sha2::{Digest, Sha256};
-        // `network::secret::platform_key`의 계정 이름과 같아야 한다.
-        let account = format!(
-            "{:x}-{:x}",
-            Sha256::digest(server_home.as_os_str().as_encoded_bytes()),
-            Sha256::digest(b"sealing")
-        );
-        let hex: String = rand::random::<[u8; 32]>()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let mut add = Command::new("security");
-        add.args(["add-generic-password", "-A", "-s", "kanseito.network"])
-            .args(["-a", &account, "-X", &hex]);
-        let out = output_within(add);
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Self(Some(account))
-    }
-}
-impl Drop for SharedSealingKey {
-    fn drop(&mut self) {
-        if let Some(account) = &self.0 {
-            let _ = Command::new("security")
-                .args([
-                    "delete-generic-password",
-                    "-s",
-                    "kanseito.network",
-                    "-a",
-                    account,
-                ])
-                .output();
-        }
-    }
-}
+/// macOS 키체인 항목은 만든 실행 파일만 신뢰한다. 서버 키를 테스트 바이너리가 만들므로 다른 실행 파일인
+/// `kanseito`가 읽으면 승인 창이 뜨고, 창을 볼 사람이 없는 CI에서는 `SecItemCopyMatching`이 영원히 기다린다.
+/// 그래서 macOS는 CLI를 같은 테스트 바이너리의 자식으로 실행한다(`cli_in_test_binary`). 제품 코드의 항목 권한은 그대로다.
+const CLI_IN_TEST_BINARY: bool = cfg!(target_os = "macos");
+const CLI_ARGS: &str = "KANSEITO_TEST_CLI_ARGS";
 
-/// 테스트 프로세스 안에서 멈추면(키체인 호출 등) CI는 단계 제한까지 아무것도 남기지 않는다. 90초 안에 끝나지
-/// 않으면 macOS는 `sample`로 이 프로세스의 스택과 관련 프로세스 목록을 남기고 실패 종료한다. 정상 실행은 수 초다.
-fn watchdog() {
-    static START: std::sync::Once = std::sync::Once::new();
-    START.call_once(|| {
-        std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(90));
-            let run = |program: &str, args: &[&str]| {
-                Command::new(program)
-                    .args(args)
-                    .output()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                    .unwrap_or_default()
-            };
-            let pid = std::process::id().to_string();
-            let stack = if cfg!(target_os = "macos") {
-                run("sample", &[&pid, "3", "-mayDie"])
-            } else {
-                String::new()
-            };
-            let procs = run("ps", &["-axo", "pid,ppid,etime,command"]);
-            // 테스트 스레드가 만든 스레드는 libtest 출력 캡처를 물려받아 `eprintln!`이 사라진다.
-            let _ = writeln!(
-                std::io::stderr(),
-                "테스트 프로세스 {pid}가 90초 안에 끝나지 않음\nps=\n{procs}\nsample=\n{stack}"
-            );
-            std::process::exit(101);
-        });
-    });
+/// 부모가 `CLI_ARGS`로 넘긴 인자로 `main.rs`와 같은 경로(`Cli` 해석 → `cli::run`)를 실행하고 종료 코드로 끝낸다.
+/// 일반 실행에서는 환경 변수가 없어 아무 일도 하지 않는다.
+#[test]
+fn cli_in_test_binary() {
+    use clap::Parser;
+    let Ok(args) = std::env::var(CLI_ARGS) else {
+        return;
+    };
+    let args: Vec<String> = serde_json::from_str(&args).unwrap();
+    let cli =
+        kanseito::cli::Cli::try_parse_from(std::iter::once("kanseito".to_string()).chain(args))
+            .unwrap();
+    std::process::exit(kanseito::cli::run(cli.cmd.unwrap()));
 }
 
 fn drain(r: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
@@ -147,12 +89,39 @@ fn kanseito(root: &Path) -> Command {
     c.env("KANSEITO_HOME", root).env("KANSEITO_NO_LAUNCH", "1");
     c
 }
+fn run_cli(root: &Path, args: &[&str]) -> Output {
+    let args: Vec<&str> = ["server"]
+        .into_iter()
+        .chain(args.iter().copied())
+        .chain(["--profile", "dinner", "--json"])
+        .collect();
+    if !CLI_IN_TEST_BINARY {
+        let mut c = kanseito(root);
+        c.args(args);
+        return output_within(c);
+    }
+    let mut c = Command::new(std::env::current_exe().unwrap());
+    c.args([
+        "--exact",
+        "cli_in_test_binary",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env("KANSEITO_HOME", root)
+    .env("KANSEITO_NO_LAUNCH", "1")
+    .env(CLI_ARGS, serde_json::to_string(&args).unwrap());
+    let mut out = output_within(c);
+    // libtest가 `test <이름> ... `을 같은 줄에 먼저 쓰므로 첫 `{`부터가 CLI 출력이다.
+    let json = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .rev()
+        .find_map(|l| l.find('{').map(|i| l[i..].to_string()))
+        .unwrap_or_default();
+    out.stdout = json.into_bytes();
+    out
+}
 fn cli(root: &Path, args: &[&str], status: i32) -> Value {
-    let mut c = kanseito(root);
-    c.arg("server")
-        .args(args)
-        .args(["--profile", "dinner", "--json"]);
-    let out = output_within(c);
+    let out = run_cli(root, args);
     let result: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
         panic!(
             "CLI stdout not JSON; exit={:?}, stderr={}",
@@ -210,8 +179,6 @@ fn server_help_and_version_work_in_any_mode_and_name_the_subcommand() {
 fn operator_pairing_scoped_bot_and_real_device_receipts() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path();
-    watchdog();
-    let _sealing = SharedSealingKey::seed(&home.join("server"));
     let server = Server::open(&home.join("server")).unwrap();
     server.start().unwrap();
     let addr = std::env::var("KANSEITO_TEST_BIND").unwrap_or_else(|_| "127.0.0.1:0".into());
@@ -298,7 +265,6 @@ fn eventually(mut condition: impl FnMut() -> bool) {
 }
 #[test]
 fn client_cache_and_operator_complete_all_three_modes_over_tls() {
-    watchdog();
     let root = tempfile::tempdir().unwrap();
     let server = Server::open(&root.path().join("server")).unwrap();
     server
