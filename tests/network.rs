@@ -8,6 +8,55 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// macOS 키체인 항목은 만든 실행 파일만 신뢰한다. CLI는 테스트 바이너리와 다른 실행 파일이라 승인 창이 뜨고,
+/// 창을 볼 사람이 없는 CI에서는 `SecItemCopyMatching`이 영원히 기다린다. 서버와 CLI가 공유하는 봉인 키만
+/// 모든 앱 허용(`-A`)으로 미리 만든다. 제품 코드의 항목 권한은 그대로다. 다른 OS에서는 아무 일도 하지 않는다.
+struct SharedSealingKey(Option<String>);
+impl SharedSealingKey {
+    fn seed(server_home: &Path) -> Self {
+        if !cfg!(target_os = "macos") {
+            return Self(None);
+        }
+        use sha2::{Digest, Sha256};
+        // `network::secret::platform_key`의 계정 이름과 같아야 한다.
+        let account = format!(
+            "{:x}-{:x}",
+            Sha256::digest(server_home.as_os_str().as_encoded_bytes()),
+            Sha256::digest(b"sealing")
+        );
+        let hex: String = rand::random::<[u8; 32]>()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let out = Command::new("security")
+            .args(["add-generic-password", "-A", "-s", "kanseito.network"])
+            .args(["-a", &account, "-X", &hex])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Self(Some(account))
+    }
+}
+impl Drop for SharedSealingKey {
+    fn drop(&mut self) {
+        if let Some(account) = &self.0 {
+            let _ = Command::new("security")
+                .args([
+                    "delete-generic-password",
+                    "-s",
+                    "kanseito.network",
+                    "-a",
+                    account,
+                ])
+                .output();
+        }
+    }
+}
+
 fn drain(r: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -131,6 +180,7 @@ fn server_help_and_version_work_in_any_mode_and_name_the_subcommand() {
 fn operator_pairing_scoped_bot_and_real_device_receipts() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path();
+    let _sealing = SharedSealingKey::seed(&home.join("server"));
     let server = Server::open(&home.join("server")).unwrap();
     server.start().unwrap();
     let addr = std::env::var("KANSEITO_TEST_BIND").unwrap_or_else(|_| "127.0.0.1:0".into());
