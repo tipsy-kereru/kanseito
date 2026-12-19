@@ -2,7 +2,7 @@
 use kanseito::network::{Ack, Server, client::Client, link::Peer};
 use serde_json::{Value, json};
 use std::{
-    io::Read,
+    io::{Read, Write},
     path::Path,
     process::{Command, Output, Stdio},
     time::{Duration, Instant},
@@ -77,7 +77,9 @@ fn watchdog() {
                 String::new()
             };
             let procs = run("ps", &["-axo", "pid,ppid,etime,command"]);
-            eprintln!(
+            // 테스트 스레드가 만든 스레드는 libtest 출력 캡처를 물려받아 `eprintln!`이 사라진다.
+            let _ = writeln!(
+                std::io::stderr(),
                 "테스트 프로세스 {pid}가 90초 안에 끝나지 않음\nps=\n{procs}\nsample=\n{stack}"
             );
             std::process::exit(101);
