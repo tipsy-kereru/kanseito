@@ -1,7 +1,67 @@
 //! Two isolated peers and a real CLI subprocess. No installed apps, real user data or loud alerts.
 use kanseito::network::{Ack, Server, client::Client, link::Peer};
 use serde_json::{Value, json};
-use std::{path::Path, process::Command};
+use std::{
+    io::Read,
+    path::Path,
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
+};
+
+fn drain(r: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = r {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    })
+}
+
+/// CLI 하위 프로세스가 끝나지 않으면 테스트 전체가 CI 제한 시간까지 멈춘다. 제한을 넘으면 macOS는 `sample`로
+/// 스택을 남기고 종료한 뒤 stdout·stderr와 함께 실패시킨다.
+fn output_within(mut cmd: Command) -> Output {
+    const LIMIT: Duration = Duration::from_secs(60);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let started = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break Some(s);
+        }
+        if started.elapsed() > LIMIT {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let Some(status) = status else {
+        #[cfg(target_os = "macos")]
+        let stack = Command::new("sample")
+            .args([&child.id().to_string(), "3", "-mayDie"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        #[cfg(not(target_os = "macos"))]
+        let stack = String::new();
+        let _ = child.kill();
+        let _ = child.wait();
+        let out = String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
+        let err = String::from_utf8_lossy(&err.join().unwrap_or_default()).into_owned();
+        panic!(
+            "CLI가 {LIMIT:?} 안에 끝나지 않음: {cmd:?}\nstdout={out}\nstderr={err}\nsample={stack}"
+        );
+    };
+    Output {
+        status,
+        stdout: out.join().unwrap(),
+        stderr: err.join().unwrap(),
+    }
+}
 
 fn kanseito(root: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_kanseito"));
@@ -9,12 +69,11 @@ fn kanseito(root: &Path) -> Command {
     c
 }
 fn cli(root: &Path, args: &[&str], status: i32) -> Value {
-    let out = kanseito(root)
-        .arg("server")
+    let mut c = kanseito(root);
+    c.arg("server")
         .args(args)
-        .args(["--profile", "dinner", "--json"])
-        .output()
-        .unwrap();
+        .args(["--profile", "dinner", "--json"]);
+    let out = output_within(c);
     let result: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
         panic!(
             "CLI stdout not JSON; exit={:?}, stderr={}",
@@ -29,10 +88,9 @@ fn cli(root: &Path, args: &[&str], status: i32) -> Value {
 #[test]
 fn server_subcommand_refuses_outside_server_mode_without_touching_anything() {
     let root = tempfile::tempdir().unwrap();
-    let out = kanseito(root.path())
-        .args(["server", "device", "list", "--profile", "dinner", "--json"])
-        .output()
-        .unwrap();
+    let mut c = kanseito(root.path());
+    c.args(["server", "device", "list", "--profile", "dinner", "--json"]);
+    let out = output_within(c);
     assert_eq!(out.status.code(), Some(3));
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(result["ok"], false);
@@ -59,10 +117,9 @@ fn server_subcommand_refuses_outside_server_mode_without_touching_anything() {
 fn server_help_and_version_work_in_any_mode_and_name_the_subcommand() {
     let root = tempfile::tempdir().unwrap();
     for flag in ["--help", "--version"] {
-        let out = kanseito(root.path())
-            .args(["server", flag])
-            .output()
-            .unwrap();
+        let mut c = kanseito(root.path());
+        c.args(["server", flag]);
+        let out = output_within(c);
         assert_eq!(out.status.code(), Some(0), "{flag}");
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains("kanseito server"), "{text}");

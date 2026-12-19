@@ -173,6 +173,8 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: cargo test
+        # 멈춘 테스트가 작업 제한(75분)까지 러너를 잡지 않게 한다.
+        timeout-minutes: 20
         run: cargo test --locked
 
       - name: cargo build --release
