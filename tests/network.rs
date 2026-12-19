@@ -28,11 +28,10 @@ impl SharedSealingKey {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let out = Command::new("security")
-            .args(["add-generic-password", "-A", "-s", "kanseito.network"])
-            .args(["-a", &account, "-X", &hex])
-            .output()
-            .unwrap();
+        let mut add = Command::new("security");
+        add.args(["add-generic-password", "-A", "-s", "kanseito.network"])
+            .args(["-a", &account, "-X", &hex]);
+        let out = output_within(add);
         assert!(
             out.status.success(),
             "{}",
@@ -55,6 +54,35 @@ impl Drop for SharedSealingKey {
                 .output();
         }
     }
+}
+
+/// 테스트 프로세스 안에서 멈추면(키체인 호출 등) CI는 단계 제한까지 아무것도 남기지 않는다. 90초 안에 끝나지
+/// 않으면 macOS는 `sample`로 이 프로세스의 스택과 관련 프로세스 목록을 남기고 실패 종료한다. 정상 실행은 수 초다.
+fn watchdog() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(90));
+            let run = |program: &str, args: &[&str]| {
+                Command::new(program)
+                    .args(args)
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default()
+            };
+            let pid = std::process::id().to_string();
+            let stack = if cfg!(target_os = "macos") {
+                run("sample", &[&pid, "3", "-mayDie"])
+            } else {
+                String::new()
+            };
+            let procs = run("ps", &["-axo", "pid,ppid,etime,command"]);
+            eprintln!(
+                "테스트 프로세스 {pid}가 90초 안에 끝나지 않음\nps=\n{procs}\nsample=\n{stack}"
+            );
+            std::process::exit(101);
+        });
+    });
 }
 
 fn drain(r: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
@@ -180,6 +208,7 @@ fn server_help_and_version_work_in_any_mode_and_name_the_subcommand() {
 fn operator_pairing_scoped_bot_and_real_device_receipts() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path();
+    watchdog();
     let _sealing = SharedSealingKey::seed(&home.join("server"));
     let server = Server::open(&home.join("server")).unwrap();
     server.start().unwrap();
@@ -267,6 +296,7 @@ fn eventually(mut condition: impl FnMut() -> bool) {
 }
 #[test]
 fn client_cache_and_operator_complete_all_three_modes_over_tls() {
+    watchdog();
     let root = tempfile::tempdir().unwrap();
     let server = Server::open(&root.path().join("server")).unwrap();
     server
