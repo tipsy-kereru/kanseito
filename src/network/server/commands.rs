@@ -77,7 +77,13 @@ impl<'a> Access<'a> {
         v
     }
 }
-fn journal(db: &Connection, auth: &Access, r: &Request, audit: bool) -> Result<Value> {
+fn journal(
+    db: &Connection,
+    auth: &Access,
+    r: &Request,
+    audit: bool,
+    presence: &HashMap<String, Presence>,
+) -> Result<Value> {
     let mut q = db
         .prepare_cached(if audit {
             "SELECT seq,dev,v FROM audit WHERE seq>? ORDER BY seq DESC LIMIT 500"
@@ -125,14 +131,20 @@ fn journal(db: &Connection, auth: &Access, r: &Request, audit: bool) -> Result<V
                 device: r.device.clone(),
                 ..Default::default()
             };
-            let pending = view(db, auth, &current, Timestamp::now())?;
+            let pending = view(db, auth, &current, presence)?;
             let reset = json!({"cursor":latest,"type":"cursor.expired","occurrences":pending});
             return Ok(json!({"events":[reset],"cursor":latest}));
         }
         Ok(json!({"events":entries,"cursor":cursor}))
     }
 }
-fn view(db: &Connection, auth: &Access, r: &Request, now: Timestamp) -> Result<Value> {
+fn view(
+    db: &Connection,
+    auth: &Access,
+    r: &Request,
+    presence: &HashMap<String, Presence>,
+) -> Result<Value> {
+    let now = Contact::now();
     let mut devices = Vec::new();
     let mut schedules = Vec::new();
     let mut occurrences = Vec::new();
@@ -150,12 +162,15 @@ fn view(db: &Connection, auth: &Access, r: &Request, now: Timestamp) -> Result<V
         if !auth.device(&d.id) || (!r.device.is_empty() && r.device != d.id) {
             continue;
         }
-        let mut v = json!(d);
-        v["online"] = json!(d.online(now));
-        if console && let Some(rejection) = get::<Value>(db, "last_rejection", &d.id)? {
-            v["lastRejection"] = rejection;
+        if console || r.op.starts_with("device.") {
+            let contact = presence.get(&d.id).map(|p| p.latest);
+            let mut v = json!(d);
+            v["online"] = json!(!d.suspended && contact.is_some_and(|c| c.recent(now)));
+            if console && let Some(rejection) = get::<Value>(db, "last_rejection", &d.id)? {
+                v["lastRejection"] = rejection;
+            }
+            devices.push(v);
         }
-        devices.push(v);
         if console || r.op.starts_with("occurrence.") {
             let mut rows = items(db, &d.id)?;
             if console {
@@ -191,7 +206,7 @@ fn view(db: &Connection, auth: &Access, r: &Request, now: Timestamp) -> Result<V
     }
     if console {
         return Ok(
-            json!({"devices":devices,"schedules":schedules,"occurrences":occurrences,"profiles":list::<Profile>(db,"profile")?,"audit":journal(db,auth,r,true)?,"paused":get::<bool>(db,"config","paused")?.unwrap_or(false),"bind":get::<String>(db,"config","bind")?.unwrap_or_default()}),
+            json!({"devices":devices,"schedules":schedules,"occurrences":occurrences,"profiles":list::<Profile>(db,"profile")?,"audit":journal(db,auth,r,true,presence)?,"paused":get::<bool>(db,"config","paused")?.unwrap_or(false),"bind":get::<String>(db,"config","bind")?.unwrap_or_default()}),
         );
     }
     let rows = if r.op.starts_with("device.") {
@@ -284,6 +299,7 @@ pub(super) fn execute(
     r: &Request,
     now: Timestamp,
     touched: &mut Vec<String>,
+    presence: &HashMap<String, Presence>,
 ) -> Result<Value> {
     let paused = get::<bool>(db, "config", "paused")?.unwrap_or(false);
     if let Some(p) = &auth.profile {
@@ -296,7 +312,7 @@ pub(super) fn execute(
     if !auth.write {
         return match r.op.as_str() {
             "automation.whoami" => Ok(json!(auth.profile)),
-            "events.list" | "audit.list" => journal(db, auth, r, r.op == "audit.list"),
+            "events.list" | "audit.list" => journal(db, auth, r, r.op == "audit.list", presence),
             "status" => Ok(
                 json!({"online":true,"paused":paused,"cursor":db.query_row("SELECT coalesce(max(cursor),0) FROM events",[],|r|r.get::<_,u64>(0)).db()?}),
             ),
@@ -315,7 +331,7 @@ pub(super) fn execute(
                 audit(db, auth.name, r, &r.device, now, "ok")?;
                 Ok(json!({"pin":reveal(db,home,&i.slot)?}))
             }
-            _ => view(db, auth, r, now),
+            _ => view(db, auth, r, presence),
         };
     }
     require(r.reason.is_empty() || valid(&r.reason), INVALID)?;
@@ -515,8 +531,10 @@ pub(super) fn execute(
                     require(
                         i.state == Receipt::Displayed
                             && !i.slot.reminded
-                            && dev.online(now)
-                            && !dev.suspended,
+                            && !dev.suspended
+                            && presence
+                                .get(&dev.id)
+                                .is_some_and(|p| p.can_remind(Contact::now())),
                         NOT_PENDING,
                     )?;
                     i.slot.reminded = true;

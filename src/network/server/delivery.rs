@@ -16,12 +16,6 @@ pub(super) struct Device {
     pub skew: i64,
     pub cached_until: Option<Timestamp>,
 }
-impl Device {
-    pub fn online(&self, now: Timestamp) -> bool {
-        self.last_seen
-            .is_some_and(|t| now.as_second() - t.as_second() < 65)
-    }
-}
 pub(super) fn device(db: &Connection, id: &str) -> Result<Device> {
     get(db, "device", id)?.ok_or_else(|| DENIED.into())
 }
@@ -338,9 +332,8 @@ pub(super) fn deliver(
             }
             if changed {
                 dev.version += 1;
+                put(db, "device", d, &dev)?;
             }
-            dev.last_seen = Some(now);
-            put(db, "device", d, &dev)?;
             if dev.version == poll.after {
                 return Ok(Value::Null);
             }

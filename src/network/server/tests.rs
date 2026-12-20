@@ -21,7 +21,7 @@ fn test_server(home: &Path) -> Arc<Server> {
                 modes: vec![Ack::Normal, Ack::Pin, Ack::Server],
                 version: 1,
                 applied: 0,
-                last_seen: Some(now()),
+                last_seen: None,
                 suspended: false,
                 skew: 0,
                 cached_until: None,
@@ -37,16 +37,12 @@ fn meal(ack: &str) -> Value {
     json!({"op":"schedule.add","device":"a","title":"저녁 식사","message":"밥먹어","at":"18:00","days":[1,2,3,4,5,6,7],"tz":"Asia/Seoul","ack":ack,"requestId":"meal"})
 }
 fn sync(s: &Server, d: &str) -> Snapshot {
+    let mut db = s.db.lock().unwrap();
+    let arrived = Contact::now();
+    s.arrive(&db, d, "sync", arrived).unwrap();
     parse(
-        deliver(
-            &s.db.lock().unwrap(),
-            &s.home,
-            d,
-            "sync",
-            json!({"after":0}),
-            now(),
-        )
-        .unwrap(),
+        s.process(&mut db, d, "sync", json!({"after":0}), arrived, now())
+            .unwrap(),
     )
     .unwrap()
 }
@@ -57,6 +53,174 @@ fn receipt(s: &Server, slot: &Slot, kind: &str, token: Option<&str>) -> Result<V
 fn occurrence(op: &str, s: &Slot) -> Value {
     json!({"op":op,"id":s.id,"ifVersion":s.version,"device":s.device_id,"requestId":op.replace('.',"-")})
 }
+fn status(s: &Server, id: &str) -> Value {
+    s.command(None, json!({"op":"device.show","device":id}), now())
+        .unwrap()
+}
+
+#[test]
+fn presence_requires_both_clocks_in_the_half_open_window() {
+    let start = Contact {
+        tick: Instant::now(),
+        wall: now(),
+    };
+    let at = |ms: u64, wall_ms: i64| Contact {
+        tick: start.tick + Duration::from_millis(ms),
+        wall: Timestamp::from_millisecond(now().as_millisecond() + wall_ms).unwrap(),
+    };
+    assert!(start.recent(start));
+    assert!(start.recent(at(64_999, 64_999)));
+    assert!(!start.recent(at(65_000, 64_999)));
+    assert!(!start.recent(at(1, 65_000)));
+    assert!(!start.recent(at(1, -1)));
+    assert!(!at(1, 0).recent(start));
+    let p = Presence {
+        since: start.tick,
+        latest: at(64_000, 64_000),
+        synced: Some(start),
+    };
+    assert!(!p.can_remind(at(65_000, 65_000)));
+}
+
+#[test]
+fn history_and_outbound_reports_cannot_authorize_a_reminder() {
+    let dir = tempdir().unwrap();
+    let s = test_server(dir.path());
+    s.command(None, meal("normal"), now()).unwrap();
+    let slot = sync(&s, "a").slots.remove(0);
+    let history = status(&s, "a")["lastSeen"].clone();
+    assert!(history.is_string());
+    drop(s);
+    let s = Server::open(dir.path()).unwrap();
+    let before = status(&s, "a");
+    assert_eq!(before["online"], false);
+    assert_eq!(before["lastSeen"], history);
+    receipt(&s, &slot, "displayed", None).unwrap();
+    let remind = || s.command(None, occurrence("occurrence.remind", &slot), now());
+    assert_eq!(status(&s, "a")["online"], true);
+    assert_eq!(remind().unwrap_err(), NOT_PENDING);
+    assert!(s.incoming("a", "sync", json!({"after":"invalid"})).is_err());
+    assert_eq!(remind().unwrap_err(), NOT_PENDING);
+    sync(&s, "a");
+    remind().unwrap();
+    assert_eq!(sync(&s, "a").reminders, vec![slot.id]);
+}
+
+#[test]
+fn poll_is_visible_before_delivery_and_completion_does_not_refresh_it() {
+    let dir = tempdir().unwrap();
+    let s = test_server(dir.path());
+    let poll = {
+        let s = s.clone();
+        std::thread::spawn(move || s.incoming("a", "sync", json!({"after":1})))
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !s.waiters.lock().unwrap().contains_key("a") {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let during = status(&s, "a");
+    assert_eq!(during["online"], true);
+    assert!(s.presence.lock().unwrap()["a"].synced.is_none());
+    s.command(
+        None,
+        json!({"op":"device.rename","device":"a","name":"updated"}),
+        now(),
+    )
+    .unwrap();
+    poll.join().unwrap().unwrap();
+    let after = status(&s, "a");
+    assert_eq!(after["lastSeen"], during["lastSeen"]);
+    assert_eq!(
+        json!(device(&s.db.lock().unwrap(), "a").unwrap().last_seen),
+        during["lastSeen"]
+    );
+}
+
+#[test]
+fn late_poll_cannot_supersede_newer_sync_or_cross_suspension() {
+    let dir = tempdir().unwrap();
+    let s = test_server(dir.path());
+    let old = Contact {
+        tick: Instant::now(),
+        wall: now(),
+    };
+    let newer = Contact {
+        tick: old.tick + Duration::from_secs(1),
+        wall: time("2026-12-15T08:59:01Z"),
+    };
+    let finish = |arrival| {
+        s.process(
+            &mut s.db.lock().unwrap(),
+            "a",
+            "sync",
+            json!({"after":1}),
+            arrival,
+            now(),
+        )
+        .unwrap()
+    };
+    for arrival in [old, newer, old] {
+        s.arrive(&s.db.lock().unwrap(), "a", "sync", arrival)
+            .unwrap();
+    }
+    assert!(finish(newer).is_null());
+    assert!(finish(old).is_null());
+    assert_eq!(status(&s, "a")["lastSeen"], json!(newer.wall));
+    assert_eq!(
+        s.presence.lock().unwrap()["a"].synced.unwrap().tick,
+        newer.tick
+    );
+    assert_eq!(
+        device(&s.db.lock().unwrap(), "a").unwrap().last_seen,
+        Some(newer.wall)
+    );
+    s.command(None, json!({"op":"device.suspend","device":"a"}), now())
+        .unwrap();
+    s.incoming("a", "sync", json!({"after":0})).unwrap();
+    assert_eq!(status(&s, "a")["online"], false);
+    s.command(None, json!({"op":"device.resume","device":"a"}), now())
+        .unwrap();
+    assert_eq!(status(&s, "a")["online"], false);
+    let next = Contact {
+        tick: newer.tick + Duration::from_secs(1),
+        wall: time("2026-12-15T08:59:02Z"),
+    };
+    s.arrive(&s.db.lock().unwrap(), "a", "events", next)
+        .unwrap();
+    finish(old);
+    assert!(s.presence.lock().unwrap()["a"].synced.is_none());
+    drop(s);
+    let reopened = Server::open(dir.path()).unwrap();
+    let device = status(&reopened, "a");
+    assert_eq!(device["online"], false);
+    assert_eq!(device["lastSeen"], json!(next.wall));
+}
+
+#[test]
+fn revoked_and_unknown_devices_leave_no_presence() {
+    let dir = tempdir().unwrap();
+    let s = Server::open(dir.path()).unwrap();
+    s.operator(json!({"op":"bind","name":"127.0.0.1:0"}))
+        .unwrap();
+    let invite = s.operator(json!({"op":"invite"})).unwrap();
+    let id = link::Peer::enroll(
+        &dir.path().join("peer"),
+        invite["invite"].as_str().unwrap(),
+        "A",
+        &["normal".into()],
+        "Asia/Seoul",
+    )
+    .unwrap();
+    s.operator(json!({"op":"approve","id":id})).unwrap();
+    s.incoming(&id, "sync", json!({"after":0})).unwrap();
+    assert_eq!(status(&s, &id)["online"], true);
+    s.operator(json!({"op":"revoke","id":id})).unwrap();
+    assert!(s.presence.lock().unwrap().is_empty());
+    assert!(s.incoming(&id, "events", json!({})).is_err());
+    assert!(s.presence.lock().unwrap().is_empty());
+}
+
 #[test]
 fn device_waiters_receive_only_committed_changes_including_multi_target_writes() {
     use std::{sync::mpsc, thread};
@@ -540,6 +704,9 @@ fn pin_is_private_rate_limited_and_bound_to_one_device_and_day() {
     assert!(receipt(&s, first, "user_confirmed", None).is_err());
     let body = json!({"id":first.id,"version":first.version,"pin":code});
     assert!(s.incoming("b", "pin", body.clone()).is_err());
+    assert_eq!(status(&s, "b")["online"], true);
+    assert!(s.presence.lock().unwrap()["b"].synced.is_none());
+    assert!(status(&s, "b")["lastSeen"].is_string());
     for _ in 0..5 {
         let mut wrong = body.clone();
         wrong["pin"] = json!(pin(second));

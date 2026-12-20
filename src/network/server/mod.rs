@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{Arc, Condvar, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 mod commands;
 mod delivery;
@@ -34,11 +34,49 @@ fn purge_revoked(db: &Connection) -> Result<()> {
     .db()
 }
 
+#[derive(Clone, Copy)]
+struct Contact {
+    tick: Instant,
+    wall: Timestamp,
+}
+
+impl Contact {
+    fn now() -> Self {
+        Self {
+            tick: Instant::now(),
+            wall: Timestamp::now(),
+        }
+    }
+
+    fn recent(self, now: Self) -> bool {
+        const TTL: Duration = Duration::from_secs(65);
+        now.tick
+            .checked_duration_since(self.tick)
+            .is_some_and(|age| age < TTL)
+            && (0..TTL.as_nanos() as i128)
+                .contains(&(now.wall.as_nanosecond() - self.wall.as_nanosecond()))
+    }
+}
+
+struct Presence {
+    since: Instant,
+    latest: Contact,
+    synced: Option<Contact>,
+}
+
+impl Presence {
+    fn can_remind(&self, now: Contact) -> bool {
+        self.latest.recent(now) && self.synced.is_some_and(|sync| sync.recent(now))
+    }
+}
+
 pub struct Server {
     home: PathBuf,
     db: Mutex<Connection>,
     host: Mutex<Option<link::Host>>,
     waiters: Mutex<HashMap<String, Arc<Condvar>>>,
+    // Always under the DB lock, never held across a poll wait.
+    presence: Mutex<HashMap<String, Presence>>,
     _lock: std::fs::File,
 }
 impl Server {
@@ -69,6 +107,7 @@ impl Server {
             db: Mutex::new(db),
             host: Mutex::new(None),
             waiters: Mutex::new(HashMap::new()),
+            presence: Mutex::new(HashMap::new()),
             _lock: lock,
         }))
     }
@@ -109,45 +148,96 @@ impl Server {
         Ok(())
     }
 
+    fn arrive(&self, db: &Connection, d: &str, op: &str, arrived: Contact) -> Result<u64> {
+        let mut dev = device(db, d)?;
+        require(matches!(op, "sync" | "events" | "pin"), DENIED)?;
+        if dev.suspended {
+            return Ok(dev.version);
+        }
+        let mut presence = self.presence.lock().db()?;
+        let previous = presence.get_mut(d);
+        if previous
+            .as_ref()
+            .is_some_and(|p| arrived.tick < p.latest.tick)
+        {
+            return Ok(dev.version);
+        }
+        // History survives restarts, but it never grants online status.
+        dev.last_seen = Some(arrived.wall);
+        put(db, "device", d, &dev)?;
+        if let Some(p) = previous {
+            p.latest = arrived;
+        } else {
+            presence.insert(
+                dev.id,
+                Presence {
+                    since: arrived.tick,
+                    latest: arrived,
+                    synced: None,
+                },
+            );
+        }
+        Ok(dev.version)
+    }
+
     fn incoming(&self, d: &str, op: &str, payload: Value) -> Result<Value> {
+        let arrived = Contact::now();
         let mut db = self.db.lock().db()?;
+        let version = self.arrive(&db, d, op, arrived)?;
         if op == "sync"
             && let Some(after) = payload["after"].as_u64()
+            && after == version
         {
-            let dev = device(&db, d)?;
-            if after == dev.version {
-                let waiter = self
-                    .waiters
-                    .lock()
-                    .db()?
-                    .entry(d.to_owned())
-                    .or_default()
-                    .clone();
-                (db, _) = waiter
-                    .wait_timeout_while(db, Duration::from_secs(25), |db| {
-                        device(db, d).is_ok_and(|v| v.version == after)
-                    })
-                    .db()?;
-                if Arc::strong_count(&waiter) == 2 {
-                    self.waiters.lock().db()?.remove(d);
-                }
+            let waiter = self
+                .waiters
+                .lock()
+                .db()?
+                .entry(d.to_owned())
+                .or_default()
+                .clone();
+            (db, _) = waiter
+                .wait_timeout_while(db, Duration::from_secs(25), |db| {
+                    device(db, d).is_ok_and(|v| v.version == after)
+                })
+                .db()?;
+            if Arc::strong_count(&waiter) == 2 {
+                self.waiters.lock().db()?.remove(d);
             }
         }
+        self.process(&mut db, d, op, payload, arrived, Timestamp::now())
+    }
+
+    fn process(
+        &self,
+        db: &mut Connection,
+        d: &str,
+        op: &str,
+        payload: Value,
+        arrived: Contact,
+        now: Timestamp,
+    ) -> Result<Value> {
         let tx = db.transaction().db()?;
-        let now = Timestamp::now();
         let out = match deliver(&tx, &self.home, d, op, payload, now) {
             Ok(out) => out,
             Err(code) if op == "events" && terminal_report_error(&code) => {
                 tx.rollback().db()?;
-                if get::<Device>(&db, "device", d)?.is_some() {
+                if get::<Device>(db, "device", d)?.is_some() {
                     // Never retain the rejected payload, decision token or PIN.
-                    put(&db, "last_rejection", d, &json!({"at":now,"code":code}))?;
+                    put(db, "last_rejection", d, &json!({"at":now,"code":code}))?;
                 }
                 return Err(code);
             }
             Err(code) => return Err(code),
         };
         tx.commit().db()?;
+        // A poll may finish after a newer sync, suspension or revocation.
+        if op == "sync"
+            && let Some(p) = self.presence.lock().db()?.get_mut(d)
+            && arrived.tick >= p.since
+            && p.synced.is_none_or(|prev| arrived.tick >= prev.tick)
+        {
+            p.synced = Some(arrived);
+        }
         if op != "sync" || !out.is_null() {
             self.signal(d)?;
         }
@@ -212,6 +302,7 @@ impl Server {
                         remove(&tx, "device", key)?;
                         purge_revoked(&tx)?;
                         host.revoke(key)?;
+                        self.presence.lock().db()?.remove(key);
                     }
                 }
                 audit(&tx, "operator", &parse(body.clone())?, key, now, "ok")?;
@@ -272,11 +363,15 @@ impl Server {
         let tx = db.transaction().db()?;
         let mut touched = Vec::new();
         let auth = commands::Access::load(&tx, actor, &req, now)?;
-        let result = commands::execute(&tx, &self.home, &auth, &req, now, &mut touched);
+        let mut presence = self.presence.lock().db()?;
+        let result = commands::execute(&tx, &self.home, &auth, &req, now, &mut touched, &presence);
         match result {
             Ok(data) if !req.dry_run => {
                 tx.commit().db()?;
                 for id in touched {
+                    if req.op == "device.suspend" {
+                        presence.remove(&id);
+                    }
                     self.signal(&id)?;
                 }
                 Ok(data)
