@@ -264,14 +264,10 @@ pub(super) struct Reply {
 
 impl Reply {
     fn report_result(&self) -> Result<Option<String>, String> {
-        use crate::network::{DENIED, INVALID, NOT_PENDING, STALE};
         match self.json() {
             Ok(v) if v["ok"] == true => Ok(None),
             Ok(_) => Err("INVALID_RESPONSE".into()),
-            Err(code)
-                if self.status == 422
-                    && matches!(code.as_str(), STALE | NOT_PENDING | INVALID | DENIED) =>
-            {
+            Err(code) if self.status == 422 && crate::network::terminal_report_error(&code) => {
                 Ok(Some(code))
             }
             Err(e) => Err(e),

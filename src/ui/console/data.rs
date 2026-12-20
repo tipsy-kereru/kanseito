@@ -103,6 +103,14 @@ pub struct Device {
     pub skew: Option<i64>,
     #[serde(default)]
     pub cached_until: Option<String>,
+    #[serde(default)]
+    pub last_rejection: Option<Rejection>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Rejection {
+    pub at: String,
+    pub code: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,6 +265,8 @@ pub struct Occurrence {
     pub by: Option<String>,
     #[serde(default, deserialize_with = "nd")]
     pub reminded: bool,
+    #[serde(default)]
+    pub applied: bool,
 }
 
 impl Occurrence {

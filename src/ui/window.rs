@@ -3681,7 +3681,7 @@ fn refresh_tray_from_store(store: &Store, tray: &SharedTray) {
 pub fn run(
     ctx: Ctx,
     mut show_rx: Receiver<()>,
-    mut notice_rx: UnboundedReceiver<Notice>,
+    notice_rx: UnboundedReceiver<Notice>,
     auto_toast: bool,
     hidden: bool,
     rt: Runtime,
@@ -3884,7 +3884,9 @@ pub fn run(
         })
         .detach();
         cx.spawn(async move |cx| {
-            while let Some(n) = notice_rx.next().await {
+            // Coalesce tray/settings reads, never the occurrences themselves.
+            let mut batches = notice_rx.ready_chunks(32);
+            while let Some(batch) = batches.next().await {
                 cx.update(|cx| {
                     // 창이 숨어 있는 동안 실패 정지·발화가 발생해도 메인 창을 띄우거나 UI notify 없이 트레이 상태만 갱신.
                     refresh_tray_from_store(&notice_ctx.store, &tray_for_notice);
@@ -3895,40 +3897,43 @@ pub fn run(
                     } else {
                         notice_settings.borrow().clone()
                     };
-                    let dispatch = resolve_notify_dispatch(&n, &cfg);
-                    if dispatch.red && alerts.borrow().active.iter().any(|a| a.id == n.timer_id) {
-                        return;
-                    }
-                    if let Some((cue, sound_on)) = dispatch.sound_event
-                        && dispatch.loop_sound().is_none()
-                    {
-                        sound::handle_event_at(cue, sound_on, dispatch.volume);
-                    }
-                    if dispatch.os_toast {
-                        let title = n.title.clone();
-                        let body = tr::notice_body(&n).to_owned();
-                        let delivery = cx.background_spawn(async move { toast(&title, &body) });
-                        cx.spawn(async move |_| {
-                            if let Err(e) = delivery.await {
-                                eprintln!("{}", tr::toast_error(e));
-                            }
-                        })
-                        .detach();
-                    }
-                    if dispatch.banner {
-                        open_banner(&notice_ctx, n.clone(), &banner_slots, cx);
-                    }
-                    if dispatch.edge_glow {
-                        open_edge_glow(
-                            &edge_glow_slot,
-                            n.message()
-                                .filter(|_| !dispatch.banner && !dispatch.app_popup)
-                                .map(str::to_owned),
-                            cx,
-                        );
-                    }
-                    if dispatch.app_popup {
-                        open_popup(&notice_ctx, n, dispatch, &alerts, cx);
+                    for n in batch {
+                        let dispatch = resolve_notify_dispatch(&n, &cfg);
+                        if dispatch.red && alerts.borrow().active.iter().any(|a| a.id == n.timer_id)
+                        {
+                            continue;
+                        }
+                        if let Some((cue, sound_on)) = dispatch.sound_event
+                            && dispatch.loop_sound().is_none()
+                        {
+                            sound::handle_event_at(cue, sound_on, dispatch.volume);
+                        }
+                        if dispatch.os_toast {
+                            let title = n.title.clone();
+                            let body = tr::notice_body(&n).to_owned();
+                            let delivery = cx.background_spawn(async move { toast(&title, &body) });
+                            cx.spawn(async move |_| {
+                                if let Err(e) = delivery.await {
+                                    eprintln!("{}", tr::toast_error(e));
+                                }
+                            })
+                            .detach();
+                        }
+                        if dispatch.banner {
+                            open_banner(&notice_ctx, n.clone(), &banner_slots, cx);
+                        }
+                        if dispatch.edge_glow {
+                            open_edge_glow(
+                                &edge_glow_slot,
+                                n.message()
+                                    .filter(|_| !dispatch.banner && !dispatch.app_popup)
+                                    .map(str::to_owned),
+                                cx,
+                            );
+                        }
+                        if dispatch.app_popup {
+                            open_popup(&notice_ctx, n, dispatch, &alerts, cx);
+                        }
                     }
                 });
             }

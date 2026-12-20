@@ -58,6 +58,115 @@ fn occurrence(op: &str, s: &Slot) -> Value {
     json!({"op":op,"id":s.id,"ifVersion":s.version,"device":s.device_id,"requestId":op.replace('.',"-")})
 }
 #[test]
+fn device_waiters_receive_only_committed_changes_including_multi_target_writes() {
+    use std::{sync::mpsc, thread};
+    let dir = tempdir().unwrap();
+    let s = test_server(dir.path());
+    let (ready, registered) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    // Wait directly on the device signals: a broadcast hidden by a version recheck must also fail.
+    for id in ["a", "b"] {
+        let (s, tx, ready) = (s.clone(), tx.clone(), ready.clone());
+        thread::spawn(move || {
+            let db = s.db.lock().unwrap();
+            let waiter = Arc::new(Condvar::new());
+            s.waiters.lock().unwrap().insert(id.into(), waiter.clone());
+            ready.send(()).unwrap();
+            let (db, timeout) = waiter.wait_timeout(db, Duration::from_secs(5)).unwrap();
+            assert!(!timeout.timed_out());
+            tx.send((id, device(&db, id).unwrap().version)).unwrap();
+        });
+    }
+    for _ in 0..2 {
+        registered.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+    let mut preview = meal("normal");
+    preview["device"] = json!("b");
+    preview["dryRun"] = json!(true);
+    s.command(None, preview, now()).unwrap();
+    s.command(None, meal("normal"), now()).unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), ("a", 2));
+    s.command(
+        None,
+        json!({"op":"notify.send", "devices":["a","b"], "title":"call"}),
+        now(),
+    )
+    .unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), ("b", 2));
+    assert_eq!(device(&s.db.lock().unwrap(), "a").unwrap().version, 3);
+}
+
+#[test]
+fn console_tracks_each_revision_and_only_the_rejecting_device() {
+    let dir = tempdir().unwrap();
+    let s = test_server(dir.path());
+    s.command(None, meal("normal"), now()).unwrap();
+    let snapshot = sync(&s, "a");
+    let slot = &snapshot.slots[0];
+    let row = |s: &Server| {
+        let view = s.command(None, json!({"op":"console"}), now()).unwrap();
+        view["occurrences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == slot.id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(row(&s)["applied"], false);
+    s.incoming("a", "events", json!({"eventId":"applied-1","kind":"applied","id":"a","version":snapshot.cursor,"at":now()})).unwrap();
+    s.command(
+        None,
+        json!({"op":"notify.send","device":"a","title":"other"}),
+        now(),
+    )
+    .unwrap();
+    assert_eq!(row(&s)["applied"], true);
+    let mut move_one = occurrence("occurrence.reschedule", slot);
+    move_one["when"] = json!("2026-12-15T09:20:00Z");
+    s.command(None, move_one, now()).unwrap();
+    assert_eq!(row(&s)["applied"], false);
+    let revised = sync(&s, "a")
+        .slots
+        .into_iter()
+        .find(|v| v.id == slot.id)
+        .unwrap();
+    receipt(&s, &revised, "displayed", None).unwrap();
+    assert_eq!(row(&s)["applied"], true);
+    assert_eq!(row(&s)["state"], "displayed");
+    receipt(&s, &revised, "user_confirmed", None).unwrap();
+    assert_eq!(row(&s)["state"], "closed");
+    let bad = json!({"eventId":"late","id":"a","kind":"applied","version":9999,"at":now(),"decision":"private-token"});
+    assert_eq!(s.incoming("a", "events", bad), Err(STALE.into()));
+    drop(s);
+    let s = Server::open(dir.path()).unwrap();
+    let view = s.operator(json!({"op":"console"})).unwrap();
+    let devices = view["devices"].as_array().unwrap();
+    let a = devices.iter().find(|d| d["id"] == "a").unwrap();
+    assert_eq!(a["lastRejection"]["code"], STALE);
+    assert!(
+        a["lastRejection"]["at"]
+            .as_str()
+            .unwrap()
+            .parse::<Timestamp>()
+            .is_ok()
+    );
+    assert!(
+        devices
+            .iter()
+            .find(|d| d["id"] == "b")
+            .unwrap()
+            .get("lastRejection")
+            .is_none()
+    );
+    assert!(!view.to_string().contains("private-token"));
+    let bot = s
+        .command(Some("dinner"), json!({"op":"device.list"}), now())
+        .unwrap();
+    assert!(bot[0].get("lastRejection").is_none());
+}
+
+#[test]
 fn bot_meal_is_scoped_retry_safe_and_single_occurrence_only() {
     let home = tempdir().unwrap();
     let s = test_server(home.path());

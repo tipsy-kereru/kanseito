@@ -11,7 +11,7 @@ use kanseito::local_pin::{
 };
 use kanseito::runner::{due, fire};
 use kanseito::schedule::Schedule;
-use kanseito::scheduler::{Notify, tick};
+use kanseito::scheduler::{Notify, Scheduler};
 use kanseito::settings::NotifyOverride;
 use kanseito::store::{CommandSpec, Store};
 use tempfile::TempDir;
@@ -165,7 +165,7 @@ fn due_opens_pin_occurrence_without_notice_and_only_the_right_pin_closes_it() {
     let sink = seen.clone();
     let notify: Notify = Arc::new(move |n| sink.lock().unwrap().push(n));
     let first = zoned(rows[0], &now);
-    assert!(tick(&s, &at(&first, 1), &notify).is_empty());
+    Scheduler::new(s.clone(), notify).tick(&at(&first, 1));
     assert!(seen.lock().unwrap().is_empty());
 
     let list = local_pin::pending(&s, Timestamp::now()).unwrap();

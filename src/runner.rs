@@ -89,6 +89,17 @@ pub fn recover_all(store: &Store) -> Result<Vec<String>> {
 /// 로컬 PIN 타이머는 돌려주지 않는다: 같은 락 안에서 그 회차를 미확인으로 열고(`local_pin::fire_due`)
 /// 앱이 `local_pin::pending`으로 확인창을 띄운다. PIN이 없는 회차는 울리지 않고 소비만 한다.
 pub fn due(store: &Store, now: &Zoned) -> Result<Vec<String>> {
+    collect_due(store, now, usize::MAX, "", |id, _| id.to_owned())
+}
+
+/// 한 번에 수용 가능한 명령만 소비한다. 나머지 회차와 retry_at은 다음 박자까지 저장소에 남는다.
+pub(crate) fn collect_due<T>(
+    store: &Store,
+    now: &Zoned,
+    mut capacity: usize,
+    after: &str,
+    mut take: impl FnMut(&str, &Timer) -> T,
+) -> Result<Vec<T>> {
     let ts = now.timestamp();
     let l = store.lock()?;
     let mut timers = l.load(ts)?;
@@ -96,27 +107,40 @@ pub fn due(store: &Store, now: &Zoned) -> Result<Vec<String>> {
     let mut pinned = Vec::new();
     let mut consumed = false;
     let mut ids = Vec::new();
-    for (id, t) in timers.iter_mut() {
-        // Pending·Paused는 회차를 소비하지도 돌려주지도 않는다(F13). 승인·재개 때 `schedule::rearm`.
-        if matches!(t.state.phase, Phase::Pending | Phase::Paused(_)) {
-            continue;
-        }
-        let mut fire = false;
-        if matches!(t.state.phase, Phase::Retrying(_)) && t.retry_at.is_none_or(|r| r <= ts) {
-            t.apply(&Event::RetryDue, ts);
-            fire = true;
-        }
-        if let Some(slot) = next_due(t, now).filter(|s| *s <= ts) {
-            t.last_due = Some(slot);
-            if book.guards(id) {
+    // 짧은 반복 작업이 항상 앞자리를 차지하지 않도록 마지막 배정 다음부터 순환한다.
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    for bounds in [(Excluded(after), Unbounded), (Unbounded, Included(after))] {
+        for (id, t) in timers.range_mut::<str, _>(bounds) {
+            if matches!(t.state.phase, Phase::Pending | Phase::Paused(_)) {
+                continue;
+            }
+            let retry =
+                matches!(t.state.phase, Phase::Retrying(_)) && t.retry_at.is_none_or(|r| r <= ts);
+            let slot = next_due(t, now).filter(|s| *s <= ts);
+            if !retry && slot.is_none() {
+                continue;
+            }
+            if let Some(slot) = slot
+                && book.guards(id)
+            {
+                t.last_due = Some(slot);
                 consumed = true;
                 pinned.extend(local_pin::fire_due(&mut book, id, t, slot, ts));
                 continue;
             }
-            fire = true;
-        }
-        if fire {
-            ids.push(id.clone());
+            if retry || fire_record(&t.state).is_none() {
+                if capacity == 0 {
+                    continue;
+                }
+                capacity -= 1;
+            }
+            if retry {
+                t.apply(&Event::RetryDue, ts);
+            }
+            if slot.is_some() {
+                t.last_due = slot;
+            }
+            ids.push(take(id, t));
         }
     }
     // 장부(열린 회차)를 먼저 저장한다: 타이머만 저장되고 끊기면 회차가 조용히 사라진다.
@@ -135,6 +159,40 @@ pub fn due(store: &Store, now: &Zoned) -> Result<Vec<String>> {
 /// `kanseito fire <id>`(결정 8). 명령이 있으면 끝날 때까지(최대 타임아웃) 기다린다.
 /// 로컬 PIN 타이머는 거부한다(창 없이 회차를 소비하지 않게, 계획 §6).
 pub fn fire(store: &Store, id: &str) -> Result<FireResult> {
+    fire_inner(store, id, None)
+}
+
+pub(crate) struct Scheduled {
+    pub id: String,
+    created: Timestamp,
+    slot: Option<Timestamp>,
+    approved: Option<Timestamp>,
+    command: Option<crate::model::Hash>,
+    record: Option<Outcome>,
+}
+
+impl Scheduled {
+    pub fn new(id: &str, timer: &Timer) -> Self {
+        Self {
+            id: id.into(),
+            created: timer.created_at,
+            slot: timer.last_due,
+            approved: timer.approved_at,
+            command: timer.state.command.clone(),
+            record: fire_record(&timer.state),
+        }
+    }
+
+    pub fn needs_worker(&self) -> bool {
+        self.record.is_none()
+    }
+
+    pub fn fire(&self, store: &Store) -> Result<FireResult> {
+        fire_inner(store, &self.id, Some(self))
+    }
+}
+
+fn fire_inner(store: &Store, id: &str, scheduled: Option<&Scheduled>) -> Result<FireResult> {
     let now = Timestamp::now();
     let l = store.lock()?;
     if local_pin::guarded_in(&l, id)? {
@@ -144,6 +202,24 @@ pub fn fire(store: &Store, id: &str) -> Result<FireResult> {
     let t = timers
         .get_mut(id)
         .ok_or_else(|| format!("타이머 없음: {id}"))?;
+    if let Some(job) = scheduled {
+        // 락을 놓은 사이 재사용·수정·재승인된 타이머에 이전 회차를 실행하지 않는다.
+        if (job.created, job.slot, job.approved) != (t.created_at, t.last_due, t.approved_at)
+            || job.command != t.state.command
+            || matches!(t.state.phase, Phase::Pending | Phase::Paused(_))
+        {
+            return Ok(FireResult::NoOp(t.state.phase));
+        }
+        // 만료 시 이미 실행 중이거나 재시도 대기였다면, 그 뒤 종료됐어도 뒤늦게 실행하지 않는다.
+        if let Some(outcome @ (Outcome::SkippedOverlap | Outcome::SkippedRetrying)) = job.record
+            && fire_record(&t.state) != job.record
+        {
+            let mut e = HistoryEntry::new(id, Kind::Fire, now);
+            e.outcome = Some(outcome);
+            l.append(&e)?;
+            return Ok(FireResult::NoOp(t.state.phase));
+        }
+    }
     let recovered = recover_one(&l, id, t, now)?;
 
     let run_lock = try_run_lock(store, id)?;
@@ -355,5 +431,62 @@ fn run_command(spec: &CommandSpec, default_cwd: &Path) -> RunOutput {
         stderr: text(&err),
         elapsed,
         note,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schedule::Schedule;
+    use jiff::SignedDuration;
+
+    #[test]
+    fn busy_scheduler_preserves_one_shots_and_revalidates_dispatched_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let now = Zoned::now();
+        let spec = CommandSpec {
+            command: "exit 0".into(),
+            cwd: None,
+            timeout_secs: 5,
+        };
+        let id = store
+            .add(
+                "job",
+                Schedule::Countdown { secs: 5 },
+                Some(spec.clone()),
+                now.timestamp(),
+            )
+            .unwrap();
+        store.approve(&id, &spec.hash(), &now).unwrap();
+        let at = now.checked_add(SignedDuration::from_secs(6)).unwrap();
+        assert!(
+            collect_due(&store, &at, 0, "", Scheduled::new)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.get(&id, at.timestamp()).unwrap().unwrap().last_due,
+            None
+        );
+        let job = collect_due(&store, &at, 1, "", Scheduled::new)
+            .unwrap()
+            .pop()
+            .unwrap();
+        store.pause(&id, at.timestamp()).unwrap();
+        assert!(matches!(
+            job.fire(&store).unwrap(),
+            FireResult::NoOp(Phase::Paused(_))
+        ));
+        let replacement = CommandSpec {
+            command: "exit 1".into(),
+            ..spec
+        };
+        store
+            .set_command(&id, replacement.clone(), at.timestamp())
+            .unwrap();
+        store.approve(&id, &replacement.hash(), &at).unwrap();
+        assert!(matches!(job.fire(&store).unwrap(), FireResult::NoOp(_)));
+        assert!(!store.history().unwrap().iter().any(|e| e.kind == Kind::Run));
     }
 }

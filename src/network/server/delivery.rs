@@ -38,6 +38,9 @@ pub(super) struct Item {
     pub by: String,
     pub decision: Option<String>,
     pub displayed: Option<Timestamp>,
+    // First device snapshot containing this exact occurrence revision, not the current device version.
+    #[serde(default, rename = "sentIn", skip_serializing_if = "Option::is_none")]
+    pub sent_in: Option<u64>,
 }
 impl Item {
     pub fn new(slot: Slot) -> Self {
@@ -47,6 +50,7 @@ impl Item {
             by: String::new(),
             decision: None,
             displayed: None,
+            sent_in: None,
         }
     }
     pub fn transition(&mut self, action: Action, same: bool, delegated: bool) -> Result<()> {
@@ -347,8 +351,8 @@ pub(super) fn deliver(
                 decisions: vec![],
                 reminders: vec![],
             };
-            for i in items(db, d)? {
-                let s = i.slot;
+            for mut i in items(db, d)? {
+                let s = &i.slot;
                 match i.state {
                     Receipt::Queued
                         if s.at > now
@@ -357,26 +361,30 @@ pub(super) fn deliver(
                         let k = format!("{d}:{}:{}", s.id, s.version);
                         db.execute(
                             "INSERT OR IGNORE INTO kv VALUES('issued',?,?)",
-                            params![k, serde_json::to_string(&s).db()?],
+                            params![k, serde_json::to_string(s).db()?],
                         )
                         .db()?;
-                        packet.slots.push(s);
+                        if i.sent_in.is_none() {
+                            i.sent_in = Some(dev.version);
+                            save_slot(db, &i)?;
+                        }
+                        packet.slots.push(i.slot);
                     }
                     Receipt::Queued
                         if get::<Slot>(db, "issued", &format!("{d}:{}:{}", s.id, s.version))?
                             .is_none() =>
                     {
-                        let mut missed = Item::new(s);
+                        let mut missed = Item::new(i.slot);
                         missed.state = Receipt::Missed;
                         save_slot(db, &missed)?;
                         event(db, "occurrence.undelivered", &missed, now)?;
                     }
                     Receipt::Decided => packet.decisions.push(Decision {
-                        id: s.id,
-                        version: s.version,
+                        id: i.slot.id,
+                        version: i.slot.version,
                         token: i.decision.ok_or(STORAGE)?,
                     }),
-                    Receipt::Displayed if s.reminded => packet.reminders.push(s.id),
+                    Receipt::Displayed if s.reminded => packet.reminders.push(i.slot.id),
                     _ => {}
                 }
             }

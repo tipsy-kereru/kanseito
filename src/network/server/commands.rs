@@ -27,6 +27,7 @@ impl Access<'_> {
     fn redact(&self, mut v: Value) -> Value {
         if let Some(o) = v.as_object_mut() {
             o.remove("decision");
+            o.remove("sentIn");
             if !self.right("content.read") {
                 o.remove("title");
                 o.remove("message");
@@ -111,6 +112,9 @@ fn view(db: &Connection, auth: &Access, r: &Request, now: Timestamp) -> Result<V
         }
         let mut v = json!(d);
         v["online"] = json!(d.online(now));
+        if console && let Some(rejection) = get::<Value>(db, "last_rejection", &d.id)? {
+            v["lastRejection"] = rejection;
+        }
         devices.push(v);
         if console || r.op.starts_with("occurrence.") {
             let mut rows = items(db, &d.id)?;
@@ -124,7 +128,21 @@ fn view(db: &Connection, auth: &Access, r: &Request, now: Timestamp) -> Result<V
                 if (auth.profile.is_none() || allowed.contains(&i.slot.assignment_id))
                     && auth.mode(i.slot.ack)
                 {
-                    occurrences.push(auth.redact(json!(i)));
+                    let mut row = auth.redact(json!(i));
+                    if console {
+                        row["applied"] = json!(
+                            i.sent_in.is_some_and(|version| version <= d.applied)
+                                || matches!(
+                                    i.state,
+                                    Receipt::Displayed
+                                        | Receipt::Decided
+                                        | Receipt::Closed
+                                        | Receipt::Failed
+                                )
+                                || (i.state == Receipt::Skipped && i.by == "device")
+                        );
+                    }
+                    occurrences.push(row);
                 }
             }
         }
@@ -169,7 +187,12 @@ struct Retry {
     response: Value,
 }
 // Once issued, an offline client may already have acted on an assignment. Never retract a decision.
-pub(super) fn stop_unissued(db: &Connection, actor: Option<&str>, now: Timestamp) -> Result<()> {
+pub(super) fn stop_unissued(
+    db: &Connection,
+    actor: Option<&str>,
+    now: Timestamp,
+    touched: &mut Vec<String>,
+) -> Result<()> {
     for mut a in list::<Assignment>(db, "assignment")? {
         if actor.is_some_and(|name| name != a.owner) || a.paused || a.owner == "operator" {
             continue;
@@ -193,6 +216,9 @@ pub(super) fn stop_unissued(db: &Connection, actor: Option<&str>, now: Timestamp
         )?;
         if get::<Device>(db, "device", &a.device_id)?.is_some() {
             bump(db, &a.device_id)?;
+            if !touched.contains(&a.device_id) {
+                touched.push(a.device_id);
+            }
         }
     }
     Ok(())
@@ -204,6 +230,7 @@ pub(super) fn execute(
     actor: Option<&str>,
     r: &Request,
     now: Timestamp,
+    touched: &mut Vec<String>,
 ) -> Result<Value> {
     let (right, write) = r.policy()?;
     let paused = get::<bool>(db, "config", "paused")?.unwrap_or(false);
@@ -267,13 +294,12 @@ pub(super) fn execute(
         let n:u32=db.query_row("SELECT count(*) FROM audit WHERE actor=? AND t>? AND json_extract(v,'$.result')='ok'",params![auth.name,now.as_second()-3600],|r|r.get(0)).db()?;
         require(n < p.limit, RATE)?;
     }
-    let mut touched = vec![];
     let mut owner = auth.name.to_owned();
     let mut mode = None;
     let response = match r.op.as_str() {
         "automation.pause" | "automation.resume" => {
             if r.op == "automation.pause" {
-                stop_unissued(db, None, now)?;
+                stop_unissued(db, None, now, touched)?;
             }
             put(db, "config", "paused", &(r.op == "automation.pause"))?;
             json!({"ok":true})
@@ -458,6 +484,7 @@ pub(super) fn execute(
                         i.slot.at = target;
                     }
                     i.slot.version += 1;
+                    i.sent_in = None;
                 }
                 "reissue" => {
                     require(
@@ -487,7 +514,7 @@ pub(super) fn execute(
         }
     };
     if !r.dry_run {
-        for d in &touched {
+        for d in touched.iter() {
             audit(db, auth.name, r, d, now, "ok")?;
         }
         if touched.is_empty() {
@@ -500,7 +527,7 @@ pub(super) fn execute(
                 &k,
                 &Retry {
                     hash,
-                    devices: touched,
+                    devices: touched.clone(),
                     owner,
                     mode,
                     response: response.clone(),

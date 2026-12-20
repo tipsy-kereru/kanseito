@@ -1355,6 +1355,11 @@ impl ConsoleView {
                         .children(
                             dv.pending_apply()
                                 .then(|| txt(tr::delivering(), Ty::Micro, t.amber)),
+                        )
+                        .children(
+                            dv.last_rejection
+                                .as_ref()
+                                .map(|_| txt(tr::report_rejected(), Ty::Micro, t.danger)),
                         ),
                 )
                 .child(link_badge(dv, &t));
@@ -1546,6 +1551,13 @@ impl ConsoleView {
         if dv.pending_apply() {
             warns.push(note(tr::apply_pending(dv.applied, dv.version), t.amber, &t));
         }
+        if let Some(rejection) = &dv.last_rejection {
+            warns.push(note(
+                tr::last_rejection(local_hms(Some(&rejection.at)), &rejection.code),
+                t.danger,
+                &t,
+            ));
+        }
         if let Some(s) = dv.skew_warn() {
             warns.push(note(tr::skew_detail(s), t.amber, &t));
         }
@@ -1656,7 +1668,7 @@ impl ConsoleView {
             tr::Shade::Bad => t.danger,
             tr::Shade::Quiet => t.soft,
         };
-        let applied = !dv.pending_apply();
+        let applied = o.applied;
         let shown = matches!(
             st,
             d::State::Displayed | d::State::Decided | d::State::Closed

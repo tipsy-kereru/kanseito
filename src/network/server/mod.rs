@@ -2,6 +2,7 @@ use super::*;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{Arc, Condvar, Mutex},
     time::Duration,
@@ -26,6 +27,7 @@ fn purge_revoked(db: &Connection) -> Result<()> {
              AND json_extract(v,'$.deviceId') NOT IN (SELECT k FROM kv WHERE kind='device');
          DELETE FROM kv WHERE kind='pin' AND k IN
              (SELECT id FROM slots WHERE dev NOT IN (SELECT k FROM kv WHERE kind='device'));
+         DELETE FROM kv WHERE kind='last_rejection' AND k NOT IN (SELECT k FROM kv WHERE kind='device');
          DELETE FROM codes WHERE dev NOT IN (SELECT k FROM kv WHERE kind='device');
          DELETE FROM slots WHERE dev NOT IN (SELECT k FROM kv WHERE kind='device');",
     )
@@ -36,7 +38,7 @@ pub struct Server {
     home: PathBuf,
     db: Mutex<Connection>,
     host: Mutex<Option<link::Host>>,
-    changed: Condvar,
+    waiters: Mutex<HashMap<String, Arc<Condvar>>>,
     _lock: std::fs::File,
 }
 impl Server {
@@ -65,7 +67,7 @@ impl Server {
             home: home.into(),
             db: Mutex::new(db),
             host: Mutex::new(None),
-            changed: Condvar::new(),
+            waiters: Mutex::new(HashMap::new()),
             _lock: lock,
         }))
     }
@@ -98,6 +100,14 @@ impl Server {
         *host = Some(next);
         Ok(())
     }
+    // Register and signal under the DB lock so a commit cannot slip between version check and sleep.
+    fn signal(&self, id: &str) -> Result<()> {
+        if let Some(waiter) = self.waiters.lock().db()?.get(id) {
+            waiter.notify_all();
+        }
+        Ok(())
+    }
+
     fn incoming(&self, d: &str, op: &str, payload: Value) -> Result<Value> {
         let mut db = self.db.lock().db()?;
         if op == "sync"
@@ -105,20 +115,40 @@ impl Server {
         {
             let dev = device(&db, d)?;
             if after == dev.version {
-                let (guard, _) = self
-                    .changed
+                let waiter = self
+                    .waiters
+                    .lock()
+                    .db()?
+                    .entry(d.to_owned())
+                    .or_default()
+                    .clone();
+                (db, _) = waiter
                     .wait_timeout_while(db, Duration::from_secs(25), |db| {
                         device(db, d).is_ok_and(|v| v.version == after)
                     })
                     .db()?;
-                db = guard;
+                if Arc::strong_count(&waiter) == 2 {
+                    self.waiters.lock().db()?.remove(d);
+                }
             }
         }
         let tx = db.transaction().db()?;
-        let out = deliver(&tx, &self.home, d, op, payload, Timestamp::now())?;
+        let now = Timestamp::now();
+        let out = match deliver(&tx, &self.home, d, op, payload, now) {
+            Ok(out) => out,
+            Err(code) if op == "events" && terminal_report_error(&code) => {
+                tx.rollback().db()?;
+                if get::<Device>(&db, "device", d)?.is_some() {
+                    // Never retain the rejected payload, decision token or PIN.
+                    put(&db, "last_rejection", d, &json!({"at":now,"code":code}))?;
+                }
+                return Err(code);
+            }
+            Err(code) => return Err(code),
+        };
         tx.commit().db()?;
-        if op != "sync" {
-            self.changed.notify_all();
+        if op != "sync" || !out.is_null() {
+            self.signal(d)?;
         }
         Ok(out)
     }
@@ -185,9 +215,10 @@ impl Server {
                 }
                 audit(&tx, "operator", &parse(body.clone())?, key, now, "ok")?;
                 tx.commit().db()?;
-                self.changed.notify_all();
+                self.signal(key)?;
             }
             "profile.issue" | "profile.revoke" => {
+                let mut touched = Vec::new();
                 let req: Request = parse(body)?;
                 let mut db = self.db.lock().db()?;
                 let tx = db.transaction().db()?;
@@ -207,14 +238,16 @@ impl Server {
                 } else {
                     require(req.op == "profile.revoke" && identifier(&req.id), INVALID)?;
                     require(get::<Profile>(&tx, "profile", &req.id)?.is_some(), DENIED)?;
-                    commands::stop_unissued(&tx, Some(&req.id), now)?;
+                    commands::stop_unissued(&tx, Some(&req.id), now, &mut touched)?;
                     admin::revoke(&self.home, &req.id)?;
                     remove(&tx, "profile", &req.id)?;
                     put(&tx, "revoked", &req.id, &true)?;
                 }
                 audit(&tx, "operator", &req, "", now, "ok")?;
                 tx.commit().db()?;
-                self.changed.notify_all();
+                for id in touched {
+                    self.signal(&id)?;
+                }
             }
             "console" => {
                 let guard = self.host.lock().db()?;
@@ -236,12 +269,13 @@ impl Server {
         let req: Request = parse(body)?;
         let mut db = self.db.lock().db()?;
         let tx = db.transaction().db()?;
-        let result = commands::execute(&tx, &self.home, actor, &req, now);
+        let mut touched = Vec::new();
+        let result = commands::execute(&tx, &self.home, actor, &req, now, &mut touched);
         match result {
             Ok(data) if !req.dry_run => {
                 tx.commit().db()?;
-                if req.policy()?.1 {
-                    self.changed.notify_all();
+                for id in touched {
+                    self.signal(&id)?;
                 }
                 Ok(data)
             }

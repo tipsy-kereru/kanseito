@@ -77,6 +77,8 @@ catalog! {
     offline_detail(last): ["연결 끊김 · 마지막 접촉 {last}. 기기에 이미 저장된 예약은 계속 울립니다.", "切断 · 最終接触 {last}。機器に保存済みの予約は引き続き鳴ります。", "已断开 · 最后联系 {last}。设备上已保存的预约仍会响起。", "Offline · last contact {last}. Schedules already stored on the device keep firing."];
     suspended_detail: ["새 배정 중지. 이미 열린 알림 창은 닫지 않습니다.", "新規割当停止中。既に開いた通知は閉じません。", "已停止新分配。已打开的通知不会关闭。", "New assignments stopped. Open alerts are not closed."];
     apply_pending(a, v): ["전달 대기 · 기기 적용 v{a} / 서버 v{v}", "配信待ち · 機器適用 v{a} / サーバー v{v}", "等待送达 · 设备已应用 v{a} / 服务器 v{v}", "Delivering · device applied v{a} / server v{v}"];
+    report_rejected: ["보고 거절 이력", "報告拒否の履歴", "报告拒绝记录", "Report rejection"];
+    last_rejection(at, code): ["최근 보고 거절 · {at} · {code}", "直近の報告拒否 · {at} · {code}", "最近一次报告被拒 · {at} · {code}", "Last report rejected · {at} · {code}"];
     last_contact(t): ["마지막 접촉 {t}", "最終接触 {t}", "最后联系 {t}", "Last contact {t}"];
     cached_until(t): ["기기 저장분 {t}까지", "機器保存分 {t}まで", "设备已存至 {t}", "Stored on device until {t}"];
     rename: ["이름 변경", "名前変更", "重命名", "Rename"];

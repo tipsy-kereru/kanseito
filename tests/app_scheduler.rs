@@ -1,4 +1,4 @@
-//! 앱 스케줄러(`scheduler::tick`)와 단일 인스턴스 소켓 테스트. 데이터 폴더는 임시 폴더.
+//! 앱 스케줄러와 단일 인스턴스 소켓 테스트. 데이터 폴더는 임시 폴더.
 
 use std::sync::mpsc::{Receiver as StdRx, channel};
 use std::sync::{Arc, Mutex};
@@ -10,8 +10,8 @@ use kanseito::instance::{acquire_at, connect_at};
 use kanseito::model::{PauseReason, Phase};
 use kanseito::schedule::Schedule;
 use kanseito::scheduler::{
-    FAILED_BODY, FIRED_BODY, LOST_BODY, Notice, NoticeKind, Notify, poll_missed,
-    recover_and_notify, tick,
+    FAILED_BODY, FIRED_BODY, LOST_BODY, Notice, NoticeKind, Notify, Scheduler, poll_missed,
+    recover_and_notify,
 };
 use kanseito::store::{CommandSpec, Store};
 use std::io::Write;
@@ -31,9 +31,8 @@ fn due_notify_only_timer_fires_once_and_notifies() {
         .add("점심", Schedule::Countdown { secs: 5 }, None, past)
         .unwrap();
     let (notify, rx) = notifier();
-    for h in tick(&store, &Zoned::now(), &notify) {
-        h.join().unwrap();
-    }
+    let mut scheduler = Scheduler::new(store.clone(), notify);
+    scheduler.tick(&Zoned::now());
     let n = rx.try_recv().unwrap();
     assert_eq!(
         (n.title.as_str(), n.body.as_str(), n.kind),
@@ -45,7 +44,7 @@ fn due_notify_only_timer_fires_once_and_notifies() {
     );
     assert!(n.notify_override.is_empty());
     // 단발이라 다음 박자에는 아무것도 하지 않는다.
-    assert!(tick(&store, &Zoned::now(), &notify).is_empty());
+    scheduler.tick(&Zoned::now());
     assert!(rx.try_recv().is_err());
 }
 
@@ -72,14 +71,91 @@ fn fired_notice_carries_schedule_kind_and_notify_override() {
     store.set_notify(&id, ov.clone(), Timestamp::now()).unwrap();
 
     let (notify, rx) = notifier();
-    for h in tick(&store, &Zoned::now(), &notify) {
-        h.join().unwrap();
-    }
+    let mut scheduler = Scheduler::new(store.clone(), notify);
+    scheduler.tick(&Zoned::now());
     let n = rx.try_recv().unwrap();
     assert_eq!(n.kind, NoticeKind::Fired);
     assert_eq!(n.schedule_kind, Some(ScheduleKind::Interval));
     assert_eq!(n.timer_id, id);
     assert_eq!(n.notify_override, ov);
+}
+
+#[test]
+fn command_bursts_leave_capacity_for_alerts_and_rotate_without_losing_work() {
+    use kanseito::{
+        local_pin::{self, Draft, Key, occurrences},
+        store::Kind,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let now = Zoned::now();
+    let spec = CommandSpec {
+        command: "exit 0".into(),
+        cwd: None,
+        timeout_secs: 5,
+    };
+    let mut ids = Vec::new();
+    for _ in 0..12 {
+        let id = store
+            .add(
+                "job",
+                Schedule::Interval { secs: 5 },
+                Some(spec.clone()),
+                now.timestamp(),
+            )
+            .unwrap();
+        store.approve(&id, &spec.hash(), &now).unwrap();
+        ids.push(id);
+    }
+    let alert = store
+        .add(
+            "alarm",
+            Schedule::Countdown { secs: 5 },
+            None,
+            now.timestamp(),
+        )
+        .unwrap();
+    let draft = Draft {
+        title: "protected".into(),
+        schedule: Schedule::Countdown { secs: 5 },
+        notify: Default::default(),
+    };
+    let slots = occurrences(&draft.preview(now.timestamp()), &now, 1);
+    let pin = local_pin::add_timer(
+        &store,
+        &Key::from_bytes([7; 32]),
+        draft,
+        &slots,
+        &["2468"],
+        &now,
+    )
+    .unwrap();
+    let (notify, rx) = notifier();
+    let mut scheduler = Scheduler::new(store.clone(), notify);
+    let mut seen = std::collections::HashSet::new();
+    for round in 1..=3 {
+        let at = now
+            .checked_add(SignedDuration::from_secs(round * 6))
+            .unwrap();
+        scheduler.tick(&at);
+        if round == 1 {
+            assert_eq!(rx.try_recv().unwrap().timer_id, alert);
+            assert_eq!(
+                local_pin::pending(&store, at.timestamp()).unwrap()[0].timer,
+                pin
+            );
+        }
+        scheduler.drain();
+        let history = store.history().unwrap();
+        let runs: Vec<_> = history.iter().filter(|e| e.kind == Kind::Run).collect();
+        assert_eq!(runs.len(), round as usize * 4);
+        for run in &runs[runs.len() - 4..] {
+            assert_eq!(run.exit_code, Some(0));
+            assert!(seen.insert(run.timer.clone()), "starved another timer");
+        }
+    }
+    assert!(ids.iter().all(|id| seen.contains(id)));
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]
@@ -104,11 +180,11 @@ fn exhausted_retries_notify_paused_failed() {
     let (notify, rx) = notifier();
     // 실패 4번 = 최초 + 재시도 3회(결정 5). 박자 대신 시각을 앞당겨 회차·백오프를 건너뛴다.
     let mut now = Zoned::now();
+    let mut scheduler = Scheduler::new(store.clone(), notify);
     for _ in 0..4 {
         now = now.checked_add(SignedDuration::from_secs(200)).unwrap();
-        for h in tick(&store, &now, &notify) {
-            h.join().unwrap();
-        }
+        scheduler.tick(&now);
+        scheduler.drain();
     }
     let t = store.get(&id, Timestamp::now()).unwrap().unwrap();
     assert_eq!(t.state.phase, Phase::Paused(PauseReason::Failed));

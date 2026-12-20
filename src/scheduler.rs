@@ -1,17 +1,18 @@
-//! 앱 스케줄러: 시작 시 `recover_all`, 이후 1초마다 `runner::due` → id마다 별도 스레드에서 `runner::fire`.
+//! 앱 스케줄러: 알림은 즉시 처리하고 외부 명령만 빈 작업자에게 배정한다.
 //! 저장소를 직접 읽으므로 CLI가 만든 타이머도 다음 박자에 잡힌다(결정 7 수정, IPC 없음).
 //! 알림(`Notice`)은 호출자가 표시한다(토스트·팝업은 `ui`).
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread;
 use std::time::Duration;
 
 use jiff::Zoned;
 
 use crate::model::{PauseReason, Phase};
-use crate::runner::{self, FireResult};
+use crate::runner::{self, FireResult, Scheduled};
 use crate::schedule::ScheduleKind;
 use crate::settings::NotifyOverride;
 use crate::store::{HistoryEntry, Kind, Store};
@@ -64,8 +65,9 @@ pub fn spawn(store: Store, notify: Notify) {
         // 시작 전의 이력은 다시 알리지 않는다.
         let mut offset = history_len(&store);
         recover_and_notify(&store, &notify);
+        let mut scheduler = Scheduler::new(store.clone(), notify.clone());
         loop {
-            tick(&store, &Zoned::now(), &notify);
+            scheduler.tick(&Zoned::now());
             poll_missed(&store, &mut offset, &notify);
             thread::sleep(Duration::from_secs(1));
         }
@@ -94,25 +96,81 @@ pub fn recover_and_notify(store: &Store, notify: &Notify) {
     }
 }
 
-/// 한 박자. 회차가 된 타이머마다 `fire` 스레드를 시작해 돌려준다(루프는 기다리지 않는다).
-pub fn tick(store: &Store, now: &Zoned, notify: &Notify) -> Vec<JoinHandle<()>> {
-    let ids = match runner::due(store, now) {
-        Ok(ids) => ids,
-        Err(e) => {
-            eprintln!("due 실패: {e}");
-            return Vec::new();
-        }
-    };
-    ids.into_iter()
-        .map(|id| {
-            let (store, notify) = (store.clone(), notify.clone());
-            thread::spawn(move || fire_and_notify(&store, &id, &notify))
-        })
-        .collect()
+const WORKERS: usize = 4;
+
+pub struct Scheduler {
+    store: Store,
+    notify: Notify,
+    workers: Vec<SyncSender<Scheduled>>,
+    idle: Vec<usize>,
+    finished: Receiver<usize>,
+    after: String,
 }
 
-fn fire_and_notify(store: &Store, id: &str, notify: &Notify) {
-    let result = match runner::fire(store, id) {
+impl Scheduler {
+    pub fn new(store: Store, notify: Notify) -> Self {
+        let (done, finished) = mpsc::channel();
+        let mut workers = Vec::with_capacity(WORKERS);
+        for index in 0..WORKERS {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let (store, notify, done) = (store.clone(), notify.clone(), done.clone());
+            thread::spawn(move || {
+                for job in rx {
+                    fire_and_notify(&store, &job, &notify);
+                    if done.send(index).is_err() {
+                        break;
+                    }
+                }
+            });
+            workers.push(tx);
+        }
+        Self {
+            store,
+            notify,
+            workers,
+            idle: (0..WORKERS).collect(),
+            finished,
+            after: String::new(),
+        }
+    }
+
+    pub fn tick(&mut self, now: &Zoned) {
+        self.idle.extend(self.finished.try_iter());
+        let jobs = match runner::collect_due(
+            &self.store,
+            now,
+            self.idle.len(),
+            &self.after,
+            Scheduled::new,
+        ) {
+            Ok(jobs) => jobs,
+            Err(e) => return eprintln!("due 실패: {e}"),
+        };
+        for job in jobs {
+            if job.needs_worker() {
+                self.after.clone_from(&job.id);
+                let index = self.idle.pop().expect("reserved worker");
+                self.workers[index]
+                    .send(job)
+                    .expect("command worker stopped");
+            } else {
+                fire_and_notify(&self.store, &job, &self.notify);
+            }
+        }
+    }
+
+    /// 현재 배정된 명령이 모두 끝날 때까지 기다린다. 스케줄러 루프에서는 호출하지 않는다.
+    pub fn drain(&mut self) {
+        while self.idle.len() < self.workers.len() {
+            self.idle
+                .push(self.finished.recv().expect("command worker stopped"));
+        }
+    }
+}
+
+fn fire_and_notify(store: &Store, job: &Scheduled, notify: &Notify) {
+    let id = job.id.as_str();
+    let result = match job.fire(store) {
         Ok(r) => r,
         Err(e) => return eprintln!("fire {id} 실패: {e}"),
     };
