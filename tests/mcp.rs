@@ -102,6 +102,57 @@ fn cli_list(home: &TempDir) -> Value {
 }
 
 #[test]
+fn exhausted_pin_holds_cli_and_mcp_lists_like_show() {
+    use kanseito::{
+        local_pin::{self, Draft, Key, occurrences},
+        runner::due,
+        schedule::Schedule,
+        store::Store,
+    };
+    let h = tempfile::tempdir().unwrap();
+    let store = Store::open(h.path()).unwrap();
+    let now = jiff::Zoned::now();
+    let draft = Draft {
+        title: "PIN".into(),
+        schedule: Schedule::Interval { secs: 600 },
+        notify: Default::default(),
+    };
+    let slots = occurrences(&draft.preview(now.timestamp()), &now, 1);
+    let key = Key::from_bytes([7; 32]);
+    let id = local_pin::add_timer(&store, &key, draft, &slots, &["4321"], &now).unwrap();
+    assert!(cli_list(&h)[0]["nextDue"].is_string());
+    due(
+        &store,
+        &now.checked_add(jiff::SignedDuration::from_secs(601))
+            .unwrap(),
+    )
+    .unwrap();
+    local_pin::mark_shown(&store, &id, slots[0]).unwrap();
+    assert_eq!(
+        local_pin::verify(&store, &key, &id, slots[0], "4321").unwrap(),
+        local_pin::Verdict::Confirmed { remaining: 0 }
+    );
+    let mut m = Mcp::start(&h);
+    let (err, list) = m.call("timer_list", json!({}));
+    assert!(!err);
+    assert_eq!(list, cli_list(&h));
+    assert_eq!(list[0], m.call("timer_show", json!({"id":id})).1);
+    assert_eq!(list[0].get("nextDue"), Some(&Value::Null));
+    let text = Command::new(env!("CARGO_BIN_EXE_kanseito"))
+        .arg("list")
+        .env("KANSEITO_HOME", h.path())
+        .env("KANSEITO_NO_LAUNCH", "1")
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    assert!(
+        String::from_utf8(text.stdout)
+            .unwrap()
+            .contains("PIN 추가 필요")
+    );
+}
+
+#[test]
 fn tools_include_alert_control_and_have_no_approve() {
     let h = tempfile::tempdir().unwrap();
     let mut m = Mcp::start(&h);

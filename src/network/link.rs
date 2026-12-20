@@ -77,7 +77,7 @@ fn fingerprint(public_key: &[u8]) -> String {
 }
 
 /// 사설 LAN·Tailscale(100.64/10, ULA)·루프백만 허용. 공개·미지정 주소는 거부.
-fn allowed_ip(ip: IpAddr) -> bool {
+pub fn allowed_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
             let o = v.octets();

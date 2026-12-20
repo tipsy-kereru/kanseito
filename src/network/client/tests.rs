@@ -42,6 +42,113 @@ fn packet(cursor: u64, slots: Vec<Slot>) -> Snapshot {
     }
 }
 #[test]
+fn rejected_reports_do_not_starve_delivery_or_hide_unconfirmed_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = cache(dir.path());
+    let host = link::Host::start(
+        dir.path(),
+        "127.0.0.1:0",
+        Arc::new(|dev, op, v| {
+            if op == "sync" {
+                let mut snapshot = packet(1, vec![]);
+                snapshot.device_id = dev.into();
+                return Ok(json!(snapshot));
+            }
+            match v["id"].as_str() {
+                Some("stale") => Err(STALE.into()),
+                Some("closed") => Err(NOT_PENDING.into()),
+                Some("bad") => Err(INVALID.into()),
+                Some("denied") => Err(DENIED.into()),
+                Some("retry") => Err(RATE.into()),
+                _ => Ok(json!({"ok":true})),
+            }
+        }),
+    )
+    .unwrap();
+    let id = register(&c, &host);
+    host.approve(&id, true).unwrap();
+    let peer = link::Peer::load_for(&c.home, &id).unwrap();
+    let now = Timestamp::now();
+    for (key, kind) in [
+        ("stale", "applied"),
+        ("closed", "user_confirmed"),
+        ("bad", "decision_applied"),
+        ("denied", "displayed"),
+        ("next", "user_confirmed"),
+    ] {
+        enqueue(&c.db.lock().unwrap(), key, 1, kind, None, now).unwrap();
+    }
+    assert_eq!(c.send(&peer, "old"), Err(STALE.into()));
+    for _ in 0..5 {
+        assert!(c.send(&peer, &id).unwrap());
+    }
+    assert!(!c.send(&peer, &id).unwrap());
+    c.receive(&peer, &id).unwrap();
+    let status = c.tick().unwrap();
+    assert_eq!(status.version, 1);
+    assert!(status.online);
+    assert_eq!(status.error.as_deref(), Some("REPORT_REJECTED: FORBIDDEN"));
+    assert_eq!(c.obligations().unwrap(), 2);
+    assert!(c.send(&peer, &id).unwrap()); // applied
+    enqueue(&c.db.lock().unwrap(), "retry", 1, "displayed", None, now).unwrap();
+    for _ in 0..2 {
+        assert_eq!(c.send(&peer, &id), Err(RATE.into()));
+    }
+    c.forget(&id).unwrap();
+    assert!(has_abandoned(&c.db.lock().unwrap()).unwrap());
+    assert_eq!(c.obligations().unwrap(), 0);
+}
+
+fn register(c: &Client, host: &link::Host) -> String {
+    let id = link::Peer::enroll(
+        &c.home,
+        &host.invite().unwrap(),
+        "A",
+        &["normal".into()],
+        "UTC",
+    )
+    .unwrap();
+    let db = c.db.lock().unwrap();
+    let mut e = enrolled(&db).unwrap();
+    e.id = id.clone();
+    put(&db, "config", "enrollment", &e).unwrap();
+    id
+}
+
+#[test]
+fn forget_does_not_wait_for_approval_io() {
+    use std::{fs, net::TcpListener, sync::mpsc};
+    let dir = tempfile::tempdir().unwrap();
+    let c = cache(dir.path());
+    let host = link::Host::start(
+        dir.path(),
+        "127.0.0.1:0",
+        Arc::new(|_, _, _| Err(DENIED.into())),
+    )
+    .unwrap();
+    let id = register(&c, &host);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let path = c.home.join("link/peer.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    saved["addrs"] = json!([listener.local_addr().unwrap().to_string()]);
+    fs::write(&path, saved.to_string()).unwrap();
+
+    let (accepted, socket) = mpsc::channel();
+    thread::spawn(move || accepted.send(listener.accept().unwrap().0).unwrap());
+    let weak = Arc::downgrade(&c);
+    let pending = id.clone();
+    let poll = thread::spawn(move || worker(weak, true, pending));
+    let stalled = socket.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (finished, result) = mpsc::channel();
+    thread::spawn(move || finished.send(c.forget(&id)).unwrap());
+    let forgotten = result.recv_timeout(Duration::from_secs(3));
+    drop(stalled);
+    forgotten.unwrap().unwrap();
+    poll.join().unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
 fn offline_tick_survives_restart_skips_older_and_reports_only_button_confirmation() {
     let dir = tempfile::tempdir().unwrap();
     let c = cache(dir.path());

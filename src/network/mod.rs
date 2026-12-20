@@ -20,6 +20,12 @@ const NOT_PENDING: &str = "NOT_PENDING";
 const RATE: &str = "RATE_LIMITED";
 const STORAGE: &str = "STORAGE_ERROR";
 const MAX_PENDING: usize = 64;
+pub const RESERVED_PROFILES: [&str; 5] = ["operator", "server_pin", "user", "system", "device"];
+pub const PROFILE_LIMIT: std::ops::RangeInclusive<u32> = 1..=3600;
+pub fn valid_profile_hours(start: u8, end: u8) -> bool {
+    start < end && end <= 24
+}
+
 fn id() -> String {
     format!("{:032x}", rand::random::<u128>())
 }

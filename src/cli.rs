@@ -492,8 +492,7 @@ pub fn svc_notify(
 }
 
 pub fn svc_list(store: &Store, now: &Zoned) -> Res<crate::store::Timers> {
-    let l = store.lock()?;
-    Ok(l.load(now.timestamp())?)
+    Ok(store.list(now.timestamp())?)
 }
 
 pub fn svc_show(store: &Store, id: &str) -> Res<Timer> {

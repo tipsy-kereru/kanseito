@@ -169,6 +169,73 @@ fn malformed_foreign_and_privileged_actions_are_rejected() {
     assert!(sync(&s, "a").slots.is_empty());
 }
 #[test]
+fn reissue_returns_only_the_committed_operator_pin() {
+    let h = tempdir().unwrap();
+    let s = test_server(h.path());
+    s.command(None, meal("pin"), now()).unwrap();
+    let slot = &sync(&s, "a").slots[0];
+    receipt(&s, slot, "displayed", None).unwrap();
+    let old = s.operator(occurrence("reveal", slot)).unwrap();
+    let request = occurrence("reissue", slot);
+    let mut preview = request.clone();
+    preview["dryRun"] = json!(true);
+    assert!(s.operator(preview).unwrap()["preview"].get("pin").is_none());
+    assert!(s.command(Some("dinner"), request.clone(), now()).is_err());
+    assert!(s.operator(occurrence("reveal", slot)).unwrap() == old);
+    let answer = s.operator(request).unwrap();
+    let pin = answer["pin"].as_str().unwrap();
+    assert!(pin.len() == 4 && pin.bytes().all(|b| b.is_ascii_digit()));
+    assert!(answer["pin"] != old["pin"]);
+    assert!(s.operator(occurrence("reveal", slot)).unwrap()["pin"] == answer["pin"]);
+    let verify = |pin: &Value| {
+        s.incoming(
+            "a",
+            "pin",
+            json!({"id":slot.id,"version":slot.version,"pin":pin}),
+        )
+        .unwrap()
+    };
+    assert_eq!(verify(&old["pin"])["accepted"], false);
+    assert_eq!(verify(&answer["pin"])["accepted"], true);
+    let audit = s.operator(json!({"op":"audit.list"})).unwrap();
+    assert!(
+        audit
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e.get("pin").is_none())
+    );
+}
+
+#[test]
+fn reopen_removes_legacy_revoked_schedules_and_secrets_only() {
+    let h = tempdir().unwrap();
+    let s = test_server(h.path());
+    for id in ["a", "b"] {
+        let mut request = meal("pin");
+        request["device"] = json!(id);
+        s.command(None, request, now()).unwrap();
+        receipt(&s, &sync(&s, id).slots[0], "displayed", None).unwrap();
+    }
+    remove(&s.db.lock().unwrap(), "device", "a").unwrap();
+    drop(s);
+    let s = Server::open(h.path()).unwrap();
+    let view = s.operator(json!({"op":"console"})).unwrap();
+    assert_eq!(view["schedules"].as_array().unwrap().len(), 1);
+    assert_eq!(view["schedules"][0]["deviceId"], "b");
+    let db = s.db.lock().unwrap();
+    for sql in [
+        "SELECT count(*) FROM slots WHERE dev='a'",
+        "SELECT count(*) FROM codes WHERE dev='a'",
+        "SELECT count(*) FROM kv WHERE kind='issued' AND json_extract(v,'$.deviceId')='a'",
+    ] {
+        assert_eq!(db.query_row(sql, [], |r| r.get::<_, u64>(0)).unwrap(), 0);
+    }
+    assert_eq!(list::<Value>(&db, "pin").unwrap().len(), 1);
+    assert!(reveal(&db, h.path(), &items(&db, "b").unwrap()[0].slot).is_ok());
+}
+
+#[test]
 fn pin_is_private_rate_limited_and_bound_to_one_device_and_day() {
     let h = tempdir().unwrap();
     let s = test_server(h.path());

@@ -19,6 +19,19 @@ fn digest(value: &impl Serialize) -> Result<String> {
     ))
 }
 
+// Also sweep devices revoked before this cleanup existed. Keep the audit and event journals.
+fn purge_revoked(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "DELETE FROM kv WHERE kind IN ('assignment','issued')
+             AND json_extract(v,'$.deviceId') NOT IN (SELECT k FROM kv WHERE kind='device');
+         DELETE FROM kv WHERE kind='pin' AND k IN
+             (SELECT id FROM slots WHERE dev NOT IN (SELECT k FROM kv WHERE kind='device'));
+         DELETE FROM codes WHERE dev NOT IN (SELECT k FROM kv WHERE kind='device');
+         DELETE FROM slots WHERE dev NOT IN (SELECT k FROM kv WHERE kind='device');",
+    )
+    .db()
+}
+
 pub struct Server {
     home: PathBuf,
     db: Mutex<Connection>,
@@ -45,6 +58,9 @@ impl Server {
             CREATE TABLE IF NOT EXISTS events(cursor INTEGER PRIMARY KEY AUTOINCREMENT,dev TEXT,v TEXT);
             CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY,actor TEXT,t INTEGER,dev TEXT,v TEXT);
             CREATE INDEX IF NOT EXISTS hourly ON audit(actor,t);").db()?;
+        let tx = db.unchecked_transaction().db()?;
+        purge_revoked(&tx)?;
+        tx.commit().db()?;
         Ok(Arc::new(Self {
             home: home.into(),
             db: Mutex::new(db),
@@ -162,8 +178,9 @@ impl Server {
                     }
                     "decline" => host.approve(key, false)?,
                     _ => {
-                        host.revoke(key)?;
                         remove(&tx, "device", key)?;
+                        purge_revoked(&tx)?;
+                        host.revoke(key)?;
                     }
                 }
                 audit(&tx, "operator", &parse(body.clone())?, key, now, "ok")?;

@@ -139,7 +139,7 @@ struct LockedPin {
 fn pin_context(s: &Slot) -> String {
     format!("pin:{}:{}:{}", s.device_id, s.id, s.version)
 }
-pub(super) fn new_pin(db: &Connection, home: &Path, s: &Slot) -> Result<()> {
+pub(super) fn new_pin(db: &Connection, home: &Path, s: &Slot) -> Result<String> {
     let key = hmac::Key::new(hmac::HMAC_SHA256, &secret::key(home, "pin-history")?);
     let mut blocked = Vec::new();
     for query in [
@@ -180,7 +180,7 @@ pub(super) fn new_pin(db: &Connection, home: &Path, s: &Slot) -> Result<()> {
             ],
         )
         .db()?;
-        return Ok(());
+        return Ok(pin);
     }
     Err(RATE.into())
 }

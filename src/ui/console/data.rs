@@ -3,9 +3,10 @@
 use jiff::Timestamp;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
+use kanseito::network::{PROFILE_LIMIT, RESERVED_PROFILES, link::allowed_ip, valid_profile_hours};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
 /// null과 누락을 기본값으로 읽는다.
 fn nd<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(d: D) -> Result<T, D::Error> {
@@ -645,47 +646,26 @@ pub enum BindError {
 
 /// 사설 LAN·Tailscale 주소만. 최종 판정은 서버가 한다.
 pub fn check_bind(s: &str) -> Result<String, BindError> {
-    let s = s.trim();
-    if let Ok(a) = s.parse::<SocketAddr>() {
-        if a.port() == 0 {
+    let mut addrs = Vec::new();
+    for item in s.split(',').map(str::trim) {
+        let (_, port) = item.rsplit_once(':').ok_or(BindError::Format)?;
+        if port.parse::<u16>().map_err(|_| BindError::Port)? == 0 {
             return Err(BindError::Port);
         }
-        let ok = match a.ip() {
-            ip if ip.is_unspecified() => return Err(BindError::AllInterfaces),
-            IpAddr::V4(v) => {
-                let o = v.octets();
-                v.is_private() || v.is_loopback() || (o[0] == 100 && (64..128).contains(&o[1]))
-            }
-            IpAddr::V6(v) => v.is_loopback() || (v.segments()[0] & 0xfe00) == 0xfc00,
-        };
-        return if ok {
-            Ok(a.to_string())
-        } else {
-            Err(BindError::Public)
-        };
+        let addr: SocketAddr = item.parse().map_err(|_| BindError::Format)?;
+        if addr.ip().is_unspecified() {
+            return Err(BindError::AllInterfaces);
+        }
+        if !allowed_ip(addr.ip()) {
+            return Err(BindError::Public);
+        }
+        let addr = addr.to_string();
+        if addrs.len() == 8 || addrs.contains(&addr) {
+            return Err(BindError::Format);
+        }
+        addrs.push(addr);
     }
-    let (host, port) = s.rsplit_once(':').ok_or(BindError::Format)?;
-    let port: u16 = port.parse().map_err(|_| BindError::Port)?;
-    if port == 0 {
-        return Err(BindError::Port);
-    }
-    let label_ok = |l: &str| {
-        !l.is_empty()
-            && l.len() <= 63
-            && !l.starts_with('-')
-            && !l.ends_with('-')
-            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    };
-    // 숫자만 있는 이름은 잘못 쓴 IP로 본다.
-    if host.len() > 253
-        || !host.split('.').all(label_ok)
-        || host
-            .split('.')
-            .all(|l| l.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return Err(BindError::Format);
-    }
-    Ok(format!("{}:{port}", host.to_ascii_lowercase()))
+    Ok(addrs.join(","))
 }
 
 // ───── 자동화 프로필 ─────
@@ -739,7 +719,7 @@ impl ProfileDraft {
             && name
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
-        if !name_ok {
+        if !name_ok || RESERVED_PROFILES.contains(&name) {
             return Err(ProfileError::Name);
         }
         if taken.iter().any(|p| p.name == name) {
@@ -756,11 +736,11 @@ impl ProfileDraft {
         }
         let start: u8 = self.start.trim().parse().map_err(|_| ProfileError::Hours)?;
         let end: u8 = self.end.trim().parse().map_err(|_| ProfileError::Hours)?;
-        if start > 23 || !(1..=24).contains(&end) || start == end {
+        if !valid_profile_hours(start, end) {
             return Err(ProfileError::Hours);
         }
         let limit: u32 = self.limit.trim().parse().map_err(|_| ProfileError::Limit)?;
-        if !(1..=1000).contains(&limit) {
+        if !PROFILE_LIMIT.contains(&limit) {
             return Err(ProfileError::Limit);
         }
         let days: i64 = self.days.trim().parse().map_err(|_| ProfileError::Expiry)?;
@@ -1224,8 +1204,29 @@ mod tests {
         assert!(check_bind("100.101.102.103:8543").is_ok());
         assert!(check_bind("[fd7a:115c:a1e0::1]:8543").is_ok());
         assert_eq!(
-            check_bind("Server.Tail1234.TS.net:8543").as_deref(),
-            Ok("server.tail1234.ts.net:8543")
+            check_bind(" 192.168.0.10:8543, 100.64.0.1:8543 ").as_deref(),
+            Ok("192.168.0.10:8543,100.64.0.1:8543")
+        );
+        for invalid in [
+            "localhost:8543",
+            "Server.Tail1234.TS.net:8543",
+            "127.0.0.1:80,",
+            "127.0.0.1:80,127.0.0.1:80",
+        ] {
+            assert_eq!(check_bind(invalid), Err(BindError::Format));
+        }
+        assert_eq!(
+            check_bind("127.0.0.1:80,8.8.8.8:80"),
+            Err(BindError::Public)
+        );
+        let eight = (1..=8)
+            .map(|n| format!("127.0.0.1:{n}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(check_bind(&eight).is_ok());
+        assert_eq!(
+            check_bind(&format!("{eight},127.0.0.1:9")),
+            Err(BindError::Format)
         );
         assert_eq!(check_bind("0.0.0.0:8543"), Err(BindError::AllInterfaces));
         assert_eq!(check_bind("[::]:8543"), Err(BindError::AllInterfaces));
@@ -1296,7 +1297,15 @@ mod tests {
         let mut night = d.clone();
         night.start = "22".into();
         night.end = "6".into();
-        assert!(night.spec(&[], now).is_ok());
+        assert_eq!(night.spec(&[], now), Err(ProfileError::Hours));
+        night.end = "24".into();
+        night.limit = "3600".into();
+        assert_eq!(night.spec(&[], now).unwrap().limit, 3600);
+        assert_eq!(bad(|x| x.limit = "3601".into()), ProfileError::Limit);
+        for name in ["operator", "server_pin", "user", "device", "system"] {
+            night.name = name.into();
+            assert_eq!(night.spec(&[], now), Err(ProfileError::Name));
+        }
     }
 
     #[test]

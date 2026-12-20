@@ -27,14 +27,10 @@ impl Profile {
     pub fn validate(&self, db: &Connection, now: Timestamp) -> Result<()> {
         require(
             identifier(&self.name)
-                && !matches!(
-                    self.name.as_str(),
-                    "operator" | "server_pin" | "user" | "system" | "device"
-                )
-                && self.start < self.end
-                && self.end <= 24
+                && !RESERVED_PROFILES.contains(&self.name.as_str())
+                && valid_profile_hours(self.start, self.end)
                 && self.expires > now
-                && (1..=3600).contains(&self.limit)
+                && PROFILE_LIMIT.contains(&self.limit)
                 && !self.devices.is_empty()
                 && !self.modes.contains(&Ack::LocalPin)
                 && self.rights.iter().all(|x| {

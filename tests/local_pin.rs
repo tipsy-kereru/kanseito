@@ -295,10 +295,11 @@ fn last_pin_holds_next_occurrence_until_refill_from_future() {
     // 보충은 지금 뒤의 회차부터. 직전 PIN은 다시 쓸 수 없다.
     let later = at(&now, 1300);
     let t = s.get(&id, later.timestamp()).unwrap().unwrap();
-    let visible = |t| {
+    let visible = |t: &kanseito::store::Timer| {
         kanseito::cli::view_json(&id, t, &later, &Default::default()).unwrap()["nextDue"].clone()
     };
     assert!(visible(&t).is_null());
+    assert!(visible(&kanseito::cli::svc_list(&s, &later).unwrap()[&id]).is_null());
     let next = occurrences(&t, &later, 2);
     assert_eq!(
         next,
@@ -312,7 +313,7 @@ fn last_pin_holds_next_occurrence_until_refill_from_future() {
     let armed = local_pin::assign(&s, &key(), &id, &next, &["1357", "8765"], &later).unwrap();
     assert_eq!(armed.slots, next);
     assert_eq!(
-        visible(&s.list(later.timestamp()).unwrap()[&id]),
+        visible(&kanseito::cli::svc_list(&s, &later).unwrap()[&id]),
         serde_json::json!(next[0])
     );
     due(&s, &at(&now, 1801)).unwrap();

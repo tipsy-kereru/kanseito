@@ -254,6 +254,14 @@ fn operator_pairing_scoped_bot_and_real_device_receipts() {
     cli(home, &["device", "list"], 2);
     server.operator(json!({"op":"revoke","id":a})).unwrap();
     assert!(peer.call("sync", json!({"after":0})).is_err());
+    let console = server.operator(json!({"op":"console"})).unwrap();
+    assert_eq!(console["schedules"], json!([]));
+    assert_eq!(console["occurrences"], json!([]));
+    assert_eq!(console["devices"][0]["id"], b);
+    assert_eq!(
+        server.operator(json!({"op":"schedule.list"})).unwrap(),
+        json!([])
+    );
 }
 fn eventually(mut condition: impl FnMut() -> bool) {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(12);

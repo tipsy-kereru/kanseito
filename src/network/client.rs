@@ -46,7 +46,6 @@ pub struct Status {
 pub struct Client {
     home: PathBuf,
     db: Mutex<Connection>,
-    enrolling: Mutex<()>,
 }
 fn enqueue(
     db: &Connection,
@@ -244,18 +243,20 @@ impl Client {
     pub fn open(home: &Path) -> Result<Arc<Self>> {
         let db = connect(home, "managed.sqlite")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS future(id TEXT PRIMARY KEY,aid TEXT,due INTEGER,v TEXT, UNIQUE(aid,due)); CREATE INDEX IF NOT EXISTS due_time ON future(due); CREATE TABLE IF NOT EXISTS outbox(n INTEGER PRIMARY KEY AUTOINCREMENT,v TEXT);") .db()?;
+        // Quarantine in place so rejected confirmations still count as undelivered obligations.
+        db.execute_batch("CREATE INDEX IF NOT EXISTS outbox_ready ON outbox(n) WHERE json_extract(v,'$.rejected') IS NULL;
+                          CREATE INDEX IF NOT EXISTS outbox_rejected ON outbox(n) WHERE json_extract(v,'$.rejected') IS NOT NULL;").db()?;
+        let registration = get::<Enrollment>(&db, "config", "enrollment")?;
         let me = Arc::new(Self {
             home: home.join("peer"),
             db: Mutex::new(db),
-            enrolling: Mutex::new(()),
         });
-        if get::<Enrollment>(&*me.db.lock().db()?, "config", "enrollment")?.is_some() {
-            me.spawn();
+        if let Some(e) = registration {
+            me.spawn(&e.id);
         }
         Ok(me)
     }
     pub fn enroll(self: &Arc<Self>, invite: &str, name: &str, modes: Vec<Ack>) -> Result<String> {
-        let _guard = self.enrolling.lock().db()?;
         require(
             valid(name) && !modes.is_empty() && !modes.contains(&Ack::LocalPin),
             INVALID,
@@ -280,22 +281,25 @@ impl Client {
             source: link::server_identity(invite)?,
         };
         put(&*self.db.lock().db()?, "config", "enrollment", &binding)?;
-        self.spawn();
+        self.spawn(&id);
         Ok(id)
     }
     pub fn forget(&self, expected: &str) -> Result<()> {
-        let _guard = self.enrolling.lock().db()?;
         let mut db = self.db.lock().db()?;
         let tx = db.transaction().db()?;
         require(enrolled(&tx)?.id == expected, STALE)?;
-        tx.execute_batch("UPDATE kv SET kind='unacknowledged' WHERE kind='alert'; DELETE FROM kv WHERE kind IN ('config','consumed'); DELETE FROM future; DELETE FROM outbox;").db()?;
+        tx.execute_batch("UPDATE kv SET kind='unacknowledged' WHERE kind='alert';
+            INSERT INTO kv(kind,k,v) SELECT 'unacknowledged','report:'||n,json_remove(v,'$.decision') FROM outbox
+                WHERE json_extract(v,'$.kind') IN ('user_confirmed','decision_applied');
+            DELETE FROM kv WHERE kind IN ('config','consumed'); DELETE FROM future; DELETE FROM outbox;").db()?;
         link::Peer::forget(&self.home)?;
         tx.commit().db()
     }
-    fn spawn(self: &Arc<Self>) {
+    fn spawn(self: &Arc<Self>, id: &str) {
         for poll in [false, true] {
             let weak = Arc::downgrade(self);
-            thread::spawn(move || worker(weak, poll));
+            let id = id.to_owned();
+            thread::spawn(move || worker(weak, poll, id));
         }
     }
     pub fn tick(&self) -> Result<Status> {
@@ -319,6 +323,10 @@ impl Client {
                 .collect::<Result<Vec<Slot>>>()?
         };
         let pending = list(&tx, "alert")?;
+        let rejected: Option<String> = tx.query_row(
+            "SELECT json_extract(v,'$.rejected') FROM outbox WHERE json_extract(v,'$.rejected') IS NOT NULL ORDER BY n DESC LIMIT 1",
+            [], |r| r.get(0),
+        ).optional().db()?;
         let online =
             s.error.is_none() && s.last.is_some_and(|t| now.as_second() - t.as_second() < 60);
         tx.commit().db()?;
@@ -328,7 +336,9 @@ impl Client {
             source: e.source,
             last: s.last,
             online,
-            error: s.error,
+            error: s
+                .error
+                .or_else(|| rejected.map(|code| format!("REPORT_REJECTED: {code}"))),
             pending,
             next,
             modes: e.modes,
@@ -365,7 +375,7 @@ impl Client {
         put(&db, "alert", id, &a)
     }
     pub fn confirm(&self, id: &str, pin: &str) -> Result<()> {
-        let version = {
+        let (version, device) = {
             let mut db = self.db.lock().db()?;
             let tx = db.transaction().db()?;
             let a = get::<Alert>(&tx, "alert", id)?.ok_or(NOT_PENDING)?;
@@ -394,9 +404,9 @@ impl Client {
                         .is_some_and(|t| Timestamp::now().as_second() - t.as_second() < 60),
                 "OFFLINE",
             )?;
-            a.slot.version
+            (a.slot.version, enrolled(&tx)?.id)
         };
-        let peer = link::Peer::load(&self.home)?;
+        let peer = link::Peer::load_for(&self.home, &device)?;
         let reply = peer.call("pin", json!({"id":id,"version":version,"pin":pin}))?;
         if reply["accepted"] == true {
             Ok(())
@@ -407,21 +417,26 @@ impl Client {
         }
     }
     fn send(&self, peer: &link::Peer, id: &str) -> Result<bool> {
-        let row: Option<(i64, String)> = self
-            .db
-            .lock()
-            .db()?
-            .query_row("SELECT n,v FROM outbox ORDER BY n LIMIT 1", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional()
-            .db()?;
-        if let Some((n, v)) = row {
-            let reply = peer.call("events", serde_json::from_str(&v).db()?)?;
-            require(reply["ok"] == true, DENIED)?;
+        let row: Option<(i64, String)> = {
             let db = self.db.lock().db()?;
             require(enrolled(&db)?.id == id, STALE)?;
-            db.execute("DELETE FROM outbox WHERE n=?", [n]).db()?;
+            db.query_row("SELECT n,v FROM outbox WHERE json_extract(v,'$.rejected') IS NULL ORDER BY n LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            }).optional().db()?
+        };
+        if let Some((n, v)) = row {
+            let rejected = peer.report(serde_json::from_str(&v).db()?)?;
+            let db = self.db.lock().db()?;
+            require(enrolled(&db)?.id == id, STALE)?;
+            if let Some(code) = rejected {
+                db.execute(
+                    "UPDATE outbox SET v=json_set(v,'$.rejected',?) WHERE n=?",
+                    params![code, n],
+                )
+                .db()?;
+            } else {
+                db.execute("DELETE FROM outbox WHERE n=?", [n]).db()?;
+            }
             return Ok(true);
         }
         Ok(false)
@@ -429,8 +444,9 @@ impl Client {
     fn receive(&self, peer: &link::Peer, id: &str) -> Result<()> {
         let cursor = {
             let db = self.db.lock().db()?;
+            require(enrolled(&db)?.id == id, STALE)?;
             if db
-                .query_row("SELECT EXISTS(SELECT 1 FROM outbox)", [], |r| {
+                .query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE json_extract(v,'$.rejected') IS NULL)", [], |r| {
                     r.get::<_, bool>(0)
                 })
                 .db()?
@@ -461,34 +477,27 @@ impl Client {
         tx.commit().db()
     }
 }
-fn worker(weak: Weak<Client>, poll: bool) {
-    let Some(device) = weak
-        .upgrade()
-        .and_then(|me| enrolled(&*me.db.lock().ok()?).ok())
-    else {
-        return;
-    };
+fn worker(weak: Weak<Client>, poll: bool, id: String) {
     let mut peer = None;
     let mut delay = 1u64;
     while let Some(me) = weak.upgrade() {
         if !me
             .db
             .lock()
-            .is_ok_and(|db| enrolled(&db).is_ok_and(|e| e.id == device.id))
+            .is_ok_and(|db| enrolled(&db).is_ok_and(|e| e.id == id))
         {
             break;
         }
         let result: Result<bool> = (|| {
             if peer.is_none() {
-                let _guard = me.enrolling.lock().db()?;
-                peer = Some(link::Peer::load(&me.home)?);
+                peer = Some(link::Peer::load_for(&me.home, &id)?);
             }
             let p = peer.as_ref().ok_or(STORAGE)?;
             if poll {
-                me.receive(p, &device.id)?;
+                me.receive(p, &id)?;
                 Ok(false)
             } else {
-                me.send(p, &device.id)
+                me.send(p, &id)
             }
         })();
         let wait = match result {
@@ -500,7 +509,7 @@ fn worker(weak: Weak<Client>, poll: bool) {
             Err(err) => {
                 peer = None;
                 if let Ok(db) = me.db.lock()
-                    && enrolled(&db).is_ok_and(|e| e.id == device.id)
+                    && enrolled(&db).is_ok_and(|e| e.id == id)
                     && let Ok(mut s) = synced(&db)
                 {
                     s.error = Some(

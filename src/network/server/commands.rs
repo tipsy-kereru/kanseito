@@ -417,6 +417,7 @@ pub(super) fn execute(
             }
             mode = Some(i.slot.ack);
             require(r.if_version == Some(i.slot.version), STALE)?;
+            let mut reissued = None;
             match r.op.as_str() {
                 "occurrence.release" => {
                     require(valid(&r.reason), INVALID)?;
@@ -463,7 +464,7 @@ pub(super) fn execute(
                         i.slot.ack == Ack::Pin && i.state == Receipt::Displayed,
                         NOT_PENDING,
                     )?;
-                    new_pin(db, home, &i.slot)?;
+                    reissued = Some(new_pin(db, home, &i.slot)?);
                 }
                 _ => return Err(DENIED.into()),
             }
@@ -473,7 +474,16 @@ pub(super) fn execute(
                 event(db, &r.op, &i, now)?;
             }
             touched.push(r.device.clone());
-            json!({"occurrenceId":r.id,"version":i.slot.version,"delivery":"pending"})
+            let mut result =
+                json!({"occurrenceId":r.id,"version":i.slot.version,"delivery":"pending"});
+            // Only the operator sees the replacement, never a preview or a stored retry.
+            if actor.is_none()
+                && !r.dry_run
+                && let Some(pin) = reissued
+            {
+                result["pin"] = Value::String(pin);
+            }
+            result
         }
     };
     if !r.dry_run {

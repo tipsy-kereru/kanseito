@@ -162,7 +162,7 @@ catalog! {
     server: ["서버", "サーバー", "服务器", "Server"];
     bind_now: ["현재 접속 주소", "現在の接続アドレス", "当前监听地址", "Current bind"];
     bind_label: ["접속 주소 (사설 LAN · Tailscale)", "接続アドレス (プライベートLAN · Tailscale)", "监听地址（私有局域网 · Tailscale）", "Bind address (private LAN · Tailscale)"];
-    bind_hint: ["공개 주소·모든 인터페이스는 쓰지 않습니다. 방화벽과 라우터는 바꾸지 않습니다.", "公開アドレス・全インターフェースは使いません。ファイアウォールとルーターは変更しません。", "不使用公网地址或所有接口。不会修改防火墙和路由器。", "No public or all-interface addresses. Firewall and router are not changed."];
+    bind_hint: ["사설 IP:포트를 쉼표로 구분하세요. 방화벽과 라우터는 바꾸지 않습니다.", "プライベートIP:ポートをカンマで区切ります。ファイアウォールとルーターは変更しません。", "请用英文逗号分隔私有 IP:端口。不会修改防火墙和路由器。", "Separate private IP:port pairs with commas. Firewall and router are not changed."];
     apply: ["적용", "適用", "应用", "Apply"];
     bind_saved: ["접속 주소를 저장했습니다.", "接続アドレスを保存しました。", "已保存监听地址。", "Bind address saved."];
     one_time_invite: ["일회용 초대", "ワンタイム招待", "一次性邀请", "One-time invite"];
@@ -198,7 +198,7 @@ catalog! {
     profile_expired: ["만료", "期限切れ", "已过期", "EXPIRED"];
     withdraw: ["철회", "取消", "撤销", "Revoke"];
     hours: ["허용 시간", "許可時間", "允许时段", "Hours"];
-    hours_hint: ["서버 시각 · 시작 > 끝이면 자정을 넘깁니다", "サーバー時刻 · 開始 > 終了なら日付をまたぎます", "服务器时间 · 开始 > 结束 表示跨午夜", "Server time · start > end wraps midnight"];
+    hours_hint: ["서버 시각 · 시작은 끝보다 빨라야 합니다", "サーバー時刻 · 開始は終了より前", "服务器时间 · 开始必须早于结束", "Server time · start must precede end"];
     start_hour: ["시작 시", "開始時", "开始时", "Start hour"];
     end_hour: ["끝 시", "終了時", "结束时", "End hour"];
     rights: ["권한", "権限", "权限", "Rights"];
@@ -208,7 +208,7 @@ catalog! {
     granted: ["허용", "許可", "允许", "Granted"];
     no_right: ["권한 없음", "権限なし", "无权限", "None"];
     limit: ["빈도 상한", "頻度上限", "频率上限", "Rate limit"];
-    limit_hint: ["시간당 쓰기 1–1000", "1時間あたり書込 1–1000", "每小时写入 1–1000", "writes per hour 1–1000"];
+    limit_hint: ["시간당 쓰기 1–3600", "1時間あたり書込 1–3600", "每小时写入 1–3600", "writes per hour 1–3600"];
     per_hour(n): ["시간당 {n}회", "1時間 {n}回", "每小时 {n} 次", "{n} per hour"];
     expires: ["만료", "期限", "到期", "Expires"];
     days_hint: ["일 후 만료 (1–365)", "日後に期限 (1–365)", "天后到期（1–365）", "days from now (1–365)"];
@@ -710,10 +710,10 @@ pub fn draft_error(e: DraftError) -> String {
 pub fn bind_error(e: BindError) -> String {
     match e {
         BindError::Format => pick([
-            "주소:포트 형식으로 입력하세요.",
-            "アドレス:ポート の形式で入力してください。",
-            "请按 地址:端口 格式输入。",
-            "Enter address:port.",
+            "중복 없이 IP:포트를 최대 8개까지 입력하세요. 호스트명은 쓸 수 없습니다.",
+            "IP:ポートは重複なしで最大8件です。ホスト名は使えません。",
+            "最多输入 8 个不同的 IP:端口。不支持主机名。",
+            "Enter up to 8 distinct IP:port pairs. Hostnames are not supported.",
         ]),
         BindError::Port => pick([
             "포트는 1–65535입니다.",
@@ -739,10 +739,10 @@ pub fn bind_error(e: BindError) -> String {
 pub fn profile_error(e: ProfileError) -> String {
     match e {
         ProfileError::Name => pick([
-            "이름은 소문자·숫자·-·_ 1–32자입니다.",
-            "名前は小文字・数字・-・_ の1–32文字です。",
-            "名称为 1–32 位小写字母、数字、- 或 _。",
-            "Name: 1–32 lowercase letters, digits, - or _.",
+            "이름은 소문자·숫자·-·_ 1–32자이며 예약어는 쓸 수 없습니다.",
+            "名前は小文字・数字・-・_ の1–32文字で、予約語は使えません。",
+            "名称为 1–32 位小写字母、数字、- 或 _，不能使用保留字。",
+            "Name: 1–32 lowercase letters, digits, - or _. No reserved names.",
         ]),
         ProfileError::Taken => pick([
             "같은 이름의 프로필이 있습니다.",
@@ -769,16 +769,16 @@ pub fn profile_error(e: ProfileError) -> String {
             "Pick at least one dismissal mode.",
         ]),
         ProfileError::Hours => pick([
-            "허용 시간은 시작 0–23, 끝 1–24이며 같을 수 없습니다.",
-            "許可時間は開始0–23・終了1–24で、同じにはできません。",
-            "允许时段：开始 0–23，结束 1–24，且不能相同。",
-            "Hours: start 0–23, end 1–24, not equal.",
+            "시작(0–23)은 끝(1–24)보다 빨라야 합니다.",
+            "開始(0–23)は終了(1–24)より前にしてください。",
+            "开始（0–23）必须早于结束（1–24）。",
+            "Start (0–23) must precede end (1–24).",
         ]),
         ProfileError::Limit => pick([
-            "빈도 상한은 1–1000입니다.",
-            "頻度上限は 1–1000 です。",
-            "频率上限为 1–1000。",
-            "Rate limit must be 1–1000.",
+            "빈도 상한은 1–3600입니다.",
+            "頻度上限は 1–3600 です。",
+            "频率上限为 1–3600。",
+            "Rate limit must be 1–3600.",
         ]),
         ProfileError::Expiry => pick([
             "만료는 1–365일입니다.",

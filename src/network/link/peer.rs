@@ -17,7 +17,7 @@ use super::{
 use crate::network::secret;
 
 // A late poll must not recreate a removed credential or replace a new enrollment.
-static PEER_WRITE: Mutex<()> = Mutex::new(());
+static PEER_WRITE: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
 const KEY_PURPOSE: &str = "link-device-key";
 const CLAIM_PURPOSE: &str = "link-enroll-claim";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -37,6 +37,18 @@ struct Saved {
     claim: String,
     #[serde(default)]
     cert: Option<String>,
+}
+
+fn save_approval(path: &Path, approved: Saved) -> Result<Saved, String> {
+    let _guard = PEER_WRITE.lock().map_err(|_| "STORAGE_ERROR")?;
+    let current = read_json::<Saved>(path)?
+        .filter(|s| s.id == approved.id)
+        .ok_or("NOT_ENROLLED")?;
+    if current.cert.is_some() {
+        return Ok(current);
+    }
+    write_json(path, &approved)?;
+    Ok(approved)
 }
 
 /// 승인된 기기 연결.
@@ -81,13 +93,25 @@ impl Peer {
             "modes": modes,
             "tz": tz,
         });
-        let reply = request(
-            &pki::client_config(pin, None)?,
-            &inv.a,
-            "POST",
-            "/v1/enrollments",
-            Some(&body),
-        )?;
+        let cfg = pki::client_config(pin, None)?;
+        {
+            let mut pending = PEER_WRITE.lock().map_err(|_| "STORAGE_ERROR")?;
+            if pending.iter().any(|(p, _)| p == &path) || read_json::<Saved>(&path)?.is_some() {
+                return Err("ALREADY_ENROLLED".into());
+            }
+            pending.push((path.clone(), id.clone()));
+        }
+        let result = request(&cfg, &inv.a, "POST", "/v1/enrollments", Some(&body));
+        let mut pending = PEER_WRITE.lock().map_err(|_| "STORAGE_ERROR")?;
+        let index = pending
+            .iter()
+            .position(|(p, i)| p == &path && i == &id)
+            .ok_or("NOT_ENROLLED")?;
+        pending.swap_remove(index);
+        let reply = result?;
+        if read_json::<Saved>(&path)?.is_some() {
+            return Err("ALREADY_ENROLLED".into());
+        }
         let addrs = reply.addrs.clone().unwrap_or(inv.a);
         if reply.json()?.get("id").and_then(Value::as_str) != Some(id.as_str()) {
             return Err("ID_MISMATCH".into());
@@ -133,7 +157,7 @@ impl Peer {
                     if let Some(a) = addrs {
                         s.addrs = a;
                     }
-                    write_json(&path, &s)?;
+                    s = save_approval(&path, s)?;
                 }
                 _ => return Err("REJECTED".into()),
             }
@@ -148,8 +172,25 @@ impl Peer {
         })
     }
 
+    pub(in crate::network) fn load_for(home: &Path, id: &str) -> Result<Self, String> {
+        let peer = Self::load(home)?;
+        if peer.lock()?.id != id {
+            return Err("NOT_ENROLLED".into());
+        }
+        Ok(peer)
+    }
+
+    /// Only explicit application rejections are terminal; even the same code on 5xx is retryable.
+    pub(in crate::network) fn report(&self, payload: Value) -> Result<Option<String>, String> {
+        self.exchange("events", payload)?.report_result()
+    }
+
     /// `op`: "sync"(`{after:u64}`), "events", "pin"(`id` 포함). 성공 시 서버 처리기의 JSON, 실패 시 오류 코드.
     pub fn call(&self, op: &str, payload: Value) -> Result<Value, String> {
+        self.exchange(op, payload)?.json()
+    }
+
+    fn exchange(&self, op: &str, payload: Value) -> Result<Reply, String> {
         let (method, path, body) = match op {
             "sync" => {
                 let after = payload
@@ -185,13 +226,14 @@ impl Peer {
                 write_json(&path, &*s)?;
             }
         }
-        reply.json()
+        Ok(reply)
     }
 
     /// 이 기기의 연결 정보를 지운다(서버 기록은 서버에서 폐기).
     pub fn forget(home: &Path) -> Result<(), String> {
-        let _guard = PEER_WRITE.lock().map_err(|_| "STORAGE_ERROR")?;
+        let mut pending = PEER_WRITE.lock().map_err(|_| "STORAGE_ERROR")?;
         let path = file(home, PEER_FILE);
+        pending.retain(|(p, _)| p != &path);
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -221,6 +263,21 @@ pub(super) struct Reply {
 }
 
 impl Reply {
+    fn report_result(&self) -> Result<Option<String>, String> {
+        use crate::network::{DENIED, INVALID, NOT_PENDING, STALE};
+        match self.json() {
+            Ok(v) if v["ok"] == true => Ok(None),
+            Ok(_) => Err("INVALID_RESPONSE".into()),
+            Err(code)
+                if self.status == 422
+                    && matches!(code.as_str(), STALE | NOT_PENDING | INVALID | DENIED) =>
+            {
+                Ok(Some(code))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// 2xx면 JSON 본문, 아니면 서버 오류 코드(없으면 `HTTP <상태>`).
     pub(super) fn json(&self) -> Result<Value, String> {
         if (200..300).contains(&self.status) {
@@ -343,4 +400,56 @@ fn parse_head(head: &[u8]) -> Result<(u16, usize, Option<Vec<String>>), String> 
         }
     }
     Ok((status, len.ok_or_else(invalid)?, addrs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_event_rejections_are_terminal() {
+        for (status, code) in [
+            (500, "FORBIDDEN"),
+            (403, "REVOKED"),
+            (429, "RATE_LIMITED"),
+            (422, "TIMEOUT"),
+            (422, "STORAGE_ERROR"),
+            (422, "UNKNOWN"),
+        ] {
+            let reply = Reply {
+                status,
+                addrs: None,
+                body: json!({"error":code}).to_string().into_bytes(),
+            };
+            assert_eq!(reply.report_result(), Err(code.into()));
+        }
+    }
+
+    #[test]
+    fn late_approval_cannot_restore_or_replace_a_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(dir.path(), PEER_FILE);
+        let mut saved = Saved {
+            id: "old".into(),
+            addrs: vec![],
+            pin: String::new(),
+            key: String::new(),
+            claim: String::new(),
+            cert: None,
+        };
+        write_json(&path, &saved).unwrap();
+        Peer::forget(dir.path()).unwrap();
+        let approved = Saved {
+            cert: Some("late".into()),
+            ..saved.clone()
+        };
+        assert!(save_approval(&path, approved.clone()).is_err());
+        assert!(!path.exists());
+        saved.id = "new".into();
+        write_json(&path, &saved).unwrap();
+        assert!(save_approval(&path, approved).is_err());
+        let current = read_json::<Saved>(&path).unwrap().unwrap();
+        assert_eq!(current.id, "new");
+        assert!(current.cert.is_none());
+    }
 }
