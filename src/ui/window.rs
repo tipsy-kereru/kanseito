@@ -140,7 +140,7 @@ impl Modal {
             Modal::DeleteConfirm(d) => d.focus_order(),
             Modal::ClearDoneConfirm(c) => c.focus_order(),
             Modal::QuitConfirm(q) => q.focus_order(),
-            Modal::Settings(s) => s.read(cx).focus_order(),
+            Modal::Settings(s) => s.read(cx).focus_order(cx),
             Modal::Pin(p) => p.read(cx).focus_order(cx),
         }
     }
@@ -1465,8 +1465,7 @@ impl Main {
         }
         let loaded = settings::load(self.ctx.store.dir());
         let home = self.ctx.store.dir().to_path_buf();
-        let dlg =
-            cx.new(|cx| SettingsDialogView::new(loaded.settings, loaded.error, &home, window, cx));
+        let dlg = cx.new(|cx| SettingsDialogView::new(loaded, &home, window, cx));
         self.modals.push(Modal::Settings(dlg));
         debug_notify::inc_main();
         cx.notify();
@@ -1956,6 +1955,7 @@ impl Main {
                         .into_any_element(),
                     HudButton::new("settings-save", tr::save(), "SAVE")
                         .go()
+                        .disabled(cx.global::<Runtime>().switching)
                         .theme(t)
                         .track_focus(&save_fh)
                         .accessibility_id("settings-save")

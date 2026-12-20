@@ -548,6 +548,7 @@ impl Panel {
                         },
                     )
                     .danger()
+                    .click_only()
                     .on_click(cx.listener(|p, _, w, cx| {
                         if p.confirm_forget {
                             let id = p.status.device.clone();

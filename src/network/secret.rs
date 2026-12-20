@@ -6,9 +6,12 @@ use std::{fs, path::Path};
 
 const LOCKED: &str = "KEY_UNAVAILABLE";
 
+fn label(purpose: &str) -> String {
+    format!("{:x}", Sha256::digest(purpose.as_bytes()))
+}
+
 pub fn key(home: &Path, purpose: &str) -> Result<[u8; 32], String> {
     fs::create_dir_all(home).map_err(|_| LOCKED)?;
-    let label = format!("{:x}", Sha256::digest(purpose.as_bytes()));
     let lock = fs::File::options()
         .create(true)
         .truncate(false)
@@ -17,11 +20,11 @@ pub fn key(home: &Path, purpose: &str) -> Result<[u8; 32], String> {
         .open(home.join("keys.lock"))
         .map_err(|_| LOCKED)?;
     lock.lock().map_err(|_| LOCKED)?;
-    platform_key(home, &label)
+    platform_key(home, &label(purpose), true)
 }
 
 #[cfg(windows)]
-fn platform_key(home: &Path, label: &str) -> Result<[u8; 32], String> {
+fn platform_key(home: &Path, label: &str, create: bool) -> Result<[u8; 32], String> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::{
         Foundation::LocalFree,
@@ -33,8 +36,10 @@ fn platform_key(home: &Path, label: &str) -> Result<[u8; 32], String> {
     let existing = path.try_exists().map_err(|_| LOCKED)?;
     let mut bytes = if existing {
         fs::read(&path).map_err(|_| LOCKED)?
-    } else {
+    } else if create {
         rand::random::<[u8; 32]>().to_vec()
+    } else {
+        return Err(LOCKED.into());
     };
     let input = CRYPT_INTEGER_BLOB {
         cbData: bytes.len().try_into().map_err(|_| LOCKED)?,
@@ -85,7 +90,7 @@ fn platform_key(home: &Path, label: &str) -> Result<[u8; 32], String> {
 }
 
 #[cfg(target_os = "macos")]
-fn platform_key(home: &Path, label: &str) -> Result<[u8; 32], String> {
+fn platform_key(home: &Path, label: &str, create: bool) -> Result<[u8; 32], String> {
     use security_framework::passwords::{get_generic_password, set_generic_password};
     let account = format!(
         "{:x}-{label}",
@@ -94,7 +99,7 @@ fn platform_key(home: &Path, label: &str) -> Result<[u8; 32], String> {
     let service = "kanseito.network";
     match get_generic_password(service, &account) {
         Ok(data) => data.try_into().map_err(|_| LOCKED.into()),
-        Err(e) if e.code() == -25300 => {
+        Err(e) if create && e.code() == -25300 => {
             let fresh = rand::random::<[u8; 32]>();
             set_generic_password(service, &account, &fresh).map_err(|_| LOCKED)?;
             Ok(fresh)
@@ -104,12 +109,11 @@ fn platform_key(home: &Path, label: &str) -> Result<[u8; 32], String> {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn platform_key(_: &Path, _: &str) -> Result<[u8; 32], String> {
+fn platform_key(_: &Path, _: &str, _: bool) -> Result<[u8; 32], String> {
     Err(LOCKED.into())
 }
 
-fn cipher(home: &Path, purpose: &str) -> Result<LessSafeKey, String> {
-    let key = key(home, "sealing")?;
+fn cipher(key: [u8; 32], purpose: &str) -> Result<LessSafeKey, String> {
     let subkey = ring::hmac::sign(
         &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key),
         purpose.as_bytes(),
@@ -125,7 +129,7 @@ pub fn seal(home: &Path, purpose: &str, plain: &[u8]) -> Result<Vec<u8>, String>
     let mut result = Vec::with_capacity(plain.len() + 28);
     result.extend_from_slice(&iv);
     result.extend_from_slice(plain);
-    let tag = cipher(home, purpose)?
+    let tag = cipher(key(home, "sealing")?, purpose)?
         .seal_in_place_separate_tag(
             Nonce::assume_unique_for_key(iv),
             Aad::empty(),
@@ -136,10 +140,73 @@ pub fn seal(home: &Path, purpose: &str, plain: &[u8]) -> Result<Vec<u8>, String>
     Ok(result)
 }
 
+// Never create a replacement key or wait on the creator's keys.lock while reading.
+fn sealing_key(home: &Path) -> Result<[u8; 32], String> {
+    platform_key(home, &label("sealing"), false)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn bounded_lookup(
+    timeout: std::time::Duration,
+    lookup: impl FnOnce() -> Result<[u8; 32], String> + Send + 'static,
+) -> Result<[u8; 32], String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("kanseito-keychain".into())
+        .spawn(move || {
+            let _ = tx.send(lookup());
+        })
+        .map_err(|_| LOCKED)?;
+    rx.recv_timeout(timeout).map_err(|_| LOCKED)?
+}
+
+#[cfg(target_os = "macos")]
+fn cli_key(home: &Path) -> Result<[u8; 32], String> {
+    use security_framework::os::macos::keychain::SecKeychain;
+    use std::sync::Mutex;
+    // The interaction setting is process-wide. Only the standalone CLI may change it.
+    static INTERACTION: Mutex<()> = Mutex::new(());
+    let home = home.to_owned();
+    bounded_lookup(std::time::Duration::from_secs(5), move || {
+        let _guard = INTERACTION.lock().map_err(|_| LOCKED)?;
+        let _no_ui = if SecKeychain::user_interaction_allowed().map_err(|_| LOCKED)? {
+            Some(SecKeychain::disable_user_interaction().map_err(|_| LOCKED)?)
+        } else {
+            None
+        };
+        sealing_key(&home)
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+use sealing_key as cli_key;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum OpenError {
+    KeyUnavailable,
+    DecryptFailed,
+}
+
+pub(super) fn open_non_interactive(
+    home: &Path,
+    purpose: &str,
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, OpenError> {
+    if ciphertext.len() < 28 {
+        return Err(OpenError::DecryptFailed);
+    }
+    let key = cli_key(home).map_err(|_| OpenError::KeyUnavailable)?;
+    decrypt(key, purpose, ciphertext).map_err(|_| OpenError::DecryptFailed)
+}
+
 pub fn open(home: &Path, purpose: &str, ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    decrypt(sealing_key(home)?, purpose, ciphertext)
+}
+
+fn decrypt(key: [u8; 32], purpose: &str, ciphertext: &[u8]) -> Result<Vec<u8>, String> {
     let (iv, body) = ciphertext.split_at_checked(12).ok_or(LOCKED)?;
     let mut data = body.to_vec();
-    let count = cipher(home, purpose)?
+    let count = cipher(key, purpose)?
         .open_in_place(
             Nonce::try_assume_unique_for_key(iv).map_err(|_| LOCKED)?,
             Aad::empty(),
@@ -149,4 +216,47 @@ pub fn open(home: &Path, purpose: &str, ciphertext: &[u8]) -> Result<Vec<u8>, St
         .len();
     data.truncate(count);
     Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_does_not_wait_for_a_blocked_key_provider() {
+        use std::time::Duration;
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let result = bounded_lookup(Duration::from_millis(50), move || {
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            Ok([1; 32])
+        });
+        drop(release);
+        assert_eq!(result, Err(LOCKED.into()));
+        assert_eq!(
+            bounded_lookup(Duration::from_secs(5), || Ok([2; 32])),
+            Ok([2; 32])
+        );
+    }
+
+    #[test]
+    fn cli_only_opens_existing_keys_for_the_original_purpose() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        assert_eq!(
+            open_non_interactive(home, "a", &[0; 60]),
+            Err(OpenError::KeyUnavailable)
+        );
+        assert_eq!(fs::read_dir(home).unwrap().count(), 0);
+        let mut sealed = seal(home, "a", b"test").unwrap();
+        assert_eq!(open_non_interactive(home, "a", &sealed).unwrap(), b"test");
+        assert_eq!(
+            open_non_interactive(home, "b", &sealed),
+            Err(OpenError::DecryptFailed)
+        );
+        sealed[12] ^= 1;
+        assert_eq!(
+            open_non_interactive(home, "a", &sealed),
+            Err(OpenError::DecryptFailed)
+        );
+    }
 }

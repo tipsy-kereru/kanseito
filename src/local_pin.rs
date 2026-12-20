@@ -438,6 +438,9 @@ fn build_slots(
     rows: &[Timestamp],
     pins: &[&str],
 ) -> Result<Vec<Slot>> {
+    if pins.len() > rows.len() {
+        return Err(PinError::Stale.into());
+    }
     check_pins(pins)?;
     let old: BTreeMap<Timestamp, &Slot> = book
         .guards

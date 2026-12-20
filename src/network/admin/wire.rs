@@ -17,8 +17,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
 type HmacSha = Hmac<sha2::Sha256>;
 pub type Handler = Arc<dyn Fn(&str, Value) -> Result<Value, String> + Send + Sync>;
@@ -144,17 +144,32 @@ pub fn revoke(home: &Path, name: &str) -> Result<(), String> {
     }
 }
 
-/// `Ok(None)`: 발급된 키 없음.
-fn load_key(home: &Path, name: &str) -> Result<Option<[u8; KEY]>, String> {
+/// `Ok(None)`: 발급된 키 없음. CLI는 승인 창이나 키 생성 락을 기다리지 않는다.
+fn load_key(home: &Path, name: &str, client: bool) -> Result<Option<[u8; KEY]>, Fail> {
     let sealed = match std::fs::read(key_path(home, name)) {
         Ok(b) => b,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("프로필 자격 읽기 실패: {e}")),
+        Err(e) => {
+            return Err(fail(
+                "CREDENTIAL_UNREADABLE",
+                format!("프로필 자격 읽기 실패: {e}"),
+            ));
+        }
     };
-    let plain = secret::open(home, &purpose(name), &sealed)?;
+    let purpose = purpose(name);
+    let plain = if client {
+        secret::open_non_interactive(home, &purpose, &sealed).map_err(|err| match err {
+            secret::OpenError::KeyUnavailable => fail("KEY_UNAVAILABLE", ""),
+            secret::OpenError::DecryptFailed => {
+                fail("CREDENTIAL_UNREADABLE", "프로필 자격 복호화 실패")
+            }
+        })?
+    } else {
+        secret::open(home, &purpose, &sealed).map_err(|e| fail("CREDENTIAL_UNREADABLE", e))?
+    };
     <[u8; KEY]>::try_from(plain.as_slice())
         .map(Some)
-        .map_err(|_| "프로필 자격 길이 오류".into())
+        .map_err(|_| fail("CREDENTIAL_UNREADABLE", "프로필 자격 길이 오류"))
 }
 
 fn mac(key: &[u8; KEY], label: &[u8], name: &str, nc: &[u8], ns: &[u8], body: &[u8]) -> HmacSha {
@@ -445,6 +460,15 @@ fn write_frame(s: &mut Stream, parts: &[&[u8]], deadline: Instant) -> std::io::R
 
 // ───── 서버 ─────
 
+// The unstarted closure also owns the permit: a failed spawn returns the slot on drop.
+fn admit(slots: Arc<Semaphore>, task: impl FnOnce()) -> Option<impl FnOnce()> {
+    let permit = slots.try_acquire_owned().ok()?;
+    Some(move || {
+        let _permit = permit;
+        task();
+    })
+}
+
 /// 관리 채널을 열고(bind) 반환한다. 연결마다 별도 스레드에서 인증 후 `handler(프로필, 요청)`을 부른다.
 pub fn serve(home: &Path, handler: Handler) -> Result<(), String> {
     private_dir(&home.join("admin"))?;
@@ -454,7 +478,7 @@ pub fn serve(home: &Path, handler: Handler) -> Result<(), String> {
         .name("kanseito-admin".into())
         .spawn(move || {
             let _guard = guard;
-            let active = Arc::new(AtomicUsize::new(0));
+            let slots = Arc::new(Semaphore::new(MAX_CONNS));
             for conn in listener.incoming() {
                 let conn = match conn {
                     Ok(c) => c,
@@ -464,20 +488,18 @@ pub fn serve(home: &Path, handler: Handler) -> Result<(), String> {
                         continue;
                     }
                 };
-                if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNS {
-                    active.fetch_sub(1, Ordering::SeqCst);
-                    continue; // drop = 연결 거부
-                }
-                let (home, handler, active) = (home.clone(), handler.clone(), active.clone());
-                let spawned = std::thread::Builder::new()
+                let (home, handler) = (home.clone(), handler.clone());
+                let Some(task) = admit(slots.clone(), move || {
+                    if let Err(e) = session(conn, &home, &handler) {
+                        eprintln!("관리 채널 요청 종료: {e}");
+                    }
+                }) else {
+                    continue;
+                };
+                if let Err(e) = std::thread::Builder::new()
                     .name("kanseito-admin-conn".into())
-                    .spawn(move || {
-                        if let Err(e) = session(conn, &home, &handler) {
-                            eprintln!("관리 채널 요청 종료: {e}");
-                        }
-                        active.fetch_sub(1, Ordering::SeqCst);
-                    });
-                if let Err(e) = spawned {
+                    .spawn(task)
+                {
                     eprintln!("관리 채널 스레드 생성 실패: {e}");
                 }
             }
@@ -498,11 +520,11 @@ fn session(mut conn: Stream, home: &Path, handler: &Handler) -> Result<(), Strin
         .filter(|n| nc.len() == NONCE && valid_profile(n))
         .ok_or("인사 형식 오류")?;
     // 없는 프로필도 같은 흐름(무작위 키)으로 처리해 클라이언트 쪽에서 똑같이 실패하게 한다.
-    let key = match load_key(home, name) {
+    let key = match load_key(home, name, false) {
         Ok(Some(k)) => k,
         Ok(None) => random_key(),
         Err(e) => {
-            eprintln!("프로필 {name} 자격을 열 수 없음: {e}");
+            eprintln!("프로필 {name} 자격을 열 수 없음: {}", e.diag);
             random_key()
         }
     };
@@ -558,14 +580,12 @@ fn parse_request(body: &[u8]) -> Result<Value, &'static str> {
 
 /// 요청 한 건을 보내고 원시 data를 받는다. 서버 신원을 확인하기 전에는 요청을 보내지 않는다.
 pub fn call(home: &Path, profile: &str, req: &Value) -> Result<Value, Fail> {
-    let key = load_key(home, profile)
-        .map_err(|e| fail("CREDENTIAL_UNREADABLE", e))?
-        .ok_or_else(|| {
-            fail(
-                "NO_CREDENTIAL",
-                format!("프로필 {profile:?}의 자격 파일 없음"),
-            )
-        })?;
+    let key = load_key(home, profile, true)?.ok_or_else(|| {
+        fail(
+            "NO_CREDENTIAL",
+            format!("프로필 {profile:?}의 자격 파일 없음"),
+        )
+    })?;
     let body = serde_json::to_vec(req).map_err(|e| fail("INVALID_INPUT", e))?;
     if body.len() > MAX_REQUEST {
         return Err(fail(
@@ -769,9 +789,9 @@ mod tests {
         assert!(call(p, "dinner", &op("status")).is_ok());
 
         // 교체: 옛 키를 가진 클라이언트는 서버 증명을 확인하지 못해 요청을 보내지 않는다.
-        let old = load_key(p, "dinner").unwrap().unwrap();
+        let old = load_key(p, "dinner", false).ok().unwrap().unwrap();
         issue(p, "dinner").unwrap();
-        assert_ne!(old, load_key(p, "dinner").unwrap().unwrap());
+        assert_ne!(old, load_key(p, "dinner", false).ok().unwrap().unwrap());
         assert!(call(p, "dinner", &op("status")).is_ok());
         let mut s = Stream::connect(endpoint(p).unwrap()).unwrap();
         prepare(&s).unwrap();
@@ -847,5 +867,31 @@ mod tests {
         assert_eq!(mode(profiles_dir(p)), 0o700);
         assert_eq!(mode(key_path(p, "bot")), 0o600);
         assert_eq!(mode(sock_path(p)) & 0o077, 0);
+    }
+
+    #[test]
+    fn client_distinguishes_missing_sealing_key_from_corrupt_profile_key() {
+        let orphan = home();
+        let dir = profiles_dir(orphan.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(key_path(orphan.path(), "orphan"), vec![0u8; 60]).unwrap();
+        let err = call(orphan.path(), "orphan", &op("status")).unwrap_err();
+        assert_eq!(err.code, "KEY_UNAVAILABLE");
+
+        let h = home();
+        issue(h.path(), "dinner").unwrap();
+        std::fs::write(key_path(h.path(), "dinner"), vec![0u8; 60]).unwrap();
+        let err = call(h.path(), "dinner", &op("status")).unwrap_err();
+        assert_eq!(err.code, "CREDENTIAL_UNREADABLE");
+    }
+
+    #[test]
+    fn unstarted_connection_releases_its_slot() {
+        let slots = Arc::new(Semaphore::new(1));
+        let pending = admit(slots.clone(), || panic!("must not run")).unwrap();
+        assert!(admit(slots.clone(), || {}).is_none());
+        drop(pending);
+        admit(slots.clone(), || {}).unwrap()();
+        assert_eq!(slots.available_permits(), 1);
     }
 }

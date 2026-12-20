@@ -1,6 +1,6 @@
 //! 서버 측 기기 연결: 초대·등록 대기·승인·폐기와 기기 요청 처리(Axum + rustls 상호 TLS).
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -32,7 +32,9 @@ const INVITE_TTL: i64 = 300;
 const PENDING_TTL: i64 = 3_600;
 const CERT_TTL: i64 = 365 * 86_400;
 const MAX_INVITES: usize = 8;
-const MAX_CONNS: usize = 64;
+const MAX_DEVICE_CONNS: usize = 64;
+pub(super) const MAX_ANONYMOUS: usize = 16;
+pub(super) const MAX_ANONYMOUS_PER_IP: usize = 4;
 const MAX_BODY: usize = 256 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -106,9 +108,27 @@ pub(super) struct Shared {
     pub(super) addrs: Vec<String>,
     addrs_header: HeaderValue,
     pub(super) book: Mutex<Book>,
+    anonymous: Mutex<Vec<IpAddr>>,
+    device_slots: Semaphore,
     handler: Handler,
     /// 폐기 때마다 증가. 열린 연결이 자기 기기 상태를 다시 확인한다.
     epoch: watch::Sender<u64>,
+}
+
+// 핸드셰이크 중이거나 인증서 없이 등록하는 연결. 모든 리스너가 같은 한도를 쓴다.
+pub(super) struct Anonymous {
+    shared: Arc<Shared>,
+    ip: IpAddr,
+}
+
+impl Drop for Anonymous {
+    fn drop(&mut self) {
+        if let Ok(mut ips) = self.shared.anonymous.lock()
+            && let Some(i) = ips.iter().position(|&ip| ip == self.ip)
+        {
+            ips.swap_remove(i);
+        }
+    }
 }
 
 type Fail = (StatusCode, String);
@@ -122,6 +142,20 @@ fn bad(code: &str) -> Fail {
 }
 
 impl Shared {
+    pub(super) fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<Anonymous> {
+        let mut ips = self.anonymous.lock().ok()?;
+        if ips.len() >= MAX_ANONYMOUS
+            || ips.iter().filter(|&&p| p == ip).count() >= MAX_ANONYMOUS_PER_IP
+        {
+            return None;
+        }
+        ips.push(ip);
+        Some(Anonymous {
+            shared: self.clone(),
+            ip,
+        })
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, Book>, String> {
         self.book
             .lock()
@@ -361,12 +395,8 @@ async fn accept_loop(
     tls: TlsAcceptor,
     shared: Arc<Shared>,
     app: Router<Conn>,
-    slots: Arc<Semaphore>,
 ) {
     loop {
-        let Ok(slot) = slots.clone().acquire_owned().await else {
-            return;
-        };
         let (tcp, remote) = match listener.accept().await {
             Ok(x) => x,
             Err(e) => {
@@ -376,21 +406,13 @@ async fn accept_loop(
                 continue;
             }
         };
-        let (tls, shared, app) = (tls.clone(), shared.clone(), app.clone());
-        tokio::spawn(async move {
-            serve(tcp, remote, tls, shared, app).await;
-            drop(slot);
-        });
+        if let Some(slot) = shared.admit(remote.ip()) {
+            tokio::spawn(serve(tcp, slot, tls.clone(), app.clone()));
+        }
     }
 }
 
-async fn serve(
-    tcp: tokio::net::TcpStream,
-    remote: SocketAddr,
-    tls: TlsAcceptor,
-    shared: Arc<Shared>,
-    app: Router<Conn>,
-) {
+async fn serve(tcp: tokio::net::TcpStream, slot: Anonymous, tls: TlsAcceptor, app: Router<Conn>) {
     // 핸드셰이크 실패(지문 불일치·폐기 인증서·스캐너)와 시간 초과는 연결만 끊는다.
     let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.accept(tcp)).await else {
         return;
@@ -401,10 +423,26 @@ async fn serve(
         .peer_certificates()
         .and_then(|c| c.first())
         .map(|c| sha(c));
+    let shared = slot.shared.clone();
     let conn = Conn {
         shared: shared.clone(),
         cert,
-        ip: remote.ip(),
+        ip: slot.ip,
+    };
+    // 승인 기기의 긴 동기화는 핸드셰이크·익명 등록 한도를 점유하지 않는다.
+    let device = if let Some(c) = cert {
+        // 승인 확인과 감시 시작 사이에 폐기를 놓치지 않도록 먼저 구독한다.
+        let rx = shared.epoch.subscribe();
+        if shared.device_by_cert(&c).is_none() {
+            return;
+        }
+        let Ok(permit) = shared.device_slots.try_acquire() else {
+            return;
+        };
+        drop(slot);
+        Some((permit, c, rx))
+    } else {
+        None
     };
     let mut http = hyper::server::conn::http1::Builder::new();
     http.timer(TokioTimer::new())
@@ -414,8 +452,14 @@ async fn serve(
         TowerToHyperService::new(app.with_state(conn)),
     );
     let revoked = async {
-        match cert {
-            Some(c) => until_inactive(&shared, c).await,
+        match device {
+            Some((_permit, c, mut rx)) => {
+                while rx.changed().await.is_ok() {
+                    if shared.device_by_cert(&c).is_none() {
+                        break;
+                    }
+                }
+            }
             None => std::future::pending().await,
         }
     };
@@ -423,16 +467,6 @@ async fn serve(
     tokio::select! {
         _ = tokio::time::timeout(CONN_LIFETIME, served) => {}
         _ = revoked => {}
-    }
-}
-
-/// 인증서 기기가 비활성(폐기·만료·미승인)이 되면 끝난다.
-async fn until_inactive(shared: &Shared, cert: [u8; 32]) {
-    let mut rx = shared.epoch.subscribe();
-    while shared.device_by_cert(&cert).is_some() {
-        if rx.changed().await.is_err() {
-            return;
-        }
     }
 }
 
@@ -505,18 +539,14 @@ impl Host {
                 invites: Vec::new(),
                 hits: HashMap::new(),
             }),
+            anonymous: Mutex::new(Vec::with_capacity(MAX_ANONYMOUS)),
+            device_slots: Semaphore::new(MAX_DEVICE_CONNS),
             handler,
             epoch: watch::Sender::new(0),
         });
-        let (app, slots) = (router(), Arc::new(Semaphore::new(MAX_CONNS)));
+        let app = router();
         for l in listeners {
-            rt.spawn(accept_loop(
-                l,
-                tls.clone(),
-                shared.clone(),
-                app.clone(),
-                slots.clone(),
-            ));
+            rt.spawn(accept_loop(l, tls.clone(), shared.clone(), app.clone()));
         }
         Ok(Host {
             shared,

@@ -249,7 +249,7 @@ pub struct Body {
     /// 기기 시각 HH:MM(알람).
     #[arg(long)]
     at: Option<String>,
-    /// `--at`의 요일(mon,tue,…,sun). 없으면 한 번.
+    /// `--at`의 요일(mon,tue,…,sun). 생략하면 추가 시 한 번, 변경 시 기존 요일 유지.
     #[arg(long)]
     days: Option<String>,
     /// `--at`의 IANA 시간대(예: Asia/Seoul).

@@ -155,9 +155,9 @@ pub fn startup(home: &Path) -> Startup {
         notice: warning.map(|_| Notice::Ambiguous),
     };
     if configured != Mode::Client {
-        match client::mode_state(home, configured, false) {
-            Ok(s) if s.pending > 0 => {
-                out.active = Mode::Client;
+        match transition_state(home, configured) {
+            Ok(s) if s.mode != configured => {
+                out.active = s.mode;
                 out.notice = Some(Notice::ForcedClient { pending: s.pending });
             }
             Ok(_) => {}
@@ -167,16 +167,30 @@ pub fn startup(home: &Path) -> Startup {
     out
 }
 
-/// 저장된 모드와 디스크의 미결 의무로 만든 현재 전환 상태(서버 중지 확인은 아직 없음).
+// 시작·설정·저장이 같은 의무 판독으로 역할을 정한다. 저장된 역할이 미결 의무를 가리지 않게 한다.
+fn transition_state(home: &Path, configured: Mode) -> Result<State, String> {
+    let mut state = client::mode_state(home, configured, false)?;
+    if state.pending > 0 {
+        state.mode = Mode::Client;
+    }
+    Ok(state)
+}
+
+/// 설정 화면용 (저장·추론된 모드, 미결 의무를 반영한 전환 상태).
+pub fn snapshot(home: &Path, loaded: &settings::Loaded) -> Result<(Mode, State), String> {
+    let (configured, _) = settings::effective_mode(home, loaded);
+    Ok((configured, transition_state(home, configured)?))
+}
+
+/// 지금 디스크 상태에서의 전환 역할(서버 중지 확인은 아직 없음).
 pub fn current(home: &Path) -> Result<State, String> {
-    let (mode, _) = settings::effective_mode(home, &settings::load(home));
-    client::mode_state(home, mode, false)
+    snapshot(home, &settings::load(home)).map(|(_, state)| state)
 }
 
 /// 화면이 모드 카드마다 보여 줄 판정. 규칙은 `apply`가 정하고 여기서는 분류만 한다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// 이미 저장된 모드(적용해도 아무것도 바뀌지 않는다).
+    /// 현재 전환 역할과 같은 모드(적용해도 아무것도 바뀌지 않는다).
     Current,
     /// 적용할 수 있다.
     Allowed,
@@ -213,18 +227,17 @@ impl std::fmt::Display for SwitchError {
 }
 
 /// 설정에 작동 모드를 저장한다(적용은 다음 시작). 서버에서 나가는 경우 `server_stop_ack`는 호출자가 오프라인
-/// 영향을 사용자에게 알리고 받은 확인이다. 거부·같은 모드는 파일을 쓰지 않는다. 새 저장 모드를 돌려준다.
+/// 영향을 사용자에게 알리고 받은 확인이다. 거부·같은 역할(강제 client 포함)은 파일을 쓰지 않는다.
 pub fn switch(home: &Path, target: Mode, server_stop_ack: bool) -> Result<Mode, SwitchError> {
     let loaded = settings::load(home);
-    let (mode, _) = settings::effective_mode(home, &loaded);
-    let mut state = client::mode_state(home, mode, false).map_err(SwitchError::Storage)?;
-    if server_stop_ack && mode == Mode::Server {
+    let (_, mut state) = snapshot(home, &loaded).map_err(SwitchError::Storage)?;
+    if server_stop_ack && state.mode == Mode::Server {
         state = apply(&state, Event::AckServerStop)
             .map_err(|r| SwitchError::Rejected(r, state.pending))?;
     }
     let next = apply(&state, Event::Switch(target))
         .map_err(|r| SwitchError::Rejected(r, state.pending))?;
-    if next.mode != mode {
+    if next.mode != state.mode {
         let mut s = loaded.settings;
         s.mode = Some(next.mode);
         settings::save(home, &s).map_err(|e| SwitchError::Storage(e.to_string()))?;

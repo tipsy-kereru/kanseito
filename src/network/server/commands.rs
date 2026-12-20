@@ -1,10 +1,50 @@
 use super::*;
 
-struct Access<'a> {
+pub(super) struct Access<'a> {
     name: &'a str,
     profile: Option<Profile>,
+    required: &'static str,
+    pub(super) write: bool,
+    successes_full: bool,
+    pub(super) failures_full: bool,
 }
-impl Access<'_> {
+impl<'a> Access<'a> {
+    pub(super) fn load(
+        db: &Connection,
+        actor: Option<&'a str>,
+        r: &Request,
+        now: Timestamp,
+    ) -> Result<Self> {
+        let (required, write) = r.policy()?;
+        let profile = match actor {
+            Some(name) => Some(get::<Profile>(db, "profile", name)?.ok_or(DENIED)?),
+            None => None,
+        };
+        let name = actor.unwrap_or("operator");
+        // Include failures before the permission, input and replay checks, not just mutation errors.
+        let (successes_full, failures_full) = if write && let Some(p) = &profile {
+            let (total, ok): (u64, u64) = db
+                .query_row(
+                    "SELECT count(*), (SELECT count(*) FROM audit WHERE actor=?1 AND t>?2
+                         AND json_extract(v,'$.result')='ok') FROM audit WHERE actor=?1 AND t>?2",
+                    params![name, now.as_second() - 3600],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .db()?;
+            let limit = u64::from(p.limit);
+            (ok >= limit, total - ok >= 4 * limit)
+        } else {
+            (false, false)
+        };
+        Ok(Self {
+            name,
+            profile,
+            required,
+            write,
+            successes_full,
+            failures_full,
+        })
+    }
     fn right(&self, s: &str) -> bool {
         self.profile.as_ref().is_none_or(|p| p.permits(s))
     }
@@ -240,32 +280,23 @@ pub(super) fn stop_unissued(
 pub(super) fn execute(
     db: &Connection,
     home: &Path,
-    actor: Option<&str>,
+    auth: &Access,
     r: &Request,
     now: Timestamp,
     touched: &mut Vec<String>,
 ) -> Result<Value> {
-    let (right, write) = r.policy()?;
     let paused = get::<bool>(db, "config", "paused")?.unwrap_or(false);
-    let profile = if let Some(name) = actor {
-        let p = get::<Profile>(db, "profile", name)?.ok_or(DENIED)?;
+    if let Some(p) = &auth.profile {
         require(
-            !paused && p.active(now) && (right.is_empty() || p.permits(right)),
+            !paused && p.active(now) && (auth.required.is_empty() || p.permits(auth.required)),
             DENIED,
         )?;
-        Some(p)
-    } else {
-        None
-    };
-    let auth = Access {
-        name: actor.unwrap_or("operator"),
-        profile,
-    };
+    }
     require(r.device.is_empty() || auth.device(&r.device), DENIED)?;
-    if !write {
+    if !auth.write {
         return match r.op.as_str() {
             "automation.whoami" => Ok(json!(auth.profile)),
-            "events.list" | "audit.list" => journal(db, &auth, r, r.op == "audit.list"),
+            "events.list" | "audit.list" => journal(db, auth, r, r.op == "audit.list"),
             "status" => Ok(
                 json!({"online":true,"paused":paused,"cursor":db.query_row("SELECT coalesce(max(cursor),0) FROM events",[],|r|r.get::<_,u64>(0)).db()?}),
             ),
@@ -284,13 +315,13 @@ pub(super) fn execute(
                 audit(db, auth.name, r, &r.device, now, "ok")?;
                 Ok(json!({"pin":reveal(db,home,&i.slot)?}))
             }
-            _ => view(db, &auth, r, now),
+            _ => view(db, auth, r, now),
         };
     }
     require(r.reason.is_empty() || valid(&r.reason), INVALID)?;
     let k = format!("{}:{}", auth.name, r.request_id);
     let mut hash = String::new();
-    if let Some(p) = &auth.profile {
+    if auth.profile.is_some() {
         require(identifier(&r.request_id), INVALID)?;
         hash = digest(r)?;
         if let Some(old) = get::<Retry>(db, "retry", &k)? {
@@ -304,8 +335,7 @@ pub(super) fn execute(
             )?;
             return Ok(old.response);
         }
-        let n:u32=db.query_row("SELECT count(*) FROM audit WHERE actor=? AND t>? AND json_extract(v,'$.result')='ok'",params![auth.name,now.as_second()-3600],|r|r.get(0)).db()?;
-        require(n < p.limit, RATE)?;
+        require(!auth.successes_full && !auth.failures_full, RATE)?;
     }
     let mut owner = auth.name.to_owned();
     let mut mode = None;
@@ -327,7 +357,7 @@ pub(super) fn execute(
             let mut dev = device(db, id)?;
             require(
                 r.if_version.is_none_or(|n| n == dev.version)
-                    && (actor.is_none() || r.if_version.is_some()),
+                    && (auth.profile.is_none() || r.if_version.is_some()),
                 STALE,
             )?;
             if r.op == "device.rename" {
@@ -399,20 +429,29 @@ pub(super) fn execute(
                     patch.at.clone_from(&a.at);
                     patch.every = a.every;
                     patch.in_seconds = a.in_seconds;
-                    if patch.days.is_empty() {
-                        patch.days.clone_from(&a.days);
-                    }
+                }
+                if patch.at.is_some() && patch.days.is_none() {
+                    patch.days = Some(std::mem::take(&mut a.days));
                 }
                 patch.ack.get_or_insert(a.ack);
                 let new = Assignment::new(&patch, &dev, &owner, now)?;
                 require(auth.profile.is_none() || a.ack == new.ack, DENIED)?;
-                a = Assignment { id: a.id, ..new };
-                a.check_capacity(db)?;
+                a = Assignment {
+                    id: a.id,
+                    paused: a.paused,
+                    ..new
+                };
+                if !a.paused {
+                    a.check_capacity(db)?;
+                }
             }
             a.revision = rev;
-            a.paused = r.op == "schedule.pause";
+            if r.op == "schedule.pause" {
+                a.paused = true;
+            }
             if r.op == "schedule.resume" {
                 require(!dev.suspended, DENIED)?;
+                a.paused = false;
                 a.check_capacity(db)?;
                 let request = Request {
                     op: "schedule.add".into(),
@@ -420,7 +459,7 @@ pub(super) fn execute(
                     message: a.message.clone(),
                     ack: Some(a.ack),
                     tz: a.tz.clone(),
-                    days: a.days.clone(),
+                    days: Some(a.days.clone()),
                     at: a.at.clone(),
                     in_seconds: a.in_seconds,
                     every: a.every,
@@ -462,7 +501,7 @@ pub(super) fn execute(
                     require(valid(&r.reason), INVALID)?;
                     i.decide(
                         db,
-                        if actor.is_some() {
+                        if auth.profile.is_some() {
                             Action::Bot
                         } else {
                             Action::Operator
@@ -518,7 +557,7 @@ pub(super) fn execute(
             let mut result =
                 json!({"occurrenceId":r.id,"version":i.slot.version,"delivery":"pending"});
             // Only the operator sees the replacement, never a preview or a stored retry.
-            if actor.is_none()
+            if auth.profile.is_none()
                 && !r.dry_run
                 && let Some(pin) = reissued
             {
@@ -534,7 +573,7 @@ pub(super) fn execute(
         if touched.is_empty() {
             audit(db, auth.name, r, "", now, "ok")?;
         }
-        if actor.is_some() {
+        if auth.profile.is_some() {
             put(
                 db,
                 "retry",

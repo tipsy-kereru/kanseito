@@ -581,9 +581,8 @@ impl Draft {
                     return Err(DraftError::Days);
                 }
                 m.insert("at".into(), json!(format!("{h:02}:{mi:02}")));
-                if !days.is_empty() {
-                    m.insert("days".into(), json!(days));
-                }
+                // An empty selection explicitly clears a previous repeat when editing.
+                m.insert("days".into(), json!(days));
                 m.insert("tz".into(), json!(self.tz.trim()));
             }
             Kind::Once => {
@@ -1113,6 +1112,9 @@ mod tests {
             json!({"device":"pc-a","title":"저녁 식사","message":"밥먹어","at":"18:00",
                    "days":[1,2,3,4,5,6,7],"tz":"Asia/Seoul","ack":"pin"})
         );
+        let mut alarm = draft();
+        alarm.days.clear();
+        assert_eq!(alarm.payload(&devs).unwrap()["days"], json!([]));
         let once = Draft {
             kind: Kind::Once,
             dur: "20m".into(),

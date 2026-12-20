@@ -7,6 +7,7 @@ use super::data::{
 use super::draw::{self, DISABLED, RADIUS, S1, S2, S3, S4, S6, Theme};
 use super::fonts::{self, HudText, Ty};
 use super::i18n::{self as tr, Lang};
+use crate::ui::runtime::{self, Runtime};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, Hsla,
@@ -34,6 +35,12 @@ pub enum Screen {
     Editor,
     Link,
     Agent,
+}
+
+const MODAL_OK: &str = "m-ok";
+
+fn activation_key(key: &str) -> Option<KeyboardButton> {
+    (key != MODAL_OK).then_some(KeyboardButton::Space)
 }
 
 enum Modal {
@@ -633,6 +640,9 @@ impl ConsoleView {
     }
 
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(m) = self.modal.take() else {
             return;
         };
@@ -738,13 +748,26 @@ impl ConsoleView {
                 window,
                 cx,
             ),
-            Modal::Stop => match kanseito::home().and_then(|home| {
-                kanseito::mode::switch(&home, kanseito::mode::Mode::Local, true)
-                    .map_err(|e| e.to_string())
-            }) {
-                Ok(_) => self.done(tr::stop_saved()),
-                Err(e) => self.fail(tr::stop_failed(e)),
-            },
+            Modal::Stop => {
+                let Some(job) = runtime::switch_mode(kanseito::mode::Mode::Local, true, cx) else {
+                    self.modal = Some(Modal::Stop);
+                    return;
+                };
+                self.busy = true;
+                self.notice = None;
+                cx.spawn(async move |this, cx| {
+                    let result = job.await;
+                    let _ = this.update(cx, |v, cx| {
+                        v.busy = false;
+                        match result {
+                            Ok(_) => v.done(tr::stop_saved()),
+                            Err(e) => v.fail(tr::stop_failed(e.to_string())),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
         }
         cx.notify();
     }
@@ -964,7 +987,7 @@ impl ConsoleView {
         self.modal.is_none() || key.starts_with("m-")
     }
 
-    /// 포커스·클릭·접근성 이름을 붙인다. Enter로는 실행하지 않는다(앱 HUD N5-R1-03).
+    /// HUD N5-R1-03: Enter는 항상 차단하고, 모달 확정은 승인·해제도 포함해 클릭만 허용한다.
     fn hit(
         &mut self,
         h: Hit,
@@ -995,6 +1018,7 @@ impl ConsoleView {
         if live {
             el = el.track_focus(&fh.tab_stop(true)).tab_stop(true);
         }
+        let allowed_key = activation_key(&h.key);
         let el = el
             .id(h.key.clone())
             .role(h.role)
@@ -1007,7 +1031,7 @@ impl ConsoleView {
             .hover(move |s| s.bg(t.press))
             .on_click(cx.listener(move |v, e: &ClickEvent, w, cx| {
                 if let ClickEvent::Keyboard(k) = e
-                    && k.button == KeyboardButton::Enter
+                    && allowed_key.as_ref() != Some(&k.button)
                 {
                     return;
                 }
@@ -3468,6 +3492,7 @@ impl ConsoleView {
                 &t,
             )
         });
+        let enabled = !matches!(m, Modal::Stop) || !cx.global::<Runtime>().switching;
         let cancel = self.button(
             "m-cancel",
             tr::cancel(),
@@ -3477,9 +3502,9 @@ impl ConsoleView {
             |v, _, cx| v.close_modal(cx),
         );
         let go = self.button(
-            "m-ok",
+            MODAL_OK,
             ok,
-            (None, if danger { Btn::Danger } else { Btn::Go }, true),
+            (None, if danger { Btn::Danger } else { Btn::Go }, enabled),
             window,
             cx,
             |v, w, cx| v.confirm(w, cx),
@@ -3599,7 +3624,7 @@ impl Render for ConsoleView {
                 let stop = self.button(
                     "nav-stop",
                     tr::stop_server(),
-                    (Some("STOP"), Btn::Danger, true),
+                    (Some("STOP"), Btn::Danger, !cx.global::<Runtime>().switching),
                     window,
                     cx,
                     |v, w, cx| v.open_modal(Modal::Stop, w, cx),
@@ -3707,5 +3732,20 @@ impl Render for ConsoleView {
             .child(body)
             .child(footer)
             .children(modal)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_cannot_confirm_but_space_can_cancel() {
+        let confirm = activation_key(MODAL_OK);
+        let cancel = activation_key("m-cancel");
+        assert_ne!(confirm, Some(KeyboardButton::Enter));
+        assert_ne!(confirm, Some(KeyboardButton::Space));
+        assert_eq!(cancel, Some(KeyboardButton::Space));
+        assert_ne!(cancel, Some(KeyboardButton::Enter));
     }
 }

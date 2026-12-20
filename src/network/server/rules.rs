@@ -55,6 +55,15 @@ impl Profile {
     }
 }
 
+// Request serialization feeds stored retry hashes. Omitted days used to serialize as [];
+// an explicit empty selection (clear repeat) must not replay a partial update.
+fn digest_days<S: serde::Serializer>(days: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+    match days.as_deref() {
+        Some([]) => s.serialize_none(),
+        days => days.unwrap_or_default().serialize(s),
+    }
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(super) struct Request {
@@ -65,7 +74,8 @@ pub(super) struct Request {
     pub title: String,
     pub message: String,
     pub at: Option<String>,
-    pub days: Vec<u8>,
+    #[serde(serialize_with = "digest_days")]
+    pub days: Option<Vec<u8>>,
     pub tz: String,
     pub in_seconds: Option<u64>,
     pub every: Option<u64>,
@@ -160,7 +170,7 @@ impl Assignment {
             revision: 1,
             paused: false,
             at: req.at.clone(),
-            days: req.days.clone(),
+            days: req.days.clone().unwrap_or_default(),
             tz: if req.tz.is_empty() {
                 dev.tz.clone()
             } else {

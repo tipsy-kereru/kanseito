@@ -59,7 +59,8 @@ impl Server {
             CREATE TABLE IF NOT EXISTS codes(id TEXT PRIMARY KEY,dev TEXT,aid TEXT,due INTEGER,tag BLOB,active INTEGER);
             CREATE TABLE IF NOT EXISTS events(cursor INTEGER PRIMARY KEY AUTOINCREMENT,dev TEXT,v TEXT);
             CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY,actor TEXT,t INTEGER,dev TEXT,v TEXT);
-            CREATE INDEX IF NOT EXISTS hourly ON audit(actor,t);").db()?;
+            CREATE INDEX IF NOT EXISTS hourly ON audit(actor,t);
+            CREATE INDEX IF NOT EXISTS hourly_ok ON audit(actor,t) WHERE json_extract(v,'$.result')='ok';").db()?;
         let tx = db.unchecked_transaction().db()?;
         purge_revoked(&tx)?;
         tx.commit().db()?;
@@ -270,7 +271,8 @@ impl Server {
         let mut db = self.db.lock().db()?;
         let tx = db.transaction().db()?;
         let mut touched = Vec::new();
-        let result = commands::execute(&tx, &self.home, actor, &req, now, &mut touched);
+        let auth = commands::Access::load(&tx, actor, &req, now)?;
+        let result = commands::execute(&tx, &self.home, &auth, &req, now, &mut touched);
         match result {
             Ok(data) if !req.dry_run => {
                 tx.commit().db()?;
@@ -286,8 +288,10 @@ impl Server {
             Err(code) => {
                 tx.rollback().db()?;
                 if let Some(actor) = actor
-                    && req.policy().is_ok_and(|(_, write)| write)
+                    && auth.write
                 {
+                    // Keep the DB lock through rollback and audit; never log a denial past the cap.
+                    require(!auth.failures_full, RATE)?;
                     audit(&db, actor, &req, &req.device, now, &code)?;
                 }
                 Err(code)

@@ -2,6 +2,7 @@
 //! 앱 안 알림(UC-06 `HudNotice`), 발화·실패·결과 유실 팝업(UC-10/11/11b).
 
 use crate::ui::hud::i18n as tr;
+use crate::ui::runtime::{self, Runtime};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -2227,7 +2228,8 @@ pub struct SettingsDialogView {
     save_focus: FocusHandle,
     // 작동 모드(NET-02). 판정은 `mode::verdict`/`mode::switch`가 하고 이 화면은 보여 주기만 한다.
     home: PathBuf,
-    mode_state: Result<mode::State, String>,
+    mode_state: Result<(Mode, mode::State), String>,
+    mode_refresh: Option<Task<()>>,
     mode_pick: Mode,
     /// 서버 이탈 확인 단계가 열려 있다.
     mode_confirm: bool,
@@ -2263,14 +2265,24 @@ fn notify_methods() -> [(NotifyMethod, &'static str, &'static str); 4] {
 
 impl SettingsDialogView {
     pub fn new(
-        current: Settings,
-        load_error: Option<String>,
+        loaded: settings::Loaded,
         home: &std::path::Path,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mode_state = mode::current(home);
-        let mode_pick = mode_state.as_ref().map_or(Mode::Local, |s| s.mode);
+        let mode_state = mode::snapshot(home, &loaded);
+        let mode_pick = mode_state.as_ref().map_or(Mode::Local, |(saved, _)| *saved);
+        // 관제창에서 중지한 경우에도 열려 있는 설정의 저장 모드·판정을 갱신한다.
+        cx.observe_global::<Runtime>(|v, cx| {
+            if cx.global::<Runtime>().switching {
+                v.mode_confirm = false;
+                v.mode_msg = None;
+            } else {
+                v.refresh_mode(cx);
+            }
+            cx.notify();
+        })
+        .detach();
         let close_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
         let reuse_focus = cx.focus_handle().tab_stop(true);
         let auto_approval_focus = cx.focus_handle().tab_stop(true);
@@ -2282,9 +2294,9 @@ impl SettingsDialogView {
         window.on_next_frame(move |w, cx| cf.focus(w, cx));
 
         SettingsDialogView {
-            draft: current,
+            draft: loaded.settings,
             language_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
-            load_error,
+            load_error: loaded.error,
             save_error: None,
             close_focus,
             reuse_focus,
@@ -2298,6 +2310,7 @@ impl SettingsDialogView {
             save_focus,
             home: home.to_path_buf(),
             mode_state,
+            mode_refresh: None,
             mode_pick,
             mode_confirm: false,
             mode_msg: None,
@@ -2315,7 +2328,7 @@ impl SettingsDialogView {
         &self.save_focus
     }
 
-    pub fn focus_order(&self) -> Vec<FocusHandle> {
+    pub fn focus_order(&self, cx: &App) -> Vec<FocusHandle> {
         let mut out = Vec::with_capacity(30);
         out.extend(self.language_focus.iter().cloned());
         out.extend(self.kind_focus.iter().cloned());
@@ -2325,7 +2338,8 @@ impl SettingsDialogView {
         out.extend(self.close_focus.iter().cloned());
         out.push(self.reuse_focus.clone());
         out.push(self.auto_approval_focus.clone());
-        if self.mode_state.is_ok() {
+        let switching = cx.global::<Runtime>().switching;
+        if self.mode_state.is_ok() && !switching {
             out.extend(self.mode_focus.iter().cloned());
             if self.mode_confirm {
                 out.extend(self.mode_confirm_focus.iter().cloned());
@@ -2334,7 +2348,9 @@ impl SettingsDialogView {
             }
         }
         out.push(self.cancel_focus.clone());
-        out.push(self.save_focus.clone());
+        if !switching {
+            out.push(self.save_focus.clone());
+        }
         out
     }
 
@@ -2359,22 +2375,20 @@ impl SettingsDialogView {
                         .child("OPERATING MODE")
                 })),
         );
-        let state = match &self.mode_state {
+        let (saved, state) = match &self.mode_state {
             Ok(s) => *s,
             Err(e) => return sec.child(error_caption(&tr::mode_load_failed(e), &t)),
         };
-        let active = cx.global::<crate::ui::runtime::Runtime>().active();
+        let runtime = cx.global::<Runtime>();
+        let active = runtime.active();
         let verdict = mode::verdict(&state, self.mode_pick);
         sec = sec.child(
             div()
                 .text_color(t.ink)
                 .hud_type(HudType::Ui)
-                .child(tr::mode_status(
-                    tr::mode_name(active),
-                    tr::mode_name(state.mode),
-                )),
+                .child(tr::mode_status(tr::mode_name(active), tr::mode_name(saved))),
         );
-        if active != state.mode {
+        if active != saved && state.mode == saved {
             sec = sec.child(
                 div()
                     .text_color(t.amber)
@@ -2404,7 +2418,7 @@ impl SettingsDialogView {
                             .child(tr::mode_tag_active()),
                     )
                 })
-                .when(state.mode == m, |d| {
+                .when(saved == m, |d| {
                     d.child(
                         div()
                             .text_color(t.ink)
@@ -2427,6 +2441,7 @@ impl SettingsDialogView {
                 .when(rejected, |d| d.opacity(opacity::DISABLED))
                 .child(
                     HudOption::new(("settings-mode", i), name)
+                        .disabled(runtime.switching)
                         .language(tr::lang())
                         .on(picked)
                         .theme(t)
@@ -2437,6 +2452,7 @@ impl SettingsDialogView {
                             v.mode_pick = m;
                             v.mode_confirm = false;
                             v.mode_msg = None;
+                            v.refresh_mode(cx);
                             cx.notify();
                         })),
                 )
@@ -2450,8 +2466,9 @@ impl SettingsDialogView {
         });
         sec = sec.child(div().w_full().flex().gap(px(dim::S2)).children(cards));
         let note = match &self.mode_msg {
-            Some((ok, text)) => Some((text.clone(), if *ok { t.done } else { t.danger })),
-            None => mode_reason(verdict, &state).map(|text| {
+            Some((false, text)) => Some((text.clone(), t.danger)),
+            Some((true, text)) if saved == self.mode_pick => Some((text.clone(), t.done)),
+            _ => mode_reason(verdict, &state).map(|text| {
                 let c = if matches!(verdict, Verdict::Rejected(_)) {
                     t.danger
                 } else {
@@ -2552,7 +2569,7 @@ impl SettingsDialogView {
                     HudButton::new("settings-mode-apply", tr::mode_apply(), "APPLY")
                         .small()
                         .go()
-                        .disabled(!self.mode_apply_enabled())
+                        .disabled(runtime.switching || !self.mode_apply_enabled())
                         .theme(t)
                         .track_focus(&self.mode_apply_focus)
                         .accessibility_id("settings-mode-apply")
@@ -2566,18 +2583,22 @@ impl SettingsDialogView {
         self.mode_state
             .as_ref()
             .ok()
-            .map(|s| mode::verdict(s, self.mode_pick))
+            .map(|(_, s)| mode::verdict(s, self.mode_pick))
     }
 
     fn mode_apply_enabled(&self) -> bool {
-        matches!(
-            self.mode_verdict(),
-            Some(Verdict::Allowed | Verdict::ConfirmServerStop)
-        )
+        self.mode_refresh.is_none()
+            && matches!(
+                self.mode_verdict(),
+                Some(Verdict::Allowed | Verdict::ConfirmServerStop)
+            )
     }
 
     /// 적용 버튼. 서버 이탈이면 먼저 확인 단계를 연다. 규칙·저장은 `mode::switch`만 거친다.
     fn mode_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode_refresh.is_some() || cx.global::<Runtime>().switching {
+            return;
+        }
         match self.mode_verdict() {
             Some(Verdict::Allowed) => self.mode_switch(false, cx),
             Some(Verdict::ConfirmServerStop) => {
@@ -2591,21 +2612,44 @@ impl SettingsDialogView {
         }
     }
 
+    fn refresh_mode(&mut self, cx: &mut Context<Self>) {
+        let home = self.home.clone();
+        let job = cx.background_spawn(async move { mode::snapshot(&home, &settings::load(&home)) });
+        self.mode_refresh = Some(cx.spawn(async move |this, cx| {
+            let state = job.await;
+            let _ = this.update(cx, |v, cx| {
+                v.mode_state = state;
+                v.mode_refresh = None;
+                cx.notify();
+            });
+        }));
+    }
+
     fn mode_switch(&mut self, server_stop_ack: bool, cx: &mut Context<Self>) {
-        self.mode_msg = Some(
-            match mode::switch(&self.home, self.mode_pick, server_stop_ack) {
-                Ok(m) => (true, tr::mode_applied(tr::mode_name(m))),
-                Err(SwitchError::Rejected(r, pending)) => (false, tr::mode_reject(r, pending)),
-                Err(SwitchError::Storage(e)) => (false, tr::mode_save_failed(e)),
-            },
-        );
+        let Some(job) = runtime::switch_mode(self.mode_pick, server_stop_ack, cx) else {
+            return;
+        };
         self.mode_confirm = false;
-        self.mode_state = mode::current(&self.home);
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |v, cx| {
+                v.mode_msg = Some(match result {
+                    Ok(m) => (true, tr::mode_applied(tr::mode_name(m))),
+                    Err(SwitchError::Rejected(r, pending)) => (false, tr::mode_reject(r, pending)),
+                    Err(SwitchError::Storage(e)) => (false, tr::mode_save_failed(e)),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
     /// `settings::save` 원자적 저장. 성공 시 저장된 `Settings`를 돌려준다.
     pub fn save(&mut self, dir: &std::path::Path, cx: &mut Context<Self>) -> Option<Settings> {
+        if cx.global::<Runtime>().switching {
+            return None;
+        }
         // 작동 모드는 `mode::switch`로만 바뀐다. 열어 둔 사이 바뀐 값을 이 저장이 되돌리지 않게 디스크 값을 따른다.
         let on_disk = settings::load(dir);
         if on_disk.error.is_none() {

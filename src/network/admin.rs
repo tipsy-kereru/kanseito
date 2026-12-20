@@ -93,6 +93,13 @@ const CODES: &[(&str, i32, &str, bool, &str)] = &[
         false,
         "프로필 자격을 열 수 없음",
     ),
+    (
+        "KEY_UNAVAILABLE",
+        3,
+        "unavailable",
+        false,
+        "OS 키 저장소에서 봉인 키를 읽지 못함(macOS에서는 서버와 같은 kanseito 실행 파일을 쓰거나 키체인 접근에서 kanseito.network 항목을 1회 허용)",
+    ),
     ("INTERNAL", 3, "internal", false, "서버 내부 오류"),
 ];
 
@@ -267,6 +274,10 @@ mod tests {
         );
         assert!(describe("RATE_LIMITED").2);
         assert_eq!(describe("SERVER_UNAVAILABLE").0, 3);
+        assert_eq!(describe("KEY_UNAVAILABLE").0, 3);
+        assert_eq!(describe("KEY_UNAVAILABLE").1, "unavailable");
+        assert!(!describe("KEY_UNAVAILABLE").2);
+        assert!(describe("KEY_UNAVAILABLE").3.contains("kanseito.network"));
         assert_eq!(describe("BRAND_NEW").0, 2);
     }
 }

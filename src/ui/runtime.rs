@@ -5,14 +5,17 @@
 //! 적용된다(화면은 켜진 모드와 저장된 모드를 모두 보여 준다).
 
 use super::console;
-use gpui::{App, Global};
-use kanseito::mode::{self, Mode, Startup};
+use gpui::{App, AppContext, Global, Task};
+use kanseito::mode::{self, Mode, Startup, SwitchError};
 use kanseito::network::Server;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub struct Runtime {
     pub startup: Startup,
+    home: PathBuf,
+    /// 관제창과 설정창이 같은 settings.json을 동시에 저장하지 않도록 한다.
+    pub switching: bool,
     /// `server` 모드의 서버. 프로세스가 끝날 때까지 여기서 들고 있어야 서버 잠금이 유지된다.
     server: Option<Arc<Server>>,
     /// 서버를 열지 못했거나(`SERVER_ALREADY_RUNNING` 등) 수신을 시작하지 못한 사유.
@@ -36,6 +39,8 @@ impl Runtime {
         };
         Self {
             startup,
+            home: home.to_path_buf(),
+            switching: false,
             server,
             start_error,
         }
@@ -45,6 +50,30 @@ impl Runtime {
     pub fn active(&self) -> Mode {
         self.startup.active
     }
+}
+
+/// 창이 닫혀도 저장과 잠금 해제는 앱에서 끝낸다. 화면별 후속 처리는 살아 있는 창에만 반영한다.
+pub fn switch_mode(
+    target: Mode,
+    server_stop_ack: bool,
+    cx: &mut App,
+) -> Option<Task<Result<Mode, SwitchError>>> {
+    let rt = cx.global::<Runtime>();
+    if rt.switching {
+        return None;
+    }
+    let home = rt.home.clone();
+    cx.global_mut::<Runtime>().switching = true;
+    cx.refresh_windows();
+    let job = cx.background_spawn(async move { mode::switch(&home, target, server_stop_ack) });
+    Some(cx.spawn(async move |cx| {
+        let result = job.await;
+        cx.update(|cx| {
+            cx.global_mut::<Runtime>().switching = false;
+            cx.refresh_windows();
+        });
+        result
+    }))
 }
 
 /// 서버 관제창을 열거나 이미 있으면 앞으로 가져온다. `server` 모드가 아니거나 서버를 열지 못했으면 아무것도 하지 않는다.

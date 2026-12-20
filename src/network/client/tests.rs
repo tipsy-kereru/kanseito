@@ -381,6 +381,72 @@ fn startup_keeps_running_as_client_while_obligations_remain() {
     assert_eq!(mode::startup(dir.path()).active, Mode::Client);
 }
 #[test]
+fn forced_client_blocks_even_acknowledged_switches_and_preserves_the_saved_role() {
+    use crate::mode::{self, Mode, Reject, SwitchError, Verdict};
+    for configured in [Mode::Local, Mode::Server] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let c = cache(home);
+        let saved = save_mode(home, Some(configured));
+        assert_eq!(mode::current(home).unwrap().mode, configured);
+        // 설정 화면을 연 뒤 도착하고, 확인했지만 아직 전달되지 않은 의무도 저장 시 다시 읽는다.
+        arrive(&c, &["a1"]);
+        c.shown("a1", true).unwrap();
+        c.confirm("a1", "").unwrap();
+        let state = mode::current(home).unwrap();
+        assert_eq!((state.mode, state.pending), (Mode::Client, 1));
+        assert_eq!(
+            mode::snapshot(home, &crate::settings::load(home)).unwrap(),
+            (configured, state)
+        );
+        for target in [Mode::Local, Mode::Server] {
+            assert_eq!(
+                mode::verdict(&state, target),
+                Verdict::Rejected(Reject::PendingObligations)
+            );
+            for ack in [false, true] {
+                assert_eq!(
+                    mode::switch(home, target, ack),
+                    Err(SwitchError::Rejected(Reject::PendingObligations, 1))
+                );
+            }
+        }
+        assert_eq!(mode::verdict(&state, Mode::Client), Verdict::Current);
+        assert_eq!(mode::switch(home, Mode::Client, true), Ok(Mode::Client));
+        assert_eq!(std::fs::read(crate::settings::path(home)).unwrap(), saved);
+
+        deliver_all(&c);
+        assert_eq!(mode::current(home).unwrap().mode, configured);
+        if configured == Mode::Server {
+            assert_eq!(
+                mode::switch(home, Mode::Local, false),
+                Err(SwitchError::Rejected(Reject::ServerStopUnconfirmed, 0))
+            );
+        }
+        assert_eq!(mode::switch(home, Mode::Local, true), Ok(Mode::Local));
+    }
+}
+#[test]
+fn unreadable_obligations_do_not_authorize_a_switch() {
+    use crate::mode::{self, Mode, Notice, SwitchError};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let saved = save_mode(home, Some(Mode::Server));
+    std::fs::write(home.join("managed.sqlite"), b"invalid cache").unwrap();
+    let startup = mode::startup(home);
+    assert_eq!(startup.active, Mode::Server);
+    assert!(matches!(
+        startup.notice,
+        Some(Notice::ObligationsUnreadable(_))
+    ));
+    assert!(mode::current(home).is_err());
+    assert!(matches!(
+        mode::switch(home, Mode::Local, true),
+        Err(SwitchError::Storage(_))
+    ));
+    assert_eq!(std::fs::read(crate::settings::path(home)).unwrap(), saved);
+}
+#[test]
 fn startup_follows_the_saved_mode_once_obligations_are_settled_or_abandoned() {
     use crate::mode::{self, Mode};
     let dir = tempfile::tempdir().unwrap();

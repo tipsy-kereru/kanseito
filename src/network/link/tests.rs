@@ -283,6 +283,72 @@ fn revoke_closes_live_session_and_blocks_calls() {
 }
 
 #[test]
+fn stalled_handshakes_are_dropped_before_the_tls_timeout() {
+    use std::io::{ErrorKind, Read};
+    use std::net::TcpStream;
+
+    let srv = tmp();
+    let (host, _) = start(srv.path(), "127.0.0.1:0");
+    let connect = || TcpStream::connect(&host.shared.addrs[0]).unwrap();
+    let _stalled: Vec<_> = (0..host::MAX_ANONYMOUS_PER_IP).map(|_| connect()).collect();
+    let mut excess = connect();
+    excess
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    assert!(matches!(
+        excess.read(&mut [0]).map_err(|e| e.kind()),
+        Ok(0) | Err(ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted)
+    ));
+}
+
+#[test]
+fn unauthenticated_limits_are_shared_but_do_not_charge_live_device_polls() {
+    use std::sync::{Mutex, mpsc};
+
+    let (srv, dev) = (tmp(), tmp());
+    let (started, waiting) = mpsc::channel();
+    let (finish, done) = mpsc::channel();
+    let done = Mutex::new(done);
+    let host = Host::start(
+        srv.path(),
+        "127.0.0.1:0",
+        Arc::new(move |_, _, v| {
+            started.send(()).unwrap();
+            done.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Ok(v)
+        }),
+    )
+    .unwrap();
+    let (_, peer) = approved(&host, dev.path());
+    let remote = IpAddr::from([192, 168, 1, 2]);
+    let mut slots: Vec<_> = (0..host::MAX_ANONYMOUS_PER_IP)
+        .map(|_| host.shared.admit(remote).unwrap())
+        .collect();
+    assert!(host.shared.admit(remote).is_none());
+    let poll = thread::spawn(move || peer.call("sync", json!({"after":1})));
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    let local = IpAddr::from([127, 0, 0, 1]);
+    for _ in 0..host::MAX_ANONYMOUS_PER_IP {
+        slots.push(host.shared.admit(local).unwrap());
+    }
+    for i in slots.len()..host::MAX_ANONYMOUS {
+        slots.push(
+            host.shared
+                .admit(IpAddr::from([10, 0, 0, i as u8]))
+                .unwrap(),
+        );
+    }
+    assert!(host.shared.admit(IpAddr::from([10, 1, 1, 1])).is_none());
+    finish.send(()).unwrap();
+    assert_eq!(poll.join().unwrap().unwrap()["after"], 1);
+    drop(slots);
+    assert!(host.shared.admit(remote).is_some());
+}
+
+#[test]
 fn anonymous_access_body_and_rate_limits() {
     let (srv, dev) = (tmp(), tmp());
     let (host, calls) = start(srv.path(), "127.0.0.1:0");

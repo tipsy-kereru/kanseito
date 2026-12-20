@@ -358,6 +358,8 @@ fn edit_future_keeps_blank_rows_rejects_reuse_gap_and_stale_dates() {
     let (id, rows) = add(&s, draft(daily_1800()), &["1111", "2222"], &now);
     let rows3 = occurrences(&s.get(&id, now.timestamp()).unwrap().unwrap(), &now, 3);
     assert_eq!(rows3[..2], rows[..]);
+    let e = local_pin::assign(&s, &key(), &id, &rows, &["", "", "3333"], &now).unwrap_err();
+    assert_eq!(e.downcast_ref::<PinError>(), Some(&PinError::Stale));
     // 빈 칸은 기존 유지, 셋째 추가. 셋째에 첫째 PIN을 쓰면 거부.
     let e = local_pin::assign(&s, &key(), &id, &rows3, &["", "", "1111"], &now).unwrap_err();
     assert_eq!(e.downcast_ref::<PinError>(), Some(&PinError::Duplicate(2)));
@@ -428,6 +430,8 @@ fn fire_command_and_plain_reuse_are_refused_and_reuse_needs_new_pin() {
     probe.created_at = later.timestamp();
     probe.last_due = None;
     let next = occurrences(&probe, &later, 1);
+    let e = local_pin::reuse(&s, &key(), &id, &next, &["2468", "3579"], &later).unwrap_err();
+    assert_eq!(e.downcast_ref::<PinError>(), Some(&PinError::Stale));
     let e = local_pin::reuse(&s, &key(), &id, &next, &["1111"], &later).unwrap_err();
     assert_eq!(e.downcast_ref::<PinError>(), Some(&PinError::Duplicate(0)));
     // 실패한 재사용은 타이머를 바꾸지 않는다.
@@ -480,6 +484,9 @@ fn ineligible_schedules_and_empty_setups_are_rejected() {
     assert_eq!(e.downcast_ref::<PinError>(), Some(&PinError::Ineligible));
     let d = draft(daily_1800());
     let rows = occurrences(&d.preview(now.timestamp()), &now, 2);
+    let e = local_pin::add_timer(&s, &key(), d.clone(), &rows[..1], &["1234", "5678"], &now)
+        .unwrap_err();
+    assert_eq!(e.downcast_ref::<PinError>(), Some(&PinError::Stale));
     let e = local_pin::add_timer(&s, &key(), d, &rows, &["", ""], &now).unwrap_err();
     assert_eq!(e.downcast_ref::<PinError>(), Some(&PinError::Empty));
     // 거부된 등록은 타이머를 남기지 않는다.

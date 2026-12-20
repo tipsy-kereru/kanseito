@@ -8,9 +8,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// macOS 키체인 항목은 만든 실행 파일만 신뢰한다. 서버 키를 테스트 바이너리가 만들므로 다른 실행 파일인
-/// `kanseito`가 읽으면 승인 창이 뜨고, 창을 볼 사람이 없는 CI에서는 `SecItemCopyMatching`이 영원히 기다린다.
-/// 그래서 macOS는 CLI를 같은 테스트 바이너리의 자식으로 실행한다(`cli_in_test_binary`). 제품 코드의 항목 권한은 그대로다.
+/// macOS 파일 키체인 항목은 만든 실행 파일만 신뢰한다(ad-hoc 빌드에서는 실행 파일마다 cdhash가 다르다).
+/// 제품에서도 서버와 같은 `kanseito` 실행 파일(예: `Kanseito.app/Contents/MacOS/kanseito`)로 CLI를 호출해야
+/// 승인 창 없이 통과한다. 테스트에서는 서버가 테스트 바이너리 안에서 실행되므로 정상 경로 통합 테스트만
+/// 같은 테스트 바이너리의 자식으로 CLI를 실행(`cli_in_test_binary`)하고, 다른 실행 파일(실제 `kanseito`
+/// 바이너리)이 접근할 때 무한 대기 없이 `KEY_UNAVAILABLE`로 끝나는 동작은 별도 회귀 테스트로 검증한다.
 const CLI_IN_TEST_BINARY: bool = cfg!(target_os = "macos");
 const CLI_ARGS: &str = "KANSEITO_TEST_CLI_ARGS";
 
@@ -196,6 +198,10 @@ fn operator_pairing_scoped_bot_and_real_device_receipts() {
     let (a, peer) = pair("A");
     let (b, second) = pair("B");
     server.operator(json!({"op":"profile.issue","profileSpec":{"name":"dinner","devices":[a],"rights":["read","schedule.write","notify.send"],"modes":["normal"],"start":0,"end":24,"limit":10,"expires":"2099-12-31T00:00:00Z","ownOnly":true}})).unwrap();
+    // On macOS, also exercise the separately signed executable before the same-binary success case.
+    if CLI_IN_TEST_BINARY {
+        check_cross_binary_keychain(home);
+    }
     let devices = cli(home, &["device", "list"], 0);
     assert_eq!(devices["data"].as_array().unwrap().len(), 1);
     assert_eq!(devices["data"][0]["id"], a);
@@ -248,6 +254,39 @@ fn operator_pairing_scoped_bot_and_real_device_receipts() {
         1
     );
     assert!(!events.to_string().contains("밥먹어"));
+    let id = created["data"]["assignmentId"].as_str().unwrap();
+    cli(
+        home,
+        &[
+            "schedule",
+            "pause",
+            id,
+            "--if-version",
+            "1",
+            "--request-id",
+            "pause-meal",
+        ],
+        0,
+    );
+    cli(
+        home,
+        &[
+            "schedule",
+            "update",
+            id,
+            "--at",
+            "09:00",
+            "--if-version",
+            "2",
+            "--request-id",
+            "edit-meal",
+        ],
+        0,
+    );
+    let edited = cli(home, &["schedule", "show", id], 0);
+    assert_eq!(edited["data"]["paused"], true);
+    assert_eq!(edited["data"]["at"], "09:00");
+    assert_eq!(edited["data"]["days"], json!([1, 2, 3, 4, 5, 6, 7]));
     server
         .operator(json!({"op":"profile.revoke","id":"dinner"}))
         .unwrap();
@@ -344,4 +383,70 @@ fn client_cache_and_operator_complete_all_three_modes_over_tls() {
     }
     client.forget(&device).unwrap();
     assert!(client.tick().unwrap().device.is_empty());
+}
+
+fn check_cross_binary_keychain(home: &Path) {
+    let started = Instant::now();
+    let mut c = kanseito(home);
+    c.args(["server", "device", "list", "--profile", "dinner", "--json"]);
+    let out = output_within(c);
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+        panic!(
+            "CLI stdout not JSON; exit={:?}, stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "키체인 조회가 제한 시간 안에 끝나지 않음: {:?}",
+        started.elapsed()
+    );
+    // A pre-authorized binary may also succeed on macOS.
+    if !out.status.success() {
+        assert_eq!(out.status.code(), Some(3), "{result}");
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["error"]["code"], "KEY_UNAVAILABLE");
+        assert_eq!(result["error"]["kind"], "unavailable");
+        assert_eq!(result["error"]["retryable"], false);
+        let message = result["error"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("kanseito.network"), "{message}");
+    } else {
+        assert_eq!(out.status.code(), Some(0), "{result}");
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["data"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn real_cli_binary_reports_key_unavailable_when_sealing_key_is_missing() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path();
+    let server_home = home.join("server");
+    let _server = Server::open(&server_home).unwrap();
+    let profiles = server_home.join("admin").join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(profiles.join("orphan.key"), vec![0u8; 60]).unwrap();
+
+    let mut c = kanseito(home);
+    c.args(["server", "device", "list", "--profile", "orphan", "--json"]);
+    let out = output_within(c);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["error"]["code"], "KEY_UNAVAILABLE");
+    assert_eq!(result["error"]["kind"], "unavailable");
+    assert_eq!(result["error"]["retryable"], false);
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("kanseito.network")
+    );
+    assert!(!server_home.join("keys.lock").exists());
 }

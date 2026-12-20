@@ -275,6 +275,55 @@ fn bot_meal_is_scoped_retry_safe_and_single_occurrence_only() {
     assert_eq!(bot(meal("normal")).unwrap_err(), DENIED);
 }
 #[test]
+fn partial_updates_preserve_pause_and_weekdays_until_explicit_resume_or_clear() {
+    let dir = tempdir().unwrap();
+    let s = test_server(dir.path());
+    let bot = |r| s.command(Some("dinner"), r, now()).unwrap();
+    let mut meal = meal("normal");
+    meal["days"] = json!([2, 4]);
+    let id = bot(meal)["assignmentId"].clone();
+    bot(json!({"op":"schedule.pause","id":id,"ifVersion":1,"requestId":"pause"}));
+    bot(json!({"op":"schedule.update","id":id,"title":"정정","ifVersion":2,"requestId":"title"}));
+    assert!(sync(&s, "a").slots.is_empty());
+    let change =
+        json!({"op":"schedule.update","id":id,"at":"19:00","ifVersion":3,"requestId":"time"});
+    let changed = bot(change.clone());
+    assert_eq!(bot(change), changed);
+    assert!(sync(&s, "a").slots.is_empty());
+    bot(json!({"op":"schedule.resume","id":id,"ifVersion":4,"requestId":"resume"}));
+    let slots = sync(&s, "a").slots;
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[0].title, "정정");
+    assert_eq!(slots[0].at, time("2026-12-15T10:00:00Z"));
+    assert_eq!(slots[1].at, time("2026-12-17T10:00:00Z"));
+
+    s.command(
+        None,
+        json!({"op":"schedule.update","id":id,"at":"20:00","days":[],"ifVersion":5}),
+        now(),
+    )
+    .unwrap();
+    let once = sync(&s, "a").slots;
+    assert_eq!(once.len(), 1);
+    assert_eq!(once[0].at, time("2026-12-15T11:00:00Z"));
+    s.command(
+        None,
+        json!({"op":"schedule.update","id":id,"days":[2,4],"ifVersion":6}),
+        now(),
+    )
+    .unwrap();
+    s.command(
+        None,
+        json!({"op":"schedule.update","id":id,"inSeconds":600,"ifVersion":7}),
+        now(),
+    )
+    .unwrap();
+    let countdown = sync(&s, "a").slots;
+    assert_eq!(countdown.len(), 1);
+    assert_eq!(countdown[0].at, time("2026-12-15T09:09:00Z"));
+}
+
+#[test]
 fn pausing_automation_blocks_unissued_alerts_not_existing_cache() {
     let h = tempdir().unwrap();
     let s = test_server(h.path());
@@ -328,6 +377,78 @@ fn malformed_foreign_and_privileged_actions_are_rejected() {
     assert!(s.command(Some("dinner"), req, now()).is_err());
     assert!(sync(&s, "a").slots.is_empty());
 }
+#[test]
+fn failed_profile_writes_are_bounded_across_restart_without_blocking_replays() {
+    let home = tempdir().unwrap();
+    let s = test_server(home.path());
+    {
+        let db = s.db.lock().unwrap();
+        let mut p = get::<Profile>(&db, "profile", "dinner").unwrap().unwrap();
+        p.limit = 2;
+        put(&db, "profile", &p.name, &p).unwrap();
+        p.name = "other".into();
+        p.limit = 1;
+        put(&db, "profile", &p.name, &p).unwrap();
+    }
+    let bot = |r| s.command(Some("dinner"), r, now());
+    let first = bot(meal("normal")).unwrap();
+    let stale =
+        json!({"op":"schedule.pause","id":first["assignmentId"],"ifVersion":0,"requestId":"stale"});
+    let denied = json!({"op":"schedule.add","device":"b","requestId":"denied"});
+    let invalid = json!({"op":"schedule.add","device":"a"});
+    let conflict = json!({"op":"schedule.add","device":"a","requestId":"meal"});
+    for _ in 0..2 {
+        assert_eq!(bot(stale.clone()), Err(STALE.into()));
+        assert_eq!(bot(denied.clone()), Err(DENIED.into()));
+        assert_eq!(bot(invalid.clone()), Err(INVALID.into()));
+        assert_eq!(bot(conflict.clone()), Err("CONFLICT".into()));
+    }
+    drop(s);
+    let s = Server::open(home.path()).unwrap();
+    let bot = |r| s.command(Some("dinner"), r, now());
+    let mut fresh = meal("normal");
+    fresh["requestId"] = json!("fresh");
+    fresh["at"] = json!("19:00");
+    for r in [denied, invalid, stale, conflict, fresh.clone()] {
+        assert_eq!(bot(r), Err(RATE.into()));
+    }
+    assert_eq!(bot(meal("normal")).unwrap(), first);
+    assert_eq!(
+        bot(json!({"op":"schedule.list"}))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Success limits remain independent, and repeated RATE_LIMITED outcomes are bounded too.
+    let other = |r| s.command(Some("other"), r, now());
+    let other_first = other(meal("normal")).unwrap();
+    for _ in 0..6 {
+        assert_eq!(other(fresh.clone()), Err(RATE.into()));
+    }
+    assert_eq!(other(meal("normal")).unwrap(), other_first);
+    let log = s.command(None, json!({"op":"audit.list"}), now()).unwrap();
+    let count = |actor: &str, code: &str| {
+        log.as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["by"] == actor && row["result"] == code)
+            .count()
+    };
+    for code in [STALE, DENIED, INVALID, "CONFLICT"] {
+        assert_eq!(count("dinner", code), 2);
+    }
+    assert_eq!(count("dinner", RATE), 0);
+    assert_eq!(count("dinner", "ok"), 1);
+    assert_eq!(count("other", RATE), 4);
+    assert_eq!(count("other", "ok"), 1);
+    let send_at = |t| s.command(Some("dinner"), fresh.clone(), time(t));
+    assert_eq!(send_at("2026-12-15T09:58:59Z"), Err(RATE.into()));
+    send_at("2026-12-15T09:59:00Z").unwrap();
+}
+
 #[test]
 fn reissue_returns_only_the_committed_operator_pin() {
     let h = tempdir().unwrap();
