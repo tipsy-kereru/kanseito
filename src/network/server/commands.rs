@@ -139,7 +139,9 @@ fn view(db: &Connection, auth: &Access, r: &Request, now: Timestamp) -> Result<V
                                         | Receipt::Closed
                                         | Receipt::Failed
                                 )
-                                || (i.state == Receipt::Skipped && i.by == "device")
+                                || (i.state == Receipt::Skipped
+                                    && (i.by == "device"
+                                        || (i.sent_in.is_none() && d.applied == d.version)))
                         );
                     }
                     occurrences.push(row);
@@ -186,6 +188,17 @@ struct Retry {
     mode: Option<Ack>,
     response: Value,
 }
+
+fn cancel_queued(db: &Connection, aid: &str, version: u64) -> Result<()> {
+    db.execute(
+        "UPDATE slots SET state='skipped',v=json_set(v,'$.state','skipped','$.sentIn',?1)
+         WHERE aid=?2 AND state='queued'",
+        params![version, aid],
+    )
+    .db()?;
+    Ok(())
+}
+
 // Once issued, an offline client may already have acted on an assignment. Never retract a decision.
 pub(super) fn stop_unissued(
     db: &Connection,
@@ -204,7 +217,6 @@ pub(super) fn stop_unissued(
         a.paused = true;
         a.revision += 1;
         put(db, "assignment", &a.id, &a)?;
-        db.execute("UPDATE slots SET state='skipped',v=json_set(v,'$.state','skipped') WHERE aid=? AND state='queued'",[&a.id]).db()?;
         record(
             db,
             "schedule.pause",
@@ -214,7 +226,8 @@ pub(super) fn stop_unissued(
             "system",
             now,
         )?;
-        if get::<Device>(db, "device", &a.device_id)?.is_some() {
+        if let Some(dev) = get::<Device>(db, "device", &a.device_id)? {
+            cancel_queued(db, &a.id, dev.version + 1)?;
             bump(db, &a.device_id)?;
             if !touched.contains(&a.device_id) {
                 touched.push(a.device_id);
@@ -416,7 +429,7 @@ pub(super) fn execute(
                 a.next = Assignment::new(&request, &dev, &owner, now)?.next;
             }
             // Keep old issued versions for late offline receipts; cancel only the future queue.
-            db.execute("UPDATE slots SET state='skipped',v=json_set(v,'$.state','skipped') WHERE aid=? AND state='queued'",[&a.id]).db()?;
+            cancel_queued(db, &a.id, dev.version + 1)?;
             if r.op == "schedule.rm" {
                 remove(db, "assignment", &a.id)?
             } else {
@@ -476,15 +489,16 @@ pub(super) fn execute(
                     )?;
                     if r.op == "occurrence.skip" {
                         i.state = Receipt::Skipped;
+                        i.sent_in = Some(dev.version + 1);
                     } else {
                         let target = r.when.ok_or(INVALID)?;
                         require(target > now, INVALID)?;
                         let clash:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM slots WHERE aid=? AND due=? AND id<>? AND state<>'skipped')",params![i.slot.assignment_id,target.as_second(),r.id],|r|r.get(0)).db()?;
                         require(!clash, "SLOT_CONFLICT")?;
                         i.slot.at = target;
+                        i.sent_in = None;
                     }
                     i.slot.version += 1;
-                    i.sent_in = None;
                 }
                 "reissue" => {
                     require(

@@ -38,7 +38,7 @@ pub(super) struct Item {
     pub by: String,
     pub decision: Option<String>,
     pub displayed: Option<Timestamp>,
-    // First device snapshot containing this exact occurrence revision, not the current device version.
+    // First snapshot version that includes this revision or removes it on cancellation.
     #[serde(default, rename = "sentIn", skip_serializing_if = "Option::is_none")]
     pub sent_in: Option<u64>,
 }

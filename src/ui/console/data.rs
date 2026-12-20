@@ -413,17 +413,20 @@ pub fn sched_state(s: &Schedule, dev: Option<&Device>, occ: &[Occurrence]) -> Sc
     if s.paused {
         return SchedState::Paused;
     }
-    let open = occ
-        .iter()
-        .filter(|o| o.assignment_id == s.id)
-        .map(|o| (o.state(), o.ack()))
-        .find(|(st, _)| st.open());
-    match open {
-        Some((State::Decided, _)) => SchedState::Releasing,
-        Some((_, Some(Ack::Server))) => SchedState::AwaitRelease,
-        Some(_) => SchedState::AwaitAck,
-        None if dev.is_none_or(Device::pending_apply) => SchedState::Delivering,
-        None => SchedState::Applied,
+    let mut applied = None;
+    for o in occ.iter().filter(|o| o.assignment_id == s.id) {
+        match o.state() {
+            State::Decided => return SchedState::Releasing,
+            State::Displayed if o.ack() == Some(Ack::Server) => return SchedState::AwaitRelease,
+            State::Displayed => return SchedState::AwaitAck,
+            State::Queued | State::Skipped => *applied.get_or_insert(true) &= o.applied,
+            _ => {}
+        }
+    }
+    if applied.unwrap_or_else(|| dev.is_some_and(|d| !d.pending_apply())) {
+        SchedState::Applied
+    } else {
+        SchedState::Delivering
     }
 }
 
@@ -990,6 +993,18 @@ mod tests {
         d.version = 2;
         assert_eq!(sched_state(&s, Some(&d), &[]), SchedState::Delivering);
         assert_eq!(sched_state(&s, None, &[]), SchedState::Delivering);
+        let mut queued = occ("next", "a", "2026-12-16T09:00:00Z", "queued");
+        queued.applied = true;
+        let mut other = occ("later", "a", "2026-12-17T09:00:00Z", "queued");
+        other.assignment_id = "as-2".into();
+        let mut rows = [queued, other];
+        assert_eq!(sched_state(&s, Some(&d), &rows), SchedState::Applied);
+        rows[1].assignment_id.clone_from(&s.id);
+        assert_eq!(sched_state(&s, Some(&d), &rows), SchedState::Delivering);
+        rows[1].state = "skipped".into();
+        assert_eq!(sched_state(&s, Some(&d), &rows), SchedState::Delivering);
+        rows[1].applied = true;
+        assert_eq!(sched_state(&s, Some(&d), &rows), SchedState::Applied);
         let o = occ("o", "a", "2026-12-15T09:00:00Z", "displayed");
         assert_eq!(
             sched_state(&s, Some(&d), std::slice::from_ref(&o)),

@@ -97,6 +97,57 @@ fn device_waiters_receive_only_committed_changes_including_multi_target_writes()
 }
 
 #[test]
+fn console_waits_for_the_snapshot_removing_skipped_and_paused_slots() {
+    let dir = tempdir().unwrap();
+    let s = test_server(dir.path());
+    let schedule = s.command(None, meal("normal"), now()).unwrap();
+    let applied = |id: &str| {
+        let view = s.command(None, json!({"op":"console"}), now()).unwrap();
+        view["occurrences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap()["applied"]
+            .as_bool()
+            .unwrap()
+    };
+    let ack = |cursor: u64| {
+        s.incoming(
+            "a",
+            "events",
+            json!({"eventId":format!("applied-{cursor}"),
+            "kind":"applied","id":"a","version":cursor,"at":now()}),
+        )
+        .unwrap();
+    };
+    let initial = sync(&s, "a");
+    ack(initial.cursor);
+    let first = &initial.slots[0];
+    s.command(None, occurrence("occurrence.skip", first), now())
+        .unwrap();
+    let after_skip = sync(&s, "a");
+    assert!(!after_skip.slots.iter().any(|slot| slot.id == first.id));
+    assert!(!applied(&first.id));
+    ack(after_skip.cursor);
+    assert!(applied(&first.id));
+
+    let next = &after_skip.slots[0];
+    s.command(
+        None,
+        json!({"op":"schedule.pause","id":schedule["assignmentId"],"ifVersion":1}),
+        now(),
+    )
+    .unwrap();
+    let paused = sync(&s, "a");
+    assert!(paused.slots.is_empty());
+    assert!(applied(&first.id));
+    assert!(!applied(&next.id));
+    ack(paused.cursor);
+    assert!(applied(&next.id));
+}
+
+#[test]
 fn console_tracks_each_revision_and_only_the_rejecting_device() {
     let dir = tempdir().unwrap();
     let s = test_server(dir.path());
