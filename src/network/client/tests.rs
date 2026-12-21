@@ -116,6 +116,138 @@ fn register(c: &Client, host: &link::Host) -> String {
 }
 
 #[test]
+fn retryable_failures_recover_without_replacing_registration_or_losing_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = cache(dir.path());
+    let host = link::Host::start(
+        dir.path(),
+        "127.0.0.1:0",
+        Arc::new(|_, op, _| {
+            if op == "sync" {
+                Ok(Value::Null)
+            } else {
+                Ok(json!({"ok":true}))
+            }
+        }),
+    )
+    .unwrap();
+    let id = register(&c, &host);
+    let pending = link::Peer::load_for(&c.home, &id).err().unwrap();
+    assert_eq!(pending, "PENDING");
+    assert!(c.record_failure(&id, None, &pending).unwrap());
+    host.approve(&id, true).unwrap();
+    let peer = link::Peer::load_for(&c.home, &id).unwrap();
+    enqueue(
+        &c.db.lock().unwrap(),
+        "one",
+        1,
+        "user_confirmed",
+        None,
+        Timestamp::now(),
+    )
+    .unwrap();
+    for cause in [
+        "HTTP 403",
+        "TLS_FAILED",
+        "LINK_IO",
+        "REJECTED",
+        "private diagnostics",
+    ] {
+        assert!(c.record_failure(&id, None, cause).unwrap());
+        assert_eq!(c.obligations().unwrap(), 1);
+    }
+    assert_eq!(c.tick().unwrap().error.as_deref(), Some("OFFLINE"));
+    assert!(c.send(&peer, &id).unwrap());
+    c.receive(&peer, &id).unwrap();
+    assert_eq!(c.obligations().unwrap(), 0);
+    assert!(c.record_failure(&id, None, "PENDING").unwrap());
+    let recovered = c.tick().unwrap();
+    assert!(recovered.online && recovered.error.is_none());
+    assert_eq!(recovered.device, id);
+}
+
+#[test]
+fn revoked_delivery_keeps_acknowledgement_ready_until_explicit_forget() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = cache(dir.path());
+    let host = link::Host::start(
+        dir.path(),
+        "127.0.0.1:0",
+        Arc::new(|_, _, _| Ok(json!({"ok":true}))),
+    )
+    .unwrap();
+    let id = register(&c, &host);
+    host.approve(&id, true).unwrap();
+    let peer = link::Peer::load_for(&c.home, &id).unwrap();
+    enqueue(
+        &c.db.lock().unwrap(),
+        "one",
+        1,
+        "decision_applied",
+        Some("token".into()),
+        Timestamp::now(),
+    )
+    .unwrap();
+    host.revoke(&id).unwrap();
+    let reason = c.send(&peer, &id).unwrap_err();
+    assert_eq!(reason, "REVOKED");
+    assert!(!c.record_failure(&id, None, &reason).unwrap());
+    assert!(c.record_failure(&id, None, "LINK_IO").is_err());
+    assert_eq!(c.tick().unwrap().error.as_deref(), Some("REVOKED"));
+    assert_eq!(c.obligations().unwrap(), 1);
+    let ready: i64 = c.db.lock().unwrap().query_row(
+        "SELECT count(*) FROM outbox WHERE json_extract(v,'$.rejected') IS NULL AND json_extract(v,'$.decision')='token'",
+        [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(ready, 1);
+    c.forget(&id).unwrap();
+    drop(c);
+    let c = cache(dir.path());
+    let next = register(&c, &host);
+    assert_eq!(c.record_failure(&id, None, "REVOKED"), Err(STALE.into()));
+    let status = c.tick().unwrap();
+    assert_eq!(status.device, next);
+    assert!(status.error.is_none());
+}
+
+#[test]
+fn late_success_cannot_clear_confirmed_expiry() {
+    use std::sync::mpsc;
+    let dir = tempfile::tempdir().unwrap();
+    let c = cache(dir.path());
+    let (started, wait) = mpsc::channel();
+    let (release, done) = mpsc::channel();
+    let done = Mutex::new(done);
+    let host = link::Host::start(
+        dir.path(),
+        "127.0.0.1:0",
+        Arc::new(move |_, _, _| {
+            started.send(()).unwrap();
+            done.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Ok(Value::Null)
+        }),
+    )
+    .unwrap();
+    let id = register(&c, &host);
+    host.approve(&id, true).unwrap();
+    let peer = link::Peer::load_for(&c.home, &id).unwrap();
+    let poll = {
+        let (c, id) = (c.clone(), id.clone());
+        thread::spawn(move || c.receive(&peer, &id))
+    };
+    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(!c.record_failure(&id, None, "EXPIRED").unwrap());
+    release.send(()).unwrap();
+    assert_eq!(poll.join().unwrap(), Err("EXPIRED".into()));
+    let state = c.tick().unwrap();
+    assert_eq!(state.error.as_deref(), Some("EXPIRED"));
+    assert!(state.last.is_none() && !state.online);
+}
+
+#[test]
 fn forget_does_not_wait_for_approval_io() {
     use std::{fs, net::TcpListener, sync::mpsc};
     let dir = tempfile::tempdir().unwrap();

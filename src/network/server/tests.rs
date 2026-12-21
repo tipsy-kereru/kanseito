@@ -78,8 +78,198 @@ fn presence_requires_both_clocks_in_the_half_open_window() {
         since: start.tick,
         latest: at(64_000, 64_000),
         synced: Some(start),
+        up: true,
     };
     assert!(!p.can_remind(at(65_000, 65_000)));
+}
+
+fn console_ops(s: &Arc<Server>) -> Vec<String> {
+    let view = s.operator(json!({"op":"console"})).unwrap();
+    view["audit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["op"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn presence_history_is_once_per_edge_private_and_ordered_even_on_clock_rollback() {
+    let dir = tempdir().unwrap();
+    let s = test_server(dir.path());
+    let start = Instant::now();
+    let at = |tick, wall| Contact {
+        tick: start + Duration::from_secs(tick),
+        wall: now()
+            .checked_add(jiff::SignedDuration::from_secs(wall))
+            .unwrap(),
+    };
+    {
+        let db = s.db.lock().unwrap();
+        let touch = |op, t| s.arrive(&db, "a", op, t).unwrap();
+        touch("sync", at(0, 0));
+        touch("events", at(5, 5));
+        touch("pin", at(4, 1000)); // late, not a disconnect
+        s.expire_at(&db, at(69, 69)).unwrap();
+        s.expire_at(&db, at(70, 69)).unwrap(); // monotonic clock expires first
+        s.expire_at(&db, at(80, 80)).unwrap();
+        touch("sync", at(68, 68)); // predates the sweep
+        touch("pin", at(81, 81));
+        touch("pin", at(82, 81));
+        touch("events", at(83, 146)); // wall clock expires before a sweep
+        touch("sync", at(86_400, 86_400)); // long absence
+        s.expire_at(&db, at(86_401, 86_399)).unwrap();
+        s.expire_at(&db, at(86_402, 86_402)).unwrap();
+        assert!(!s.presence.lock().unwrap()["a"].online(at(86_402, 86_402)));
+        let mut profile = get::<Profile>(&db, "profile", "dinner").unwrap().unwrap();
+        profile.own_only = false;
+        profile.rights.push("audit.read".into());
+        put(&db, "profile", "dinner", &profile).unwrap();
+    }
+    let expected = [
+        "device.disconnect",
+        "device.reconnect",
+        "device.disconnect",
+        "device.reconnect",
+        "device.disconnect",
+        "device.reconnect",
+        "device.disconnect",
+        "device.connect",
+    ];
+    assert_eq!(console_ops(&s), expected);
+    assert_eq!(
+        s.command(Some("dinner"), json!({"op":"audit.list"}), now())
+            .unwrap(),
+        json!([])
+    );
+    assert_eq!(
+        s.command(Some("dinner"), json!({"op":"events.list"}), now())
+            .unwrap()["events"],
+        json!([])
+    );
+    drop(s);
+    let s = Server::open(dir.path()).unwrap();
+    s.expire_at(&s.db.lock().unwrap(), at(200_000, 200_000))
+        .unwrap();
+    assert_eq!(console_ops(&s), expected);
+}
+
+#[test]
+fn restart_and_suspension_do_not_invent_timeouts() {
+    let dir = tempdir().unwrap();
+    let s = test_server(dir.path());
+    s.incoming("a", "sync", json!({"after":0})).unwrap();
+    drop(s);
+    let s = Server::open(dir.path()).unwrap();
+    let expire = || {
+        s.expire_at(
+            &s.db.lock().unwrap(),
+            Contact {
+                tick: Instant::now() + Duration::from_secs(3600),
+                wall: Timestamp::now(),
+            },
+        )
+        .unwrap()
+    };
+    expire();
+    assert_eq!(console_ops(&s), ["device.connect"]);
+    assert!(s.incoming("a", "pin", json!({"pin":"1234"})).is_err());
+    s.operator(json!({"op":"device.suspend","device":"a"}))
+        .unwrap();
+    expire();
+    s.incoming("a", "sync", json!({"after":0})).unwrap();
+    s.operator(json!({"op":"device.resume","device":"a"}))
+        .unwrap();
+    s.incoming("a", "sync", json!({"after":0})).unwrap();
+    assert_eq!(
+        console_ops(&s),
+        [
+            "device.reconnect",
+            "device.resume",
+            "device.suspend",
+            "device.reconnect",
+            "device.connect",
+        ]
+    );
+    let history = s.operator(json!({"op":"console"})).unwrap();
+    assert!(
+        history["audit"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["by"] == "system")
+            .all(|row| row
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|k| matches!(k.as_str(), "at" | "by" | "deviceId" | "op" | "cursor")))
+    );
+}
+
+#[test]
+fn console_retains_only_the_latest_500_transitions_without_trimming_audit() {
+    let dir = tempdir().unwrap();
+    let s = test_server(dir.path());
+    s.operator(json!({"op":"device.rename","device":"a","name":"changed"}))
+        .unwrap();
+    {
+        let db = s.db.lock().unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        transition(&tx, "b", "device.connect", now()).unwrap();
+        for _ in 0..250 {
+            transition(&tx, "a", "device.disconnect", now()).unwrap();
+            transition(&tx, "a", "device.reconnect", now()).unwrap();
+        }
+        tx.commit().unwrap();
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM presence_log", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 500);
+    }
+    let view = s.operator(json!({"op":"console"})).unwrap();
+    assert_eq!(view["audit"][0]["op"], "device.reconnect");
+    assert!(
+        view["audit"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["deviceId"] == "a")
+    );
+    assert_eq!(
+        s.operator(json!({"op":"audit.list"})).unwrap()[0]["op"],
+        "device.rename"
+    );
+}
+
+#[test]
+fn failed_history_write_does_not_advance_presence_or_last_seen() {
+    let dir = tempdir().unwrap();
+    let s = test_server(dir.path());
+    let db = s.db.lock().unwrap();
+    let first = Contact::now();
+    s.arrive(&db, "a", "sync", first).unwrap();
+    let later = Contact {
+        tick: first.tick + Contact::TTL,
+        wall: first
+            .wall
+            .checked_add(jiff::SignedDuration::from_secs(1))
+            .unwrap(),
+    };
+    db.execute_batch(
+        "CREATE TRIGGER stop_reconnect BEFORE INSERT ON presence_log
+        WHEN json_extract(new.v,'$.op')='device.reconnect' BEGIN SELECT RAISE(ABORT,'full'); END;",
+    )
+    .unwrap();
+    assert_eq!(s.arrive(&db, "a", "events", later), Err(STORAGE.into()));
+    assert_eq!(s.presence.lock().unwrap()["a"].latest.tick, first.tick);
+    assert_eq!(device(&db, "a").unwrap().last_seen, Some(first.wall));
+    db.execute_batch("DROP TRIGGER stop_reconnect").unwrap();
+    s.arrive(&db, "a", "events", later).unwrap();
+    drop(db);
+    assert_eq!(
+        console_ops(&s),
+        ["device.reconnect", "device.disconnect", "device.connect"]
+    );
 }
 
 #[test]
@@ -253,6 +443,7 @@ fn revoked_and_unknown_devices_leave_no_presence() {
     assert!(s.presence.lock().unwrap().is_empty());
     assert!(s.incoming(&id, "events", json!({})).is_err());
     assert!(s.presence.lock().unwrap().is_empty());
+    assert_eq!(console_ops(&s), ["revoke", "device.connect", "approve"]);
 }
 
 #[test]

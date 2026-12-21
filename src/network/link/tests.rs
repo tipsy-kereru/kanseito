@@ -272,8 +272,16 @@ fn revoke_closes_live_session_and_blocks_calls() {
     host.revoke(&id).unwrap();
     assert!(inflight.join().unwrap().is_err());
     let seen = calls.load(Ordering::SeqCst);
-    assert!(peer.call("sync", json!({ "after": 1 })).is_err());
-    assert!(peer.call("events", json!({ "items": [] })).is_err());
+    assert_eq!(
+        peer.call("sync", json!({ "after": 1 })).unwrap_err(),
+        "REVOKED"
+    );
+    assert_eq!(peer.report(json!({ "items": [] })).unwrap_err(), "REVOKED");
+    assert_eq!(
+        peer.call("pin", json!({"id":"x","pin":"1234"}))
+            .unwrap_err(),
+        "REVOKED"
+    );
     assert_eq!(calls.load(Ordering::SeqCst), seen);
     host.revoke(&id).unwrap();
     assert_eq!(

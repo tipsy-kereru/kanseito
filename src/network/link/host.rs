@@ -85,8 +85,16 @@ impl Device {
         self.status == Status::Pending && self.created + PENDING_TTL > now
     }
 
-    fn active_at(&self, now: i64) -> bool {
-        self.status == Status::Approved && self.expires.is_some_and(|e| e > now)
+    fn authorization(&self, now: i64) -> Result<(), &'static str> {
+        match (self.status, self.expires) {
+            (Status::Revoked, Some(_)) => Err("REVOKED"),
+            // pki::issue sets notAfter to UTC midnight on the expiry date (inclusive).
+            (Status::Approved, Some(e)) if now >= e || now > e - e.rem_euclid(86_400) => {
+                Err("EXPIRED")
+            }
+            (Status::Approved, Some(_)) => Ok(()),
+            _ => Err("UNAUTHORIZED"),
+        }
     }
 }
 
@@ -170,14 +178,16 @@ impl Shared {
     }
 
     /// 인증서 해시로 활성 기기 ID를 찾는다. 승인·미폐기·미만료만.
-    fn device_by_cert(&self, cert: &[u8; 32]) -> Option<String> {
+    fn device_by_cert(&self, cert: &[u8; 32]) -> Result<String, &'static str> {
         let h = b64e(cert);
-        let now = now();
-        let book = self.book.lock().ok()?;
-        book.devices
+        let book = self.book.lock().map_err(|_| "UNAUTHORIZED")?;
+        let d = book
+            .devices
             .iter()
-            .find(|d| d.cert_hash.as_deref() == Some(h.as_str()) && d.active_at(now))
-            .map(|d| d.id.clone())
+            .find(|d| d.cert_hash.as_deref() == Some(h.as_str()))
+            .ok_or("UNAUTHORIZED")?;
+        d.authorization(now())?;
+        Ok(d.id.clone())
     }
 
     /// 고정 창 요청 수 제한.
@@ -260,7 +270,12 @@ impl Shared {
         Ok(
             match book.devices.iter().find(|d| d.id == r.id && d.claim == h) {
                 Some(d) if d.pending_at(now) => json!({ "status": "pending" }),
-                Some(d) if d.active_at(now) => json!({ "status": "approved", "cert": d.cert }),
+                Some(d) => match d.authorization(now) {
+                    Ok(()) => json!({ "status": "approved", "cert": d.cert }),
+                    Err("REVOKED") => json!({ "status": "revoked" }),
+                    Err("EXPIRED") => json!({ "status": "expired" }),
+                    Err(_) => json!({ "status": "rejected" }),
+                },
                 _ => json!({ "status": "rejected" }),
             },
         )
@@ -310,8 +325,9 @@ impl Conn {
         let Some(cert) = self.cert else {
             return fail(StatusCode::UNAUTHORIZED, "UNAUTHORIZED");
         };
-        let Some(id) = self.shared.device_by_cert(&cert) else {
-            return closing(fail(StatusCode::UNAUTHORIZED, "UNAUTHORIZED"));
+        let id = match self.shared.device_by_cert(&cert) {
+            Ok(id) => id,
+            Err(code) => return closing(fail(StatusCode::FORBIDDEN, code)),
         };
         if !self.shared.allow(format!("dev:{id}"), DEVICE_PER_WINDOW) {
             return fail(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED");
@@ -322,8 +338,10 @@ impl Conn {
             tokio::task::spawn_blocking(move || handler(&dev, op, payload)),
         )
         .await;
-        if self.shared.device_by_cert(&cert).as_deref() != Some(id.as_str()) {
-            return closing(fail(StatusCode::FORBIDDEN, "REVOKED"));
+        match self.shared.device_by_cert(&cert) {
+            Ok(current) if current == id => {}
+            Ok(_) => return closing(fail(StatusCode::UNAUTHORIZED, "UNAUTHORIZED")),
+            Err(code) => return closing(fail(StatusCode::FORBIDDEN, code)),
         }
         match out {
             Ok(Ok(Ok(v))) => self.shared.ok(v),
@@ -430,17 +448,26 @@ async fn serve(tcp: tokio::net::TcpStream, slot: Anonymous, tls: TlsAcceptor, ap
         ip: slot.ip,
     };
     // 승인 기기의 긴 동기화는 핸드셰이크·익명 등록 한도를 점유하지 않는다.
+    let mut app = app;
     let device = if let Some(c) = cert {
         // 승인 확인과 감시 시작 사이에 폐기를 놓치지 않도록 먼저 구독한다.
         let rx = shared.epoch.subscribe();
-        if shared.device_by_cert(&c).is_none() {
-            return;
+        match shared.device_by_cert(&c) {
+            Ok(_) => {
+                let Ok(permit) = shared.device_slots.try_acquire() else {
+                    return;
+                };
+                drop(slot);
+                Some((permit, c, rx))
+            }
+            Err(code @ ("REVOKED" | "EXPIRED")) => {
+                // Keep the anonymous slot and expose no routes, including enrollment.
+                app = Router::new()
+                    .fallback(move || async move { closing(fail(StatusCode::FORBIDDEN, code)) });
+                None
+            }
+            Err(_) => return,
         }
-        let Ok(permit) = shared.device_slots.try_acquire() else {
-            return;
-        };
-        drop(slot);
-        Some((permit, c, rx))
     } else {
         None
     };
@@ -455,7 +482,7 @@ async fn serve(tcp: tokio::net::TcpStream, slot: Anonymous, tls: TlsAcceptor, ap
         match device {
             Some((_permit, c, mut rx)) => {
                 while rx.changed().await.is_ok() {
-                    if shared.device_by_cert(&c).is_none() {
+                    if shared.device_by_cert(&c).is_err() {
                         break;
                     }
                 }
@@ -554,6 +581,36 @@ impl Host {
         })
     }
 
+    pub(in crate::network) fn watch_presence(
+        &self,
+        sweep: impl Fn() -> Result<(), String> + Clone + Send + 'static,
+    ) {
+        if let Some(rt) = &self.rt {
+            rt.spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if !matches!(tokio::task::spawn_blocking(sweep.clone()).await, Ok(Ok(()))) {
+                        eprintln!("kanseito: presence update failed");
+                    }
+                }
+            });
+        }
+    }
+
+    pub(in crate::network) fn expired_devices(
+        &self,
+    ) -> Result<std::collections::HashSet<String>, String> {
+        let at = now();
+        Ok(self
+            .shared
+            .lock()?
+            .devices
+            .iter()
+            .filter(|d| d.authorization(at) == Err("EXPIRED"))
+            .map(|d| d.id.clone())
+            .collect())
+    }
+
     /// 5분 유효·1회용 초대. 서버 주소와 서버 인증서 지문을 담는다.
     pub fn invite(&self) -> Result<String, String> {
         let now = now();
@@ -643,4 +700,63 @@ impl Drop for Host {
             rt.shutdown_timeout(Duration::from_secs(2));
         }
     }
+}
+
+#[test]
+fn certificate_expiry_is_confirmed_even_when_tls_fails_before_the_handler() {
+    use super::Peer;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let host = Host::start(
+        home,
+        "127.0.0.1:0",
+        Arc::new(|_, _, _| panic!("not authorized")),
+    )
+    .unwrap();
+    let id = Peer::enroll(
+        home,
+        &host.invite().unwrap(),
+        "A",
+        &["normal".into()],
+        "UTC",
+    )
+    .unwrap();
+    host.approve(&id, true).unwrap();
+    let peer = Peer::load(home).unwrap();
+    let yesterday = now() - 86_400;
+    let cert = {
+        let mut book = host.shared.lock().unwrap();
+        let d = &mut book.devices[0];
+        d.expires = Some(yesterday);
+        pki::issue(
+            &host.shared.key,
+            &b64d(&d.key).unwrap(),
+            &id,
+            yesterday - 86_400,
+            yesterday,
+        )
+        .unwrap()
+    };
+    assert!(host.expired_devices().unwrap().contains(&id));
+    assert_eq!(
+        peer.call("sync", json!({"after":0})).unwrap_err(),
+        "EXPIRED"
+    );
+    let path = file(home, super::PEER_FILE);
+    let mut saved: Value = read_json(&path).unwrap().unwrap();
+    saved["cert"] = json!(b64e(&cert));
+    write_json(&path, &saved).unwrap();
+    let expired = Peer::load(home).unwrap();
+    assert_eq!(expired.report(json!({})).unwrap_err(), "EXPIRED");
+    // Without a matching claim the TLS error alone cannot force re-registration.
+    saved["claim"] = json!(b64e(
+        &secret::seal(home, "link-enroll-claim", &[42; 32]).unwrap()
+    ));
+    write_json(&path, &saved).unwrap();
+    let unknown = Peer::load(home).unwrap();
+    let err = unknown.report(json!({})).unwrap_err();
+    assert!(
+        matches!(err.as_str(), "TLS_FAILED" | "LINK_CLOSED"),
+        "{err}"
+    );
 }

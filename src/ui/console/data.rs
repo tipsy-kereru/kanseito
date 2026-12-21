@@ -95,6 +95,8 @@ pub struct Device {
     pub last_seen: Option<Timestamp>,
     #[serde(default, deserialize_with = "nd")]
     pub recent_sync: bool,
+    #[serde(default, deserialize_with = "nd")]
+    pub certificate_expired: bool,
     pub version: Option<u64>,
     pub applied: Option<u64>,
     pub suspended: Option<bool>,

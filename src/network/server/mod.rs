@@ -41,6 +41,8 @@ struct Contact {
 }
 
 impl Contact {
+    const TTL: Duration = Duration::from_secs(65);
+
     fn now() -> Self {
         Self {
             tick: Instant::now(),
@@ -49,11 +51,10 @@ impl Contact {
     }
 
     fn recent(self, now: Self) -> bool {
-        const TTL: Duration = Duration::from_secs(65);
         now.tick
             .checked_duration_since(self.tick)
-            .is_some_and(|age| age < TTL)
-            && (0..TTL.as_nanos() as i128)
+            .is_some_and(|age| age < Self::TTL)
+            && (0..Self::TTL.as_nanos() as i128)
                 .contains(&(now.wall.as_nanosecond() - self.wall.as_nanosecond()))
     }
 }
@@ -62,12 +63,49 @@ struct Presence {
     since: Instant,
     latest: Contact,
     synced: Option<Contact>,
+    up: bool,
 }
 
 impl Presence {
-    fn can_remind(&self, now: Contact) -> bool {
-        self.latest.recent(now) && self.synced.is_some_and(|sync| sync.recent(now))
+    fn online(&self, now: Contact) -> bool {
+        self.up && self.latest.recent(now)
     }
+
+    fn can_remind(&self, now: Contact) -> bool {
+        self.online(now) && self.synced.is_some_and(|sync| sync.recent(now))
+    }
+
+    fn down(&mut self, tick: Instant) {
+        self.up = false;
+        self.since = tick;
+        self.synced = None;
+    }
+
+    fn disconnect(&self, db: &Connection, id: &str, now: Contact) -> Result<()> {
+        let at = self
+            .latest
+            .wall
+            .saturating_add(Contact::TTL)
+            .db()?
+            .min(now.wall);
+        transition(db, id, "device.disconnect", at)
+    }
+}
+
+// Anchor to the audit tail for console ordering without consuming bot cursors or quotas.
+fn transition(db: &Connection, id: &str, op: &str, at: Timestamp) -> Result<()> {
+    let row = json!({"by":"system","deviceId":id,"op":op,"at":at});
+    db.execute(
+        "INSERT INTO presence_log(audit_seq,dev,v) SELECT coalesce(max(seq),0),?,? FROM audit",
+        params![id, row.to_string()],
+    )
+    .db()?;
+    db.execute(
+        "DELETE FROM presence_log WHERE seq <= last_insert_rowid()-500",
+        [],
+    )
+    .db()?;
+    Ok(())
 }
 
 pub struct Server {
@@ -97,6 +135,7 @@ impl Server {
             CREATE TABLE IF NOT EXISTS codes(id TEXT PRIMARY KEY,dev TEXT,aid TEXT,due INTEGER,tag BLOB,active INTEGER);
             CREATE TABLE IF NOT EXISTS events(cursor INTEGER PRIMARY KEY AUTOINCREMENT,dev TEXT,v TEXT);
             CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY,actor TEXT,t INTEGER,dev TEXT,v TEXT);
+            CREATE TABLE IF NOT EXISTS presence_log(seq INTEGER PRIMARY KEY,audit_seq INTEGER,dev TEXT,v TEXT);
             CREATE INDEX IF NOT EXISTS hourly ON audit(actor,t);
             CREATE INDEX IF NOT EXISTS hourly_ok ON audit(actor,t) WHERE json_extract(v,'$.result')='ok';").db()?;
         let tx = db.unchecked_transaction().db()?;
@@ -137,6 +176,14 @@ impl Server {
             }),
         )?;
         put(&*self.db.lock().db()?, "config", "bind", &addr)?;
+        let server = Arc::downgrade(self);
+        next.watch_presence(move || {
+            if let Some(server) = server.upgrade() {
+                let db = server.db.lock().db()?;
+                server.expire_at(&db, Contact::now())?;
+            }
+            Ok(())
+        });
         *host = Some(next);
         Ok(())
     }
@@ -148,6 +195,19 @@ impl Server {
         Ok(())
     }
 
+    fn expire_at(&self, db: &Connection, now: Contact) -> Result<()> {
+        let mut presence = self.presence.lock().db()?;
+        for (id, p) in presence.iter_mut() {
+            if p.up && now.tick >= p.latest.tick && !p.latest.recent(now) {
+                let tx = db.unchecked_transaction().db()?;
+                p.disconnect(&tx, id, now)?;
+                tx.commit().db()?;
+                p.down(now.tick);
+            }
+        }
+        Ok(())
+    }
+
     fn arrive(&self, db: &Connection, d: &str, op: &str, arrived: Contact) -> Result<u64> {
         let mut dev = device(db, d)?;
         require(matches!(op, "sync" | "events" | "pin"), DENIED)?;
@@ -155,25 +215,38 @@ impl Server {
             return Ok(dev.version);
         }
         let mut presence = self.presence.lock().db()?;
-        let previous = presence.get_mut(d);
+        let mut previous = presence.get_mut(d);
         if previous
             .as_ref()
-            .is_some_and(|p| arrived.tick < p.latest.tick)
+            .is_some_and(|p| arrived.tick < p.latest.tick || arrived.tick < p.since)
         {
             return Ok(dev.version);
         }
-        // History survives restarts, but it never grants online status.
+        let first = dev.last_seen.is_none();
         dev.last_seen = Some(arrived.wall);
-        put(db, "device", d, &dev)?;
-        if let Some(p) = previous {
+        if let Some(p) = previous.as_mut().filter(|p| p.online(arrived)) {
+            put(db, "device", d, &dev)?;
             p.latest = arrived;
         } else {
+            let tx = db.unchecked_transaction().db()?;
+            if let Some(p) = previous.filter(|p| p.up) {
+                p.disconnect(&tx, d, arrived)?;
+            }
+            let op = if first {
+                "device.connect"
+            } else {
+                "device.reconnect"
+            };
+            transition(&tx, d, op, arrived.wall)?;
+            put(&tx, "device", d, &dev)?;
+            tx.commit().db()?;
             presence.insert(
                 dev.id,
                 Presence {
                     since: arrived.tick,
                     latest: arrived,
                     synced: None,
+                    up: true,
                 },
             );
         }
@@ -233,6 +306,7 @@ impl Server {
         // A poll may finish after a newer sync, suspension or revocation.
         if op == "sync"
             && let Some(p) = self.presence.lock().db()?.get_mut(d)
+            && p.up
             && arrived.tick >= p.since
             && p.synced.is_none_or(|prev| arrived.tick >= prev.tick)
         {
@@ -348,7 +422,16 @@ impl Server {
                     Some(host) => host.pending()?,
                     None => vec![],
                 });
-                if guard.is_none() {
+                if let Some(host) = guard.as_ref() {
+                    let expired = host.expired_devices()?;
+                    if let Some(devices) = view["devices"].as_array_mut() {
+                        for dev in devices {
+                            if dev["id"].as_str().is_some_and(|id| expired.contains(id)) {
+                                dev["certificateExpired"] = json!(true);
+                            }
+                        }
+                    }
+                } else {
                     view["bind"] = json!("");
                 }
                 return Ok(view);
@@ -369,8 +452,10 @@ impl Server {
             Ok(data) if !req.dry_run => {
                 tx.commit().db()?;
                 for id in touched {
-                    if req.op == "device.suspend" {
-                        presence.remove(&id);
+                    if let Some(p) = presence.get_mut(&id)
+                        && (req.op == "device.suspend" || (req.op == "device.resume" && !p.up))
+                    {
+                        p.down(Instant::now());
                     }
                     self.signal(&id)?;
                 }

@@ -85,7 +85,11 @@ fn journal(
     presence: &HashMap<String, Presence>,
 ) -> Result<Value> {
     let mut q = db
-        .prepare_cached(if audit {
+        .prepare_cached(if audit && auth.profile.is_none() && r.op == "console" {
+            "SELECT * FROM (SELECT seq,dev,v,0 AS ord FROM audit WHERE seq>?1 ORDER BY seq DESC LIMIT 500)
+             UNION ALL SELECT audit_seq,dev,v,seq FROM presence_log WHERE audit_seq>=?1
+             ORDER BY 1 DESC,4 DESC LIMIT 500"
+        } else if audit {
             "SELECT seq,dev,v FROM audit WHERE seq>? ORDER BY seq DESC LIMIT 500"
         } else {
             "SELECT cursor,dev,v FROM events WHERE cursor>? ORDER BY cursor LIMIT 500"
@@ -165,7 +169,7 @@ fn view(
         if console || r.op.starts_with("device.") {
             let contact = presence.get(&d.id);
             let mut v = json!(d);
-            v["online"] = json!(!d.suspended && contact.is_some_and(|p| p.latest.recent(now)));
+            v["online"] = json!(!d.suspended && contact.is_some_and(|p| p.online(now)));
             if console {
                 v["recentSync"] = json!(!d.suspended && contact.is_some_and(|p| p.can_remind(now)));
                 if let Some(rejection) = get::<Value>(db, "last_rejection", &d.id)? {

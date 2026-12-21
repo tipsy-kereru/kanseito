@@ -130,6 +130,17 @@ fn enrolled(db: &Connection) -> Result<Enrollment> {
 fn synced(db: &Connection) -> Result<Sync> {
     Ok(get(db, "config", "sync")?.unwrap_or_default())
 }
+// Check again after I/O: a late poll must not clear a confirmed credential failure,
+// apply stale work or mutate another enrollment's queue.
+fn active_sync(db: &Connection, id: &str) -> Result<Sync> {
+    require(enrolled(db)?.id == id, STALE)?;
+    let state = synced(db)?;
+    if let Some(code @ ("EXPIRED" | "REVOKED")) = state.error.as_deref() {
+        return Err(code.into());
+    }
+    Ok(state)
+}
+
 fn apply(db: &Connection, packet: Snapshot, now: Timestamp) -> Result<()> {
     let e = enrolled(db)?;
     require(
@@ -375,7 +386,7 @@ impl Client {
         put(&db, "alert", id, &a)
     }
     pub fn confirm(&self, id: &str, pin: &str) -> Result<()> {
-        let (version, device) = {
+        let (version, device, last) = {
             let mut db = self.db.lock().db()?;
             let tx = db.transaction().db()?;
             let a = get::<Alert>(&tx, "alert", id)?.ok_or(NOT_PENDING)?;
@@ -404,10 +415,26 @@ impl Client {
                         .is_some_and(|t| Timestamp::now().as_second() - t.as_second() < 60),
                 "OFFLINE",
             )?;
-            (a.slot.version, enrolled(&tx)?.id)
+            (a.slot.version, enrolled(&tx)?.id, s.last)
         };
-        let peer = link::Peer::load_for(&self.home, &device)?;
-        let reply = peer.call("pin", json!({"id":id,"version":version,"pin":pin}))?;
+        let reply = link::Peer::load_for(&self.home, &device)
+            .and_then(|peer| peer.call("pin", json!({"id":id,"version":version,"pin":pin})));
+        if let Err(e) = &reply
+            && matches!(
+                e.as_str(),
+                "EXPIRED"
+                    | "REVOKED"
+                    | "UNREACHABLE"
+                    | "LINK_IO"
+                    | "LINK_CLOSED"
+                    | "TLS_FAILED"
+                    | "SERVER_PIN_MISMATCH"
+            )
+        {
+            self.record_failure(&device, last, e)?;
+        }
+        let reply = reply?;
+        active_sync(&*self.db.lock().db()?, &device)?;
         if reply["accepted"] == true {
             Ok(())
         } else if reply["retry"].as_i64().unwrap_or_default() > Timestamp::now().as_second() {
@@ -416,10 +443,34 @@ impl Client {
             Err("WRONG_PIN".into())
         }
     }
+    fn record_failure(&self, id: &str, last: Option<Timestamp>, error: &str) -> Result<bool> {
+        let db = self.db.lock().db()?;
+        let mut state = active_sync(&db, id)?;
+        let blocked = matches!(error, "EXPIRED" | "REVOKED");
+        if !blocked && last != state.last {
+            return Ok(true);
+        }
+        let code = match error {
+            "EXPIRED"
+            | "REVOKED"
+            | "PENDING"
+            | "REJECTED"
+            | DENIED
+            | STORAGE
+            | "SERVER_PIN_MISMATCH" => error,
+            _ => "OFFLINE",
+        };
+        if state.error.as_deref() != Some(code) {
+            state.error = Some(code.into());
+            put(&db, "config", "sync", &state)?;
+        }
+        Ok(!blocked)
+    }
+
     fn send(&self, peer: &link::Peer, id: &str) -> Result<bool> {
         let row: Option<(i64, String)> = {
             let db = self.db.lock().db()?;
-            require(enrolled(&db)?.id == id, STALE)?;
+            active_sync(&db, id)?;
             db.query_row("SELECT n,v FROM outbox WHERE json_extract(v,'$.rejected') IS NULL ORDER BY n LIMIT 1", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             }).optional().db()?
@@ -427,7 +478,7 @@ impl Client {
         if let Some((n, v)) = row {
             let rejected = peer.report(serde_json::from_str(&v).db()?)?;
             let db = self.db.lock().db()?;
-            require(enrolled(&db)?.id == id, STALE)?;
+            active_sync(&db, id)?;
             if let Some(code) = rejected {
                 db.execute(
                     "UPDATE outbox SET v=json_set(v,'$.rejected',?) WHERE n=?",
@@ -444,7 +495,7 @@ impl Client {
     fn receive(&self, peer: &link::Peer, id: &str) -> Result<()> {
         let cursor = {
             let db = self.db.lock().db()?;
-            require(enrolled(&db)?.id == id, STALE)?;
+            let state = active_sync(&db, id)?;
             if db
                 .query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE json_extract(v,'$.rejected') IS NULL)", [], |r| {
                     r.get::<_, bool>(0)
@@ -453,12 +504,12 @@ impl Client {
             {
                 return Ok(());
             }
-            synced(&db)?.cursor
+            state.cursor
         };
         let data = peer.call("sync", json!({"after":cursor}))?;
         let mut db = self.db.lock().db()?;
         let tx = db.transaction().db()?;
-        require(enrolled(&tx)?.id == id, STALE)?;
+        active_sync(&tx, id)?;
         let now = Timestamp::now();
         if data.is_null() {
             put(
@@ -481,13 +532,9 @@ fn worker(weak: Weak<Client>, poll: bool, id: String) {
     let mut peer = None;
     let mut delay = 1u64;
     while let Some(me) = weak.upgrade() {
-        if !me
-            .db
-            .lock()
-            .is_ok_and(|db| enrolled(&db).is_ok_and(|e| e.id == id))
-        {
+        let Ok(start) = me.db.lock().db().and_then(|db| active_sync(&db, &id)) else {
             break;
-        }
+        };
         let result: Result<bool> = (|| {
             if peer.is_none() {
                 peer = Some(link::Peer::load_for(&me.home, &id)?);
@@ -508,28 +555,8 @@ fn worker(weak: Weak<Client>, poll: bool, id: String) {
             }
             Err(err) => {
                 peer = None;
-                if let Ok(db) = me.db.lock()
-                    && enrolled(&db).is_ok_and(|e| e.id == id)
-                    && let Ok(mut s) = synced(&db)
-                {
-                    s.error = Some(
-                        if matches!(
-                            err.as_str(),
-                            "PENDING"
-                                | "REJECTED"
-                                | "EXPIRED"
-                                | "REVOKED"
-                                | "FORBIDDEN"
-                                | "STORAGE_ERROR"
-                        ) {
-                            err
-                        } else {
-                            "OFFLINE".into()
-                        },
-                    );
-                    if put(&db, "config", "sync", &s).is_err() {
-                        break;
-                    }
+                if !matches!(me.record_failure(&id, start.last, &err), Ok(true)) {
+                    break;
                 }
                 let wait = Duration::from_millis(delay * 1000 + u64::from(rand::random::<u8>()));
                 delay = (delay * 2).min(30);

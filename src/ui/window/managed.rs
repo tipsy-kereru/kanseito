@@ -31,24 +31,70 @@ pub(super) fn title() -> &'static str {
     text("서버 연결", "サーバー接続", "连接服务器", "Server link")
 }
 fn connection(s: &Status) -> String {
-    let state = if s.online {
-        text("연결됨", "接続中", "已连接", "Online")
-    } else if s.error.as_deref() == Some("PENDING") || (s.error.is_none() && s.last.is_none()) {
-        text(
+    let state = match s.error.as_deref() {
+        Some("EXPIRED") => text(
+            "기기 인증서 만료 · 새 초대로 재등록하세요",
+            "機器証明書の期限切れ · 新しい招待で再登録してください",
+            "设备证书已过期，请用新邀请重新注册",
+            "Device certificate expired. Pair again with a new invite.",
+        ),
+        Some("REVOKED") => text(
+            "서버에서 연결 폐기 · 운영자에게 재등록을 요청하세요",
+            "サーバーで接続が無効化されました。管理者に再登録を依頼してください",
+            "服务器已撤销连接，请联系管理员重新注册",
+            "Access revoked by the server. Ask the operator to pair again.",
+        ),
+        Some("REJECTED") => text(
+            "등록 거절 또는 대기 만료 · 운영자에게 문의하세요",
+            "申請拒否または申請期限切れ · 管理者に確認してください",
+            "申请被拒或已超时，请联系管理员",
+            "Pairing declined or timed out. Contact the operator.",
+        ),
+        Some("SERVER_PIN_MISMATCH") => text(
+            "서버 지문 불일치 · 운영자에게 확인하세요",
+            "サーバー指紋が一致しません。管理者に確認してください",
+            "服务器指纹不符，请联系管理员",
+            "Server fingerprint mismatch. Check with the operator.",
+        ),
+        Some("STORAGE_ERROR") => text(
+            "저장소 오류 · 재시도 중",
+            "保存エラー · 再試行中",
+            "存储错误，正在重试",
+            "Storage error. Retrying.",
+        ),
+        Some("FORBIDDEN") => text(
+            "요청 거절 · 재시도 중",
+            "要求拒否 · 再試行中",
+            "请求被拒，正在重试",
+            "Request denied. Retrying.",
+        ),
+        Some("PENDING") => text(
             "서버 승인 대기",
             "承認待ち",
             "等待批准",
             "Awaiting approval",
-        )
-    } else {
-        text("연결 끊김", "接続なし", "离线", "Offline")
+        ),
+        None if s.last.is_none() => text("연결 중", "接続中", "正在连接", "Connecting"),
+        _ if s.online => text("연결됨", "接続済み", "已连接", "Online"),
+        _ => text(
+            "서버 연결 끊김 · 자동 재시도 중",
+            "サーバー未接続 · 自動再試行中",
+            "服务器连接中断，正在自动重试",
+            "Server unreachable. Retrying automatically.",
+        ),
     };
-    format!(
-        "{}   /   {}   {}",
-        s.name,
-        state,
-        s.error.as_deref().unwrap_or_default()
-    )
+    let mut line = format!("{}   /   {state}", s.name);
+    if let Some(
+        report @ ("REPORT_REJECTED: FORBIDDEN"
+        | "REPORT_REJECTED: STALE_VERSION"
+        | "REPORT_REJECTED: NOT_PENDING"
+        | "REPORT_REJECTED: INVALID_INPUT"),
+    ) = s.error.as_deref()
+    {
+        line.push_str("   ");
+        line.push_str(report);
+    }
+    line
 }
 struct Hub {
     path: PathBuf,
@@ -331,7 +377,34 @@ impl Panel {
                         )
                         .into(),
                         "OFFLINE" => reconnect().into(),
-                        _ => e,
+                        "AUTHENTICATION_REQUIRED" => text(
+                            "소유자 인증 필요",
+                            "所有者認証が必要です",
+                            "需要所有者验证",
+                            "Owner authentication required",
+                        )
+                        .into(),
+                        "INVITE_EXPIRED" | "INVITE_INVALID" => text(
+                            "새 초대를 요청하세요",
+                            "新しい招待を依頼してください",
+                            "请申请新邀请",
+                            "Request a new invitation",
+                        )
+                        .into(),
+                        "SERVER_PIN_MISMATCH" => text(
+                            "서버 지문 불일치",
+                            "サーバー指紋が一致しません",
+                            "服务器指纹不符",
+                            "Server fingerprint mismatch",
+                        )
+                        .into(),
+                        _ => text(
+                            "요청 실패 · 연결과 입력을 확인하세요",
+                            "要求に失敗しました。接続と入力を確認してください",
+                            "请求失败，请检查连接和输入",
+                            "Request failed. Check the connection and input.",
+                        )
+                        .into(),
                     };
                 }
                 cx.notify();
@@ -702,7 +775,15 @@ impl Panel {
                     .child(div().hud_type(HudType::Title).child(slot.message.clone()))
                     .overflow_y_scrollbar(),
             );
-        if slot.ack == Ack::Server {
+        let needs_pairing = matches!(self.status.error.as_deref(), Some("EXPIRED" | "REVOKED"));
+        if needs_pairing && matches!(slot.ack, Ack::Server | Ack::Pin) {
+            body = body.child(div().text_color(t.amber).child(text(
+                "미확인 알림은 운영자와 확인하세요",
+                "未確認の通知は管理者に確認してください",
+                "请与管理员核对未确认的提醒",
+                "Review outstanding alerts with the operator",
+            )));
+        } else if slot.ack == Ack::Server {
             body = body.child(div().text_color(t.amber).child(text(
                 "서버에서 해제할 때까지 대기",
                 "サーバー解除待ち",

@@ -83,6 +83,7 @@ catalog! {
     skew_short(s): ["시각 오차 {s}초", "時刻ずれ {s}秒", "时钟偏差 {s} 秒", "Clock skew {s}s"];
     skew_detail(s): ["기기 시각이 서버와 {s}초 다릅니다. 기기의 OS 시각은 바꾸지 않습니다.", "機器の時刻がサーバーと {s}秒ずれています。機器のOS時刻は変更しません。", "设备时钟与服务器相差 {s} 秒。不会修改设备的系统时间。", "Device clock differs from the server by {s}s. The device OS clock is not changed."];
     offline_detail: ["기기에 이미 저장된 예약은 계속 울립니다.", "機器に保存済みの予約は引き続き鳴ります。", "设备上已保存的预约仍会响起。", "Schedules already stored on the device keep firing."];
+    certificate_expired: ["기기 인증서 만료 · 미결 건을 확인하고 새 초대로 다시 등록하세요.", "機器証明書の期限切れ · 未処理分を確認し、新しい招待で再登録してください。", "设备证书已过期。请核对待处理项，再用新邀请重新注册。", "Device certificate expired. Review outstanding alerts and pair again with a new invite."];
     suspended_detail: ["새 배정 중지. 이미 열린 알림 창은 닫지 않습니다.", "新規割当停止中。既に開いた通知は閉じません。", "已停止新分配。已打开的通知不会关闭。", "New assignments stopped. Open alerts are not closed."];
     report_rejected: ["보고 거절 이력", "報告拒否の履歴", "报告拒绝记录", "Report rejection"];
     last_rejection(at, code): ["최근 보고 거절 · {at} · {code}", "直近の報告拒否 · {at} · {code}", "最近一次报告被拒 · {at} · {code}", "Last report rejected · {at} · {code}"];
@@ -452,6 +453,7 @@ pub fn actor_name(a: &Actor) -> String {
     match a {
         Actor::Operator => pick(["운영자", "運用者", "运营者", "Operator"]),
         Actor::User => pick(["사용자", "利用者", "用户", "User"]),
+        Actor::Agent(n) if n == "system" => pick(["서버", "サーバー", "服务器", "Server"]),
         Actor::Agent(n) => n.clone(),
         Actor::Unknown => "—".into(),
     }
@@ -492,6 +494,9 @@ pub fn op_name(op: &str) -> String {
             "设备重命名",
             "Device renamed",
         ],
+        "device.connect" => ["접속", "接続", "已连接", "Connected"],
+        "device.disconnect" => ["연결 끊김", "切断", "已断开", "Disconnected"],
+        "device.reconnect" => ["재접속", "再接続", "已重连", "Reconnected"],
         "device.suspend" => ["배정 중지", "割当停止", "停止分配", "Device suspended"],
         "device.resume" => ["배정 재개", "割当再開", "恢复分配", "Device resumed"],
         "approve" => ["기기 승인", "機器承認", "批准设备", "Device approved"],

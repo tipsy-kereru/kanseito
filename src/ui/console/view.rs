@@ -1463,7 +1463,6 @@ impl ConsoleView {
             .snap
             .audit
             .iter()
-            .rev()
             .take(4)
             .map(|a| {
                 let who = a
@@ -1478,7 +1477,7 @@ impl ConsoleView {
                     .border_b_1()
                     .border_color(t.line)
                     .child(
-                        txt(format!("{who} · {}", tr::op_name(&a.op)), Ty::Micro, t.ink).truncate(),
+                        txt(format!("{} · {who}", tr::op_name(&a.op)), Ty::Micro, t.ink).truncate(),
                     )
                     .child(txt(local_hms(a.at.as_deref()), Ty::CodeSm, t.soft).flex_none())
             })
@@ -1609,6 +1608,9 @@ impl ConsoleView {
             d::Link::Offline => warns.push(note(tr::offline_detail(), t.amber, &t)),
             d::Link::Suspended => warns.push(note(tr::suspended_detail(), t.soft, &t)),
             d::Link::Online | d::Link::Never => {}
+        }
+        if dv.certificate_expired {
+            warns.push(note(tr::certificate_expired(), t.danger, &t));
         }
         if let Some(rejection) = &dv.last_rejection {
             warns.push(note(
@@ -3107,7 +3109,6 @@ impl ConsoleView {
             .snap
             .audit
             .iter()
-            .rev()
             .filter(|a| {
                 self.audit_filter
                     .as_deref()

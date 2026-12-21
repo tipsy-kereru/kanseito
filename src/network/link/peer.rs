@@ -39,6 +39,31 @@ struct Saved {
     cert: Option<String>,
 }
 
+impl Saved {
+    // A TLS alert or a closed socket proves nothing about our credential. The existing
+    // claim endpoint can answer even when the device certificate fails before HTTP.
+    fn poll(&self, home: &Path, pin: [u8; 32]) -> Result<(Value, Option<Vec<String>>), String> {
+        let claim = secret::open(home, CLAIM_PURPOSE, &b64d(&self.claim)?)?;
+        let body = json!({ "id": self.id, "claim": b64e(&claim) });
+        let reply = request(
+            &pki::client_config(pin, None)?,
+            &self.addrs,
+            "POST",
+            "/v1/enrollments/poll",
+            Some(&body),
+        )?;
+        if reply.status != 200 {
+            return Err("POLL_FAILED".into());
+        }
+        let v = reply.json()?;
+        match v["status"].as_str() {
+            Some("revoked") => Err("REVOKED".into()),
+            Some("expired") => Err("EXPIRED".into()),
+            _ => Ok((v, reply.addrs)),
+        }
+    }
+}
+
 fn save_approval(path: &Path, approved: Saved) -> Result<Saved, String> {
     let _guard = PEER_WRITE.lock().map_err(|_| "STORAGE_ERROR")?;
     let current = read_json::<Saved>(path)?
@@ -134,17 +159,7 @@ impl Peer {
         let mut s: Saved = read_json(&path)?.ok_or("NOT_ENROLLED")?;
         let pin = pin32(&s.pin)?;
         if s.cert.is_none() {
-            let claim = secret::open(home, CLAIM_PURPOSE, &b64d(&s.claim)?)?;
-            let body = json!({ "id": s.id, "claim": b64e(&claim) });
-            let reply = request(
-                &pki::client_config(pin, None)?,
-                &s.addrs,
-                "POST",
-                "/v1/enrollments/poll",
-                Some(&body),
-            )?;
-            let addrs = reply.addrs.clone();
-            let v = reply.json()?;
+            let (v, addrs) = s.poll(home, pin)?;
             match v.get("status").and_then(Value::as_str) {
                 Some("pending") => return Err("PENDING".into()),
                 Some("approved") => {
@@ -159,7 +174,8 @@ impl Peer {
                     }
                     s = save_approval(&path, s)?;
                 }
-                _ => return Err("REJECTED".into()),
+                Some("rejected") => return Err("REJECTED".into()),
+                _ => return Err("INVALID_RESPONSE".into()),
             }
         }
         let cert = b64d(s.cert.as_deref().ok_or("NOT_ENROLLED")?)?;
@@ -215,7 +231,18 @@ impl Peer {
             _ => return Err("UNKNOWN_OP".into()),
         };
         let addrs = self.lock()?.addrs.clone();
-        let reply = request(&self.cfg, &addrs, method, &path, body.as_ref())?;
+        let reply = match request(&self.cfg, &addrs, method, &path, body.as_ref()) {
+            Err(e) if matches!(e.as_str(), "LINK_CLOSED" | "TLS_FAILED") => {
+                let s = self.lock()?.clone();
+                if let Err(reason) = s.poll(&self.home, pin32(&s.pin)?)
+                    && matches!(reason.as_str(), "EXPIRED" | "REVOKED")
+                {
+                    return Err(reason);
+                }
+                return Err(e);
+            }
+            result => result?,
+        };
         if let Some(a) = reply.addrs.as_ref().filter(|a| **a != addrs) {
             // 주소 변경은 고정 지문을 통과한 서버 응답에서만 받는다.
             let mut s = self.lock()?;
@@ -282,6 +309,9 @@ impl Reply {
         let code = serde_json::from_slice::<Value>(&self.body)
             .ok()
             .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned));
+        // Handler errors (422), proxy errors and bare 403s are not credential evidence.
+        let code =
+            code.filter(|c| self.status == 403 || !matches!(c.as_str(), "EXPIRED" | "REVOKED"));
         Err(code.unwrap_or_else(|| format!("HTTP {}", self.status)))
     }
 }
@@ -298,15 +328,13 @@ pub(super) fn request(
         Some(v) => serde_json::to_vec(v).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let mut last = "UNREACHABLE".to_string();
     for a in addrs {
         let sa: SocketAddr = peer_addr(a)?;
-        match TcpStream::connect_timeout(&sa, CONNECT_TIMEOUT) {
-            Ok(tcp) => return exchange(cfg, tcp, method, path, &body),
-            Err(e) => last = format!("UNREACHABLE {a}: {e}"),
+        if let Ok(tcp) = TcpStream::connect_timeout(&sa, CONNECT_TIMEOUT) {
+            return exchange(cfg, tcp, method, path, &body);
         }
     }
-    Err(last)
+    Err("UNREACHABLE".into())
 }
 
 fn exchange(
@@ -316,7 +344,23 @@ fn exchange(
     path: &str,
     body: &[u8],
 ) -> Result<Reply, String> {
-    let io = |e: std::io::Error| format!("LINK_IO: {e}");
+    let io = |e: std::io::Error| {
+        use std::io::ErrorKind;
+        if matches!(e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::General(code)) if code == "SERVER_PIN_MISMATCH")
+        {
+            return "SERVER_PIN_MISMATCH".to_string();
+        }
+        match e.kind() {
+            ErrorKind::InvalidData => "TLS_FAILED",
+            ErrorKind::UnexpectedEof
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe => "LINK_CLOSED",
+            _ => "LINK_IO",
+        }
+        .to_string()
+    };
     tcp.set_read_timeout(Some(READ_TIMEOUT)).map_err(io)?;
     tcp.set_write_timeout(Some(WRITE_TIMEOUT)).map_err(io)?;
     let name = ServerName::try_from("kanseito").map_err(|e| e.to_string())?;
@@ -419,6 +463,26 @@ mod tests {
             };
             assert_eq!(reply.report_result(), Err(code.into()));
         }
+    }
+
+    #[test]
+    fn only_explicit_credential_denials_stop_retrying() {
+        for code in ["REVOKED", "EXPIRED"] {
+            for status in [401, 403, 422, 500] {
+                let reply = Reply {
+                    status,
+                    addrs: None,
+                    body: json!({"error":code}).to_string().into_bytes(),
+                };
+                assert_eq!(reply.report_result().unwrap_err() == code, status == 403);
+            }
+        }
+        let forbidden = Reply {
+            status: 403,
+            addrs: None,
+            body: vec![],
+        };
+        assert_eq!(forbidden.report_result(), Err("HTTP 403".into()));
     }
 
     #[test]
