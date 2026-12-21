@@ -5,7 +5,6 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{Arc, Condvar, Mutex},
-    time::{Duration, Instant},
 };
 mod commands;
 mod delivery;
@@ -32,31 +31,6 @@ fn purge_revoked(db: &Connection) -> Result<()> {
          DELETE FROM slots WHERE dev NOT IN (SELECT k FROM kv WHERE kind='device');",
     )
     .db()
-}
-
-#[derive(Clone, Copy)]
-struct Contact {
-    tick: Instant,
-    wall: Timestamp,
-}
-
-impl Contact {
-    const TTL: Duration = Duration::from_secs(65);
-
-    fn now() -> Self {
-        Self {
-            tick: Instant::now(),
-            wall: Timestamp::now(),
-        }
-    }
-
-    fn recent(self, now: Self) -> bool {
-        now.tick
-            .checked_duration_since(self.tick)
-            .is_some_and(|age| age < Self::TTL)
-            && (0..Self::TTL.as_nanos() as i128)
-                .contains(&(now.wall.as_nanosecond() - self.wall.as_nanosecond()))
-    }
 }
 
 struct Presence {

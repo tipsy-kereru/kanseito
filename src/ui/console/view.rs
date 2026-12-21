@@ -2821,15 +2821,19 @@ impl ConsoleView {
                     .items_center()
                     .gap(px(S3))
                     .child(discovery)
-                    .child(txt(
-                        if self.snap.mdns.is_some() {
-                            tr::mdns_hint()
-                        } else {
-                            tr::mdns_requires_lan()
-                        },
-                        Ty::Micro,
-                        t.soft,
-                    )),
+                    .child(
+                        txt(
+                            if self.snap.mdns.is_some() {
+                                tr::mdns_hint()
+                            } else {
+                                tr::mdns_requires_lan()
+                            },
+                            Ty::Micro,
+                            t.soft,
+                        )
+                        .flex_1()
+                        .min_w_0(),
+                    ),
             )
             .child(
                 div()

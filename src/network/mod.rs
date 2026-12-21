@@ -11,6 +11,33 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+struct Contact {
+    tick: Instant,
+    wall: Timestamp,
+}
+
+impl Contact {
+    const TTL: Duration = Duration::from_secs(65);
+
+    fn now() -> Self {
+        Self {
+            tick: Instant::now(),
+            wall: Timestamp::now(),
+        }
+    }
+
+    // 절전 중 단조 시계가 멈추거나 시스템 시간이 바뀌어도 오래된 접촉을 인정하지 않는다.
+    fn recent(self, now: Self) -> bool {
+        now.tick
+            .checked_duration_since(self.tick)
+            .is_some_and(|age| age < Self::TTL)
+            && (0..Self::TTL.as_nanos() as i128)
+                .contains(&(now.wall.as_nanosecond() - self.wall.as_nanosecond()))
+    }
+}
 
 type Result<T, E = String> = std::result::Result<T, E>;
 const INVALID: &str = "INVALID_INPUT";

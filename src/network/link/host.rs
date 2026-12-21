@@ -22,7 +22,7 @@ use super::{
     DEVICES_FILE, HOST_FILE, Invite, b64d, b64e, bind_addr, device_id, encode_invite,
     enrollment_ok, file, fingerprint, now, pki, random, read_json, sha, write_json,
 };
-use crate::network::secret;
+use crate::network::{Contact, secret};
 
 /// 인증된 기기 요청 처리기: (기기 ID, 동작 "sync"|"events"|"pin", JSON 본문) → JSON 응답.
 pub type Handler = Arc<dyn Fn(&str, &str, Value) -> Result<Value, String> + Send + Sync>;
@@ -72,9 +72,8 @@ pub(super) struct Device {
     claim: String,
     status: Status,
     pub(super) created: i64,
-    /// 조회 시각은 표시용, 응답 여부는 이 프로세스의 단조 시계로만 판단한다.
     #[serde(skip)]
-    last_poll: Option<(i64, Instant)>,
+    last_poll: Option<Contact>,
     #[serde(default)]
     cert: Option<String>,
     #[serde(default)]
@@ -88,11 +87,8 @@ impl Device {
         self.status == Status::Pending && self.created + PENDING_TTL > now
     }
 
-    fn responding(&self, tick: Instant) -> Option<bool> {
-        self.last_poll.map(|(_, last)| {
-            tick.checked_duration_since(last)
-                .is_some_and(|age| age < Duration::from_secs(65))
-        })
+    fn responding(&self, at: Contact) -> Option<bool> {
+        self.last_poll.map(|last| last.recent(at))
     }
 
     fn authorization(&self, now: i64) -> Result<(), &'static str> {
@@ -277,7 +273,8 @@ impl Shared {
         let mut book = self
             .lock()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        let now = now();
+        let at = Contact::now();
+        let now = at.wall.as_second();
         Ok(
             match book
                 .devices
@@ -285,7 +282,7 @@ impl Shared {
                 .find(|d| d.id == r.id && d.claim == h)
             {
                 Some(d) if d.pending_at(now) => {
-                    d.last_poll = Some((now, Instant::now()));
+                    d.last_poll = Some(at);
                     json!({ "status": "pending" })
                 }
                 Some(d) => match d.authorization(now) {
@@ -676,7 +673,8 @@ impl Host {
     /// 승인 대기 요청과 이번 실행 중의 조회 활동. 조회는 원래 만료 시각을 연장하지 않는다.
     pub fn pending(&self) -> Result<Vec<Value>, String> {
         let book = self.shared.lock()?;
-        let (now, tick) = (now(), Instant::now());
+        let at = Contact::now();
+        let now = at.wall.as_second();
         book.devices
             .iter()
             .filter(|d| d.pending_at(now))
@@ -688,8 +686,8 @@ impl Host {
                     "fingerprint": fingerprint(&b64d(&d.key)?),
                     "tz": d.tz,
                     "requestedAt": d.created,
-                    "lastPoll": d.last_poll.map(|(wall, _)| wall),
-                    "responding": d.responding(tick),
+                    "lastPoll": d.last_poll.map(|last| last.wall.as_second()),
+                    "responding": d.responding(at),
                     "remainingSecs": d.created + PENDING_TTL - now,
                 }))
             })
@@ -797,12 +795,18 @@ fn only_valid_pending_polls_update_volatile_activity_without_extending_expiry() 
     {
         let book = host.shared.lock().unwrap();
         let d = &book.devices[0];
-        let (_, last) = d.last_poll.unwrap();
-        assert_eq!(
-            d.responding(last + Duration::from_millis(64_999)),
-            Some(true)
-        );
-        assert_eq!(d.responding(last + Duration::from_secs(65)), Some(false));
+        let last = d.last_poll.unwrap();
+        let at = |ms: u64, wall_ms: i64| Contact {
+            tick: last.tick + Duration::from_millis(ms),
+            wall: jiff::Timestamp::from_nanosecond(
+                last.wall.as_nanosecond() + i128::from(wall_ms) * 1_000_000,
+            )
+            .unwrap(),
+        };
+        assert_eq!(d.responding(at(64_999, 64_999)), Some(true));
+        assert_eq!(d.responding(at(65_000, 64_999)), Some(false));
+        assert_eq!(d.responding(at(1, 65_000)), Some(false));
+        assert_eq!(d.responding(at(1, -1)), Some(false));
     }
     // A second enrollment persists the device list while the first request is still active.
     let second = enroll();

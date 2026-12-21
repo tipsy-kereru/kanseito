@@ -509,7 +509,7 @@ impl Panel {
                     .flex_1()
                     .min_w_0()
                     .hud_type(HudType::CodeSm)
-                    .child(status),
+                    .child(mixed(status, HudType::CodeSm)),
             )
     }
 
