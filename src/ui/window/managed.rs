@@ -273,6 +273,8 @@ fn refresh(hub: &Rc<RefCell<Hub>>, s: Status, cx: &mut App) {
                     ))),
                     focus: !alarm,
                     is_resizable: !alarm,
+                    is_minimizable: !alarm,
+                    window_decorations: alarm.then_some(WindowDecorations::Client),
                     // 로컬 경보와 마찬가지로 macOS의 신호등이 경보 띠를 가리지 않게 한다.
                     titlebar: if alarm && cfg!(target_os = "macos") {
                         None
@@ -347,6 +349,8 @@ struct Panel {
     server: bool,
     busy: bool,
     error: String,
+    #[cfg(windows)]
+    links_enabled: bool,
     invitation: Option<Invitation>,
     search: Search,
     confirm_forget: bool,
@@ -391,6 +395,8 @@ impl Panel {
             server: false,
             busy: false,
             error: String::new(),
+            #[cfg(windows)]
+            links_enabled: false,
             invitation: None,
             search: Search::Idle,
             confirm_forget: false,
@@ -686,34 +692,42 @@ impl Panel {
                 )));
             #[cfg(windows)]
             if self.invitation.is_none() && std::env::var_os("KANSEITO_HOME").is_none() {
-                body = body.child(
-                    self.button(
-                        4,
-                        text(
-                            "이 PC에서 초대 링크 열기 허용",
-                            "このPCで招待リンクを有効化",
-                            "允许在此电脑上打开邀请链接",
-                            "Enable invite links on this PC",
-                        ),
+                let label = if self.links_enabled {
+                    text(
+                        "초대 링크를 열 수 있습니다.",
+                        "招待リンクが有効です。",
+                        "已启用邀请链接。",
+                        "Invite links enabled.",
                     )
-                    .on_click(cx.listener(|p, _, _, cx| {
-                        p.error = match crate::ui::deep_link::register() {
-                            Ok(()) => text(
-                                "초대 링크를 열 수 있습니다.",
-                                "招待リンクが有効です。",
-                                "已启用邀请链接。",
-                                "Invite links enabled.",
-                            ),
-                            Err(_) => text(
-                                "링크 등록 실패 · 설치 위치를 확인하세요.",
-                                "リンクの登録に失敗しました。",
-                                "链接注册失败。",
-                                "Could not register invite links. Check the installation.",
-                            ),
-                        }
-                        .into();
-                        cx.notify();
-                    })),
+                } else {
+                    text(
+                        "이 PC에서 초대 링크 열기 허용",
+                        "このPCで招待リンクを有効化",
+                        "允许在此电脑上打开邀请链接",
+                        "Enable invite links on this PC",
+                    )
+                };
+                body = body.child(
+                    self.button(4, label)
+                        .disabled(self.busy || self.links_enabled)
+                        .on_click(cx.listener(|p, _, _, cx| {
+                            match crate::ui::deep_link::register() {
+                                Ok(()) => {
+                                    p.links_enabled = true;
+                                    p.error.clear();
+                                }
+                                Err(_) => {
+                                    p.error = text(
+                                        "링크 등록 실패 · 설치 위치를 확인하세요.",
+                                        "リンクの登録に失敗しました。",
+                                        "链接注册失败。",
+                                        "Could not register invite links. Check the installation.",
+                                    )
+                                    .into();
+                                }
+                            }
+                            cx.notify();
+                        })),
                 );
             }
             if self.invitation.is_some() {
@@ -963,17 +977,22 @@ impl Panel {
             .flex()
             .flex_col()
             .gap_2()
+            .overflow_hidden()
             .child(alert_frame(17., 13., 6., t.ink))
-            .child(mirrored_hazard_band(
-                24.,
-                6.,
-                11.,
-                t.ink,
-                label(slot.ack),
-                "MANAGED ALERT",
-                false,
-                &t,
-            ))
+            // 드래그 영역을 상단 띠로 한정해 본문 스크롤·PIN 입력·확인과 겹치지 않는다.
+            .child(
+                mirrored_hazard_band(
+                    24.,
+                    6.,
+                    11.,
+                    t.ink,
+                    label(slot.ack),
+                    "MANAGED ALERT",
+                    false,
+                    &t,
+                )
+                .window_control_area(WindowControlArea::Drag),
+            )
             .child(
                 div()
                     .hud_type(HudType::Caption)
