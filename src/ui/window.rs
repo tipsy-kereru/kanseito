@@ -4,7 +4,7 @@
 //! #9: 포커스 상실(`!is_window_active`)로는 멈추지 않으며, 숨김(트레이/`!IsWindowVisible`)·최소화(`IsIconic`)일 때만
 //! 저장소 재읽기와 모션·고빈도 틱을 멈추고 다시 보이면 즉시 갱신한다.
 
-mod managed;
+pub(super) mod managed;
 
 use crate::ui::hud::i18n as tr;
 use std::cell::{Cell, RefCell};
@@ -18,9 +18,9 @@ use futures::channel::mpsc::{Receiver, UnboundedReceiver};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, Context, Div, Entity, FocusHandle, IntoElement,
-    KeyBinding, KeyDownEvent, ParentElement, Render, Styled, Subscription, Task, TitlebarOptions,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations,
-    WindowKind, WindowOptions, actions, div, point, px, size,
+    KeyBinding, KeyDownEvent, ParentElement, Render, Role, Styled, Subscription, Task,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
+    WindowDecorations, WindowKind, WindowOptions, actions, div, point, px, size,
 };
 use gpui_component::Root;
 use gpui_component::scroll::ScrollableElement;
@@ -30,6 +30,7 @@ use kanseito::gif::THEME_NAMES;
 use kanseito::local_pin::{self, Alert};
 use kanseito::mode::{Mode, Notice as ModeNotice};
 use kanseito::model::Phase;
+use kanseito::network::{Slot, client::Status};
 use kanseito::scheduler::{FIRED_BODY, Notice, NoticeKind};
 use kanseito::settings::{self, CloseAction, Settings};
 use kanseito::store::{HistoryEntry, Store, Timer, Timers};
@@ -55,7 +56,7 @@ use super::hud::logic::{
 use super::hud::overlays::{BannerView, EdgeGlowView, MiniBarView};
 use super::hud::parts::{
     HudButton, HudDialogFrame, HudIcon, HudIconButton, HudNotice, HudWinCtrlButton, NoticeTone,
-    hazard, seg7, standby_dial,
+    hazard, seg7, standby_dial, window_border,
 };
 use super::hud::pin::{
     DoneFn, MuteFn, PIN_H, PIN_W, PinAlertView, PinItem, PinMode, PinPlan, PinSetupView,
@@ -2505,7 +2506,9 @@ impl Main {
             )
     }
 
-    fn render_list_box(&self, t: &HudTheme) -> impl IntoElement {
+    /// 내 타이머 목록. server/client 모드에서는 이 PC 전용임을 위에 밝히고, client 모드의 서버 배정 칸은 아래에 따로 둔다.
+    fn render_list_box(&self, t: &HudTheme, mode: Mode, managed: Option<Div>) -> impl IntoElement {
+        let scope = personal_scope(mode);
         let rows: Vec<AnyElement> = self
             .timers
             .keys()
@@ -2516,9 +2519,11 @@ impl Main {
                     .map(IntoElement::into_any_element)
             })
             .collect();
-        div()
+        let list = div()
             .id("list-scroll")
-            .h_full()
+            .when_some(scope, |d, s| d.aria_label(s))
+            .flex_1()
+            .min_h_0()
             .w_full()
             .border_2()
             .border_color(t.ink_soft)
@@ -2532,15 +2537,215 @@ impl Main {
                     .flex_col()
                     .children(rows),
             )
-            .overflow_y_scrollbar()
+            .overflow_y_scrollbar();
+        div()
+            .h_full()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(dim::S2))
+            .children(scope.map(|s| {
+                div()
+                    .flex_none()
+                    .w_full()
+                    .text_color(t.ink_soft)
+                    .hud_type(HudType::Caption)
+                    .child(s)
+            }))
+            .child(list)
+            .children(managed)
     }
+
+    /// client 모드 전용: 서버가 이 기기에 배정한 미확인·예정 알림(읽기 전용). 내 타이머와 섞지 않는다.
+    /// 렌더 중 DB를 읽지 않고 `managed::summary`의 캐시만 쓴다(바뀌면 managed가 창을 다시 그린다).
+    fn render_managed(&self, t: &HudTheme, mode: Mode, cx: &App) -> Option<Div> {
+        if mode != Mode::Client {
+            return None;
+        }
+        let status = managed::summary(cx);
+        let status = status.as_deref();
+        let now = Zoned::now();
+        let note = |text: &'static str| {
+            div()
+                .w_full()
+                .py(px(dim::S1))
+                .text_color(t.ink_soft)
+                .hud_type(HudType::Note)
+                .child(text)
+                .into_any_element()
+        };
+        let rows: Vec<AnyElement> = match status {
+            None => vec![note(tr::managed_waiting())],
+            Some(s) if s.pending.is_empty() && s.next.is_empty() => vec![note(tr::managed_empty())],
+            Some(s) => managed_rows(s)
+                .enumerate()
+                .map(|(i, (slot, unacked))| {
+                    let time = tr::local(slot.at, &now);
+                    let tag = unacked.then(tr::managed_unacked);
+                    let aria = match tag {
+                        Some(tag) => format!("{time} {} · {tag}", slot.title),
+                        None => format!("{time} {}", slot.title),
+                    };
+                    div()
+                        .id(("managed-slot", i))
+                        .role(Role::ListItem)
+                        .aria_label(aria)
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_start()
+                        .gap(px(dim::S2))
+                        .py(px(dim::S1))
+                        .border_b_1()
+                        .border_color(t.line_sub)
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(if unacked { t.amber } else { t.ink_soft })
+                                .hud_type(HudType::CodeSm)
+                                .child(time),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_color(t.ink)
+                                        .hud_type(HudType::Ui)
+                                        .child(mixed(slot.title.clone(), HudType::Ui)),
+                                )
+                                .children(tag.map(|tag| {
+                                    div()
+                                        .text_color(t.amber)
+                                        .hud_type(HudType::Caption)
+                                        .child(tag)
+                                })),
+                        )
+                        .into_any_element()
+                })
+                .collect(),
+        };
+        let detail = |text: String, color: gpui::Hsla| {
+            div()
+                .w_full()
+                .min_w_0()
+                .text_color(color)
+                .hud_type(HudType::CodeSm)
+                .child(text)
+        };
+        Some(
+            div()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .max_h(px(240.))
+                .flex()
+                .flex_col()
+                .gap(px(dim::S1))
+                .p(px(dim::S2))
+                .border_2()
+                .border_color(t.ink_soft)
+                .rounded(px(dim::RADIUS))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(dim::S2))
+                        .child(
+                            div()
+                                .bg(t.ink)
+                                .text_color(t.ground)
+                                .px(px(6.))
+                                .hud_type(HudType::Sub)
+                                .child(tr::managed_title()),
+                        )
+                        .children(tr::secondary(|| {
+                            div()
+                                .text_color(t.ink_soft)
+                                .hud_type(HudType::EnMicro)
+                                .child("MANAGED · READ-ONLY")
+                        })),
+                )
+                .children(status.filter(|s| !s.device.is_empty()).map(|s| {
+                    let address = s.source.split("   /").next().unwrap_or_default();
+                    detail(tr::managed_source(address), t.ink_soft)
+                }))
+                .children(
+                    status
+                        .filter(|s| !s.online && s.last.is_some())
+                        .map(|_| detail(tr::managed_offline().into(), t.amber)),
+                )
+                .child(
+                    div()
+                        .id("managed-scroll")
+                        .role(Role::List)
+                        .aria_label(tr::managed_title())
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .pr(px(12.))
+                                .flex()
+                                .flex_col()
+                                .children(rows),
+                        )
+                        .overflow_y_scrollbar(),
+                ),
+        )
+    }
+}
+
+/// 개인 목록 위에 붙일 범위 표기. local 모드에는 구분할 서버 쪽 목록이 없어 붙이지 않는다.
+fn personal_scope(mode: Mode) -> Option<&'static str> {
+    match mode {
+        Mode::Local => None,
+        Mode::Client => Some(tr::personal_client()),
+        Mode::Server => Some(tr::personal_server()),
+    }
+}
+
+/// 서버 배정 칸의 줄 순서: 미확인(true)을 먼저, 그다음 예정(false)을 서버가 준 순서대로.
+fn managed_rows(s: &Status) -> impl Iterator<Item = (&Slot, bool)> {
+    s.pending
+        .iter()
+        .map(|a| (&a.slot, true))
+        .chain(s.next.iter().map(|slot| (slot, false)))
 }
 
 impl Render for Main {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = HudTheme::normal();
+        let mode = cx.global::<Runtime>().active();
+        let managed = self.render_managed(&t, mode, cx);
         let body: AnyElement = if self.timers.is_empty() {
-            self.render_empty(&t, cx).into_any_element()
+            let empty = self.render_empty(&t, cx);
+            match managed {
+                Some(managed) => div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(empty)
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(dim::S4))
+                            .pb(px(dim::S4))
+                            .child(managed),
+                    )
+                    .into_any_element(),
+                None => empty.into_any_element(),
+            }
         } else if self.compact {
             // 축소 창(폭 < 1060): 이력·완료 보드는 목록 자리를 대신 쓰고 "뒤로"로 복귀(UC-12b, UC-13).
             match self.view_mode {
@@ -2579,7 +2784,7 @@ impl Render for Main {
                     .min_h_0()
                     .w_full()
                     .p(px(dim::S4))
-                    .child(self.render_list_box(&t))
+                    .child(self.render_list_box(&t, mode, managed))
                     .into_any_element(),
             }
         } else {
@@ -2618,7 +2823,7 @@ impl Render for Main {
                         .w(px(388.))
                         .flex_none()
                         .h_full()
-                        .child(self.render_list_box(&t)),
+                        .child(self.render_list_box(&t, mode, managed)),
                 )
                 .child(div().flex_1().min_w(px(624.)).h_full().child(right))
                 .into_any_element()
@@ -2634,7 +2839,7 @@ impl Render for Main {
 
         let has_modal = !self.modals.is_empty();
         let win_border = if self.header_hot { t.danger } else { t.ink };
-        div()
+        let root = div()
             .id("main-root")
             .relative()
             .track_focus(&self.root_focus)
@@ -2648,8 +2853,6 @@ impl Render for Main {
             .flex()
             .flex_col()
             .bg(t.ground)
-            .border_1()
-            .border_color(win_border)
             .text_color(t.ink)
             .hud_type(HudType::Body)
             .capture_key_down(cx.listener(Self::capture_key_down))
@@ -2663,7 +2866,9 @@ impl Render for Main {
             .children(self.render_runtime_bands(&t, cx))
             .child(body)
             .children(modals)
-            .children(notice_stack)
+            .children(notice_stack);
+        // macOS의 OS 둥근 모서리가 사각 외곽선을 자르지 않게(Windows는 기존 사각 1px 그대로).
+        window_border(root, 1.0, win_border, 0.0)
     }
 }
 
@@ -3686,7 +3891,9 @@ pub fn run(
     hidden: bool,
     rt: Runtime,
 ) {
-    gpui_platform::application().run(move |cx: &mut App| {
+    let app = gpui_platform::application();
+    super::deep_link::listen(&app);
+    app.run(move |cx: &mut App| {
         let (server_on, client_on) = rt.active().runs();
         cx.set_global(rt);
         gpui_component::init(cx);
@@ -3863,6 +4070,7 @@ pub fn run(
             client_on,
             cx,
         );
+        super::deep_link::init(cx);
         // 로컬 PIN: 1초마다 장부의 미확인 회차를 읽어 확인창을 맞춘다(시작 시 미확인 복원 포함).
         let pin_ctx = ctx.clone();
         let pin_alerts = alerts.clone();
@@ -4075,4 +4283,56 @@ pub fn run(
         })
         .detach();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kanseito::network::{Ack, client::Alert as NetAlert};
+
+    fn slot(id: &str) -> Slot {
+        Slot {
+            id: id.into(),
+            assignment_id: format!("a-{id}"),
+            device_id: "d".into(),
+            version: 1,
+            original: Timestamp::UNIX_EPOCH,
+            at: Timestamp::UNIX_EPOCH,
+            title: id.into(),
+            message: String::new(),
+            ack: Ack::Normal,
+            immediate: false,
+            reminded: false,
+        }
+    }
+
+    #[test]
+    fn managed_rows_put_unconfirmed_first_and_keep_server_order() {
+        let s = Status {
+            pending: vec![NetAlert {
+                slot: slot("p"),
+                shown: true,
+                muted: true,
+                failed: false,
+            }],
+            next: vec![slot("n2"), slot("n1")],
+            ..Default::default()
+        };
+        let got: Vec<_> = managed_rows(&s).map(|(x, u)| (x.id.as_str(), u)).collect();
+        assert_eq!(got, [("p", true), ("n2", false), ("n1", false)]);
+        assert_eq!(managed_rows(&Status::default()).count(), 0);
+    }
+
+    #[test]
+    fn personal_scope_labels_only_networked_modes_in_every_language() {
+        for (language, _, _) in tr::LANGUAGES {
+            tr::activate(language);
+            assert_eq!(personal_scope(Mode::Local), None);
+            let client = personal_scope(Mode::Client).unwrap();
+            let server = personal_scope(Mode::Server).unwrap();
+            assert_ne!(client, server);
+            assert_ne!(client, tr::managed_title());
+        }
+        tr::activate(tr::UiLang::Ko);
+    }
 }

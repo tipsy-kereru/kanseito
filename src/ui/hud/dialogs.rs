@@ -34,8 +34,8 @@ use super::logic::{
 };
 use super::parts::{
     HudButton, HudDay, HudDialogFrame, HudField, HudIcon, HudIconButton, HudOption, HudPresetChip,
-    HudTab, HudToggle, NoticeTone, chamfer_double_frame, hazard, hud_icon, mirrored_hazard_band,
-    seg7,
+    HudTab, HudToggle, NoticeTone, alert_frame, hazard, hud_icon, mirrored_hazard_band, seg7,
+    window_border,
 };
 use super::picker::{DURATION_PRESETS, PickerSession};
 use super::theme::{HudTheme, dim, opacity};
@@ -4202,7 +4202,7 @@ impl Render for ApprovalPopupView {
                     .children(buttons),
             );
 
-        div()
+        let root = div()
             .id("popup-approve-root")
             .accessibility_id("popup-approve-root")
             .role(Role::AlertDialog)
@@ -4212,9 +4212,6 @@ impl Render for ApprovalPopupView {
             .overflow_hidden()
             .bg(t.ground)
             .text_color(t.ink)
-            .border_2()
-            .border_color(t.ink)
-            .rounded(px(dim::RADIUS))
             .track_focus(&self.root_focus)
             .on_key_down(cx.listener(Self::on_key_down))
             // 빈 배경·헤더 드래그 이동(모든 버튼·스크롤 영역은 .occlude() 보호)
@@ -4233,7 +4230,8 @@ impl Render for ApprovalPopupView {
                     .child(head)
                     .child(body_wrap)
                     .child(footer),
-            )
+            );
+        window_border(root, 2.0, t.ink, dim::RADIUS)
     }
 }
 
@@ -4550,13 +4548,7 @@ impl Render for PopupView {
                     .inset_0()
                     .window_control_area(WindowControlArea::Drag),
             )
-            // 외곽 2px(14px 모따기) + 내곽 1px(3px 안쪽 9px 모따기) 이중 테두리
-            .child(
-                chamfer_double_frame(14.0, 9.0, 5.5, frame_col)
-                    .absolute()
-                    .inset_0()
-                    .size_full(),
-            )
+            .child(alert_frame(14.0, 9.0, 5.5, frame_col))
             .child(
                 div()
                     .relative()

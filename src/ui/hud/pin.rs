@@ -19,7 +19,7 @@ use kanseito::local_pin::{self, Alert, Draft, Key, MAX_SLOTS, OwnerProof, PinErr
 use kanseito::store::{Store, Timer};
 
 use super::fonts::{HudText, HudType, mixed};
-use super::parts::{HudButton, HudField, chamfer_double_frame, mirrored_hazard_band};
+use super::parts::{HudButton, HudField, alert_frame, mirrored_hazard_band};
 use super::theme::{HudTheme, dim};
 
 /// 확인창 크기(경보창 356×396의 비율·모따기 유지, PIN 입력과 하단 동작 고정 공간).
@@ -1226,12 +1226,7 @@ impl Render for PinAlertView {
                     .inset_0()
                     .window_control_area(WindowControlArea::Drag),
             )
-            .child(
-                chamfer_double_frame(14.0, 9.0, 5.5, frame)
-                    .absolute()
-                    .inset_0()
-                    .size_full(),
-            )
+            .child(alert_frame(14.0, 9.0, 5.5, frame))
             .child(body)
     }
 }

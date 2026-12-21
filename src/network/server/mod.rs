@@ -151,6 +151,14 @@ impl Server {
         )?;
         put(&*self.db.lock().db()?, "config", "bind", &addr)?;
         let server = Arc::downgrade(self);
+        let current = next.binding_check();
+        next.set_linker(Arc::new(move |dev, info, approve| {
+            let server = server.upgrade().ok_or("SERVER_UNAVAILABLE")?;
+            let host = server.host.lock().db()?;
+            require(host.as_ref().is_some_and(&current), "NOT_LISTENING")?;
+            server.enroll_linked(dev, info, approve)
+        }));
+        let server = Arc::downgrade(self);
         next.watch_presence(move || {
             if let Some(server) = server.upgrade() {
                 let db = server.db.lock().db()?;
@@ -158,8 +166,35 @@ impl Server {
             }
             Ok(())
         });
-        *host = Some(next);
+        let previous = host.replace(next);
+        drop(host);
+        drop(previous);
         Ok(())
+    }
+    /// A link ticket admits exactly its first enrollment: create the device row, let the host
+    /// issue the certificate and audit it in one transaction (lock order: DB, then device book).
+    fn enroll_linked(
+        &self,
+        id: &str,
+        info: &Value,
+        approve: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let dev = new_device(id, &info["name"], &info["tz"], &info["modes"])?;
+        let mut db = self.db.lock().db()?;
+        let tx = db.transaction().db()?;
+        require(
+            get::<Device>(&tx, "device", id)?.is_none(),
+            "DUPLICATE_DEVICE",
+        )?;
+        put(&tx, "device", id, &dev)?;
+        let req = Request {
+            op: "link.enroll".into(),
+            id: info["link"].as_str().ok_or(INVALID)?.into(),
+            ..Default::default()
+        };
+        audit(&tx, "operator", &req, id, Timestamp::now(), "ok")?;
+        approve()?;
+        tx.commit().db()
     }
     // Register and signal under the DB lock so a commit cannot slip between version check and sleep.
     fn signal(&self, id: &str) -> Result<()> {
@@ -325,33 +360,11 @@ impl Server {
                             .into_iter()
                             .find(|p| p["id"] == key)
                             .ok_or(NOT_PENDING)?;
-                        let modes: Vec<Ack> = parse(p["modes"].clone())?;
-                        let name = p["name"].as_str().ok_or(INVALID)?;
-                        let tz = p["tz"].as_str().ok_or(INVALID)?;
-                        require(
-                            valid(name)
-                                && identifier(key)
-                                && !modes.is_empty()
-                                && !modes.contains(&Ack::LocalPin)
-                                && jiff::tz::TimeZone::get(tz).is_ok(),
-                            INVALID,
-                        )?;
                         put(
                             &tx,
                             "device",
                             key,
-                            &Device {
-                                id: key.into(),
-                                name: name.into(),
-                                tz: tz.into(),
-                                modes,
-                                version: 1,
-                                applied: 0,
-                                last_seen: None,
-                                suspended: false,
-                                skew: 0,
-                                cached_until: None,
-                            },
+                            &new_device(key, &p["name"], &p["tz"], &p["modes"])?,
                         )?;
                         host.approve(key, true)?;
                     }
@@ -366,6 +379,28 @@ impl Server {
                 audit(&tx, "operator", &parse(body.clone())?, key, now, "ok")?;
                 tx.commit().db()?;
                 self.signal(key)?;
+            }
+            "link.create" | "link.delete" => {
+                let mut req: Request = parse(body)?;
+                let host = self.host.lock().db()?;
+                let host = host.as_ref().ok_or("NOT_LISTENING")?;
+                let db = self.db.lock().db()?;
+                let out = if req.op == "link.create" {
+                    require(req.id.is_empty(), INVALID)?;
+                    let (id, invite, expires) = host.link()?;
+                    req.id = id;
+                    if let Err(e) = audit(&db, "operator", &req, "", now, "ok") {
+                        host.cancel_link(&req.id)?;
+                        return Err(e);
+                    }
+                    json!({"id":req.id,"invite":invite,"expires":expires})
+                } else {
+                    require(identifier(&req.id), INVALID)?;
+                    host.cancel_link(&req.id)?;
+                    audit(&db, "operator", &req, "", now, "ok")?;
+                    json!({"ok":true})
+                };
+                return Ok(out);
             }
             "profile.issue" | "profile.revoke" => {
                 let mut touched = Vec::new();
@@ -406,18 +441,31 @@ impl Server {
                     Some(host) => host.pending()?,
                     None => vec![],
                 });
-                if let Some(host) = guard.as_ref() {
-                    view["mdns"] = json!(host.advertising());
-                    let expired = host.expired_devices()?;
-                    if let Some(devices) = view["devices"].as_array_mut() {
-                        for dev in devices {
-                            if dev["id"].as_str().is_some_and(|id| expired.contains(id)) {
-                                dev["certificateExpired"] = json!(true);
-                            }
+                view["invites"] = json!(match guard.as_ref() {
+                    Some(host) => host.links()?,
+                    None => vec![],
+                });
+                let links = match guard.as_ref() {
+                    Some(host) => host.link_ids()?,
+                    None => HashMap::new(),
+                };
+                let expired = match guard.as_ref() {
+                    Some(host) => host.expired_devices()?,
+                    None => Default::default(),
+                };
+                if let Some(devices) = view["devices"].as_array_mut() {
+                    for dev in devices {
+                        let id = dev["id"].as_str().unwrap_or_default().to_owned();
+                        // Devices paired by a manual invite are identified by their device ID.
+                        dev["linkId"] = json!(links.get(&id).unwrap_or(&id));
+                        if expired.contains(&id) {
+                            dev["certificateExpired"] = json!(true);
                         }
                     }
-                } else {
-                    view["bind"] = json!("");
+                }
+                match guard.as_ref() {
+                    Some(host) => view["mdns"] = json!(host.advertising()),
+                    None => view["bind"] = json!(""),
                 }
                 return Ok(view);
             }
@@ -463,6 +511,31 @@ impl Server {
             }
         }
     }
+}
+fn new_device(id: &str, name: &Value, tz: &Value, modes: &Value) -> Result<Device> {
+    let modes: Vec<Ack> = parse(modes.clone())?;
+    let name = name.as_str().ok_or(INVALID)?;
+    let tz = tz.as_str().ok_or(INVALID)?;
+    require(
+        valid(name)
+            && identifier(id)
+            && !modes.is_empty()
+            && !modes.contains(&Ack::LocalPin)
+            && jiff::tz::TimeZone::get(tz).is_ok(),
+        INVALID,
+    )?;
+    Ok(Device {
+        id: id.into(),
+        name: name.into(),
+        tz: tz.into(),
+        modes,
+        version: 1,
+        applied: 0,
+        last_seen: None,
+        suspended: false,
+        skew: 0,
+        cached_until: None,
+    })
 }
 fn audit(
     db: &Connection,

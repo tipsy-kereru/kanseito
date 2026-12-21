@@ -461,8 +461,15 @@ impl Client {
             _ => "OFFLINE",
         };
         if state.error.as_deref() != Some(code) {
+            let tx = db.unchecked_transaction().db()?;
             state.error = Some(code.into());
-            put(&db, "config", "sync", &state)?;
+            put(&tx, "config", "sync", &state)?;
+            // Only a server-confirmed revocation stops cached future alerts; shown or
+            // undelivered obligations stay until explicit forget.
+            if code == "REVOKED" {
+                tx.execute("DELETE FROM future", []).db()?;
+            }
+            tx.commit().db()?;
         }
         Ok(!blocked)
     }

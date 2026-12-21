@@ -169,6 +169,7 @@ fn decode_invite(s: &str) -> Result<Invite, String> {
 
 pub fn server_identity(invite: &str) -> Result<String, String> {
     let target = decode_invite(invite)?;
+    pin32(&target.s)?;
     let pin = pin32(&target.p)?;
     let hex = pin
         .iter()

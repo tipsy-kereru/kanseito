@@ -179,22 +179,23 @@ catalog! {
     mdns_on: ["LAN 검색 켜짐", "LAN 検索 オン", "局域网发现已开启", "LAN discovery ON"];
     mdns_hint: ["이번 실행에만 사설 IPv4 주소와 포트를 알립니다.", "今回のみプライベート IPv4 とポートを公開します。", "仅本次运行公布私有 IPv4 地址和端口。", "Share private IPv4 and port for this session only."];
     mdns_requires_lan: ["사설 LAN IPv4 주소로 수신해야 합니다.", "プライベート LAN の IPv4 で待ち受けてください。", "请先监听局域网私有 IPv4 地址。", "Bind a private LAN IPv4 address first."];
-    one_time_invite: ["일회용 초대", "ワンタイム招待", "一次性邀请", "One-time invite"];
-    invite_hint: ["5분 동안 한 번만 쓸 수 있습니다. 신뢰할 수 있는 별도 경로로 전달한 뒤 아래 요청 식별값을 양쪽에서 대조하세요.", "5分間に1回のみ使えます。信頼できる別経路で伝えた後、要求識別値を双方で照合してください。", "5 分钟内仅可使用一次。通过可信的其他途径传递后，请在双方核对请求标识。", "Valid once for 5 minutes. Send it over a trusted channel, then compare the request ID on both sides."];
-    new_invite: ["초대 만들기", "招待を作成", "创建邀请", "Create invite"];
-    invite_code: ["초대 정보", "招待情報", "邀请信息", "Invite"];
-    invite_not_pin: ["알림 PIN이 아닙니다.", "通知PINではありません。", "这不是提醒 PIN。", "This is not an alert PIN."];
-    invite_none: ["활성 초대 없음", "有効な招待なし", "无有效邀请", "No active invite"];
-    invite_expired: ["초대가 만료됐습니다. 필요하면 새로 만드세요.", "招待の期限が切れました。必要なら新しく作成してください。", "邀请已过期。如需要请重新创建。", "Invite expired. Create a new one if needed."];
-    copy: ["복사", "コピー", "复制", "Copy"];
-    copied: ["초대 정보를 복사했습니다.", "招待情報をコピーしました。", "已复制邀请信息。", "Invite copied."];
+    one_time_invite: ["기기 초대", "端末を招待", "邀请设备", "Invite device"];
+    invite_hint: ["링크당 기기 1대 · 5분 이내에 처음 동의한 기기가 바로 연결됩니다. 받는 사람에게만 공유하세요.", "1リンクにつき1台。5分以内に最初に同意した端末が接続されます。相手にだけ共有してください。", "每个链接限一台设备。5 分钟内首台同意的设备会自动连接。请仅分享给接收人。", "One device per link. The first to accept within 5 minutes connects automatically. Share privately."];
+    new_invite: ["새 초대 링크", "リンクを作成", "新建邀请链接", "New invite link"];
+    waiting: ["초대 대기", "招待中", "等待接受", "Unclaimed"];
+    invite_none: ["링크가 없습니다. 왼쪽에서 새 초대 링크를 만드세요.", "左側で招待リンクを作成してください。", "请在左侧新建邀请链接。", "Create an invite link on the left to get started."];
+    cancel_link: ["초대를 취소할까요?", "招待を取り消しますか？", "撤销邀请？", "Cancel invitation?"];
+    link_deleted: ["초대 링크를 삭제했습니다.", "招待リンクを削除しました。", "邀请链接已删除。", "Invite link deleted."];
+    copy: ["링크 복사", "リンクをコピー", "复制链接", "Copy link"];
+    copied: ["링크를 복사했습니다. 신뢰하는 기기로 보내세요.", "リンクをコピーしました。信頼できる端末に送ってください。", "已复制链接，请发送给受信任的设备。", "Link copied. Send it to the intended device."];
     scope_label: ["등록 대상", "登録対象", "登记范围", "Scope"];
     scope_value: ["알림 전용", "通知専用", "仅通知", "Alerts only"];
     private_label: ["개인 일정 · 명령 조회", "個人予定 · コマンド参照", "个人日程 · 命令查看", "Personal timers · commands"];
     not_allowed: ["허용 안 함", "許可しない", "不允许", "Not allowed"];
-    requests: ["등록 요청", "登録要求", "登记请求", "Requests"];
+    requests: ["초대 링크 관리", "招待リンク管理", "邀请链接管理", "Invite links"];
     compare_both: ["양쪽에서 같은 요청인지 확인하세요. 일치하지 않으면 거절하세요.", "双方で同じ要求か確認してください。一致しなければ拒否してください。", "请在双方确认是同一请求。不一致请拒绝。", "Confirm both sides show the same request. Decline if they differ."];
-    no_requests: ["대기 중인 등록 요청이 없습니다. 수신 기기의 설정 → 서버 연결에서 초대를 입력하세요.", "待機中の登録要求はありません。受信機器の 設定 → サーバー接続 で招待を入力してください。", "暂无等待中的登记请求。请在接收设备的 设置 → 服务器连接 中输入邀请。", "No pending requests. Enter the invite on the device under Settings → Server link."];
+    remove_link: ["링크 삭제", "リンクを削除", "删除链接", "Delete link"];
+    links_hint: ["사용한 링크를 삭제하면 해당 기기의 연결도 해지됩니다.", "使用済みリンクを削除すると端末の接続も解除されます。", "删除已用链接会同时断开对应设备。", "Deleting a used link disconnects its device."];
     request_of(name): ["{name}의 등록 요청", "{name} の登録要求", "{name} 的登记请求", "Request from {name}"];
     request_id: ["요청 식별값", "要求識別値", "请求标识", "Request ID"];
     responding: ["응답 중", "応答あり", "正在响应", "Responding"];
@@ -518,7 +519,14 @@ pub fn op_name(op: &str) -> String {
             "修改监听地址",
             "Bind changed",
         ],
-        "invite" => ["초대 생성", "招待作成", "创建邀请", "Invite created"],
+        "invite" | "link.create" => ["초대 생성", "招待作成", "创建邀请", "Invite created"],
+        "link.delete" => ["초대 취소", "招待取消", "取消邀请", "Invite cancelled"],
+        "link.enroll" => [
+            "링크로 연결",
+            "リンクで接続",
+            "通过链接连接",
+            "Paired via link",
+        ],
         "profile.issue" => [
             "프로필 발급",
             "プロファイル発行",
@@ -597,6 +605,18 @@ pub fn right(r: &str) -> String {
 pub fn error_text(code: &str) -> String {
     let v = match code {
         "MDNS_LAN_REQUIRED" => return mdns_requires_lan(),
+        "LINK_NOT_FOUND" => [
+            "이미 사용했거나 만료된 링크입니다. 목록에서 기기를 확인하세요.",
+            "使用済みまたは期限切れです。端末一覧を確認してください。",
+            "链接已使用或过期，请检查设备列表。",
+            "Link already used or expired. Check the device list.",
+        ],
+        "TOO_MANY_INVITES" => [
+            "사용하지 않은 초대를 먼저 삭제하세요.",
+            "未使用の招待を先に削除してください。",
+            "请先删除未使用的邀请。",
+            "Delete an unused invitation first.",
+        ],
         "MDNS_FAILED" => [
             "LAN 검색을 켤 수 없습니다. 초대는 그대로 사용할 수 있습니다.",
             "LAN 検索を開始できません。招待は引き続き使えます。",

@@ -575,6 +575,14 @@ catalog! {
     server_console: ["서버 관제", "サーバー管制", "服务器监控", "Server console"];
     #[cfg(any(windows, target_os = "macos", test))]
     tray_console: ["서버 관제…", "サーバー管制…", "服务器监控…", "Server console…"];
+    personal_client: ["내 타이머 · 이 PC 전용 · 서버와 공유 안 함", "自分の計時器 · このPC専用 · サーバーと共有しない", "我的计时器 · 仅本机 · 不与服务器共享", "My timers · this PC only · not shared with the server"];
+    personal_server: ["내 타이머 · 이 PC 전용 · 기기 배정과 별개(서버 관제에서 관리)", "自分の計時器 · このPC専用 · 機器への割り当てとは別（サーバー管制で管理）", "我的计时器 · 仅本机 · 与设备分配无关（在服务器监控中管理）", "My timers · this PC only · separate from device assignments (managed in Server console)"];
+    managed_title: ["서버 배정 · 읽기 전용", "サーバー割り当て · 読み取り専用", "服务器分配 · 只读", "Server assignments · read-only"];
+    managed_source(source): ["출처: {source}", "送信元：{source}", "来源：{source}", "Source: {source}"];
+    managed_waiting: ["아직 서버와 동기화하지 않음", "まだサーバーと同期していません", "尚未与服务器同步", "Not synced with the server yet"];
+    managed_empty: ["예정된 서버 배정 없음", "予定されたサーバー割り当てなし", "暂无服务器分配", "No upcoming server assignments"];
+    managed_unacked: ["미확인", "未確認", "待确认", "Unconfirmed"];
+    managed_offline: ["서버 연결 끊김 · 마지막 동기화 기준", "サーバー未接続 · 最終同期時点の内容", "服务器未连接 · 显示上次同步内容", "Server offline · showing last sync"];
 }
 
 pub fn mode_name(m: Mode) -> &'static str {

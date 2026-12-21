@@ -1109,3 +1109,171 @@ fn cache_limits_and_dst_follow_local_calendar() {
         );
     }
 }
+
+fn transport(uri: &Value) -> String {
+    let body = uri.as_str().unwrap().strip_prefix("kanseito://invite/");
+    format!("KANSEITO1.{}", body.unwrap())
+}
+
+#[test]
+fn operator_links_admit_one_device_each_without_prompts_and_revoke_blocks_it() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("server");
+    let s = Server::open(&home).unwrap();
+    let create = json!({"op":"link.create"});
+    assert_eq!(s.operator(create.clone()).unwrap_err(), "NOT_LISTENING");
+    s.operator(json!({"op":"bind","name":"127.0.0.1:0"}))
+        .unwrap();
+    assert!(s.command(Some("dinner"), create.clone(), now()).is_err());
+    assert_eq!(
+        s.operator(json!({"op":"link.create","id":"chosen"}))
+            .unwrap_err(),
+        INVALID
+    );
+    let made = s.operator(create.clone()).unwrap();
+    let link = made["id"].as_str().unwrap().to_owned();
+    assert!(identifier(&link));
+    assert!(made["expires"].as_i64().unwrap() > Timestamp::now().as_second());
+    let invite = transport(&made["invite"]);
+    let secret = {
+        use base64::Engine;
+        let body = &invite["KANSEITO1.".len()..];
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body);
+        let v: Value = serde_json::from_slice(&raw.unwrap()).unwrap();
+        v["s"].as_str().unwrap().to_owned()
+    };
+    let view = s.operator(json!({"op":"console"})).unwrap();
+    assert_eq!(
+        view["invites"],
+        json!([{"id": link, "expires": made["expires"]}])
+    );
+    assert!(!view.to_string().contains(&secret));
+
+    let peer_home = dir.path().join("peer");
+    let id =
+        link::Peer::enroll(&peer_home, &invite, "A", &["normal".into()], "Asia/Seoul").unwrap();
+    // Approved by the link itself: no pending prompt, the first poll returns the certificate.
+    let peer = link::Peer::load(&peer_home).unwrap();
+    assert!(peer.call("sync", json!({"after":0})).is_ok());
+    let replay = link::Peer::enroll(
+        &dir.path().join("x"),
+        &invite,
+        "B",
+        &["normal".into()],
+        "UTC",
+    );
+    assert_eq!(replay.err().unwrap(), "INVITE_INVALID");
+    assert_eq!(
+        s.operator(json!({"op":"link.delete","id":link}))
+            .unwrap_err(),
+        "LINK_NOT_FOUND"
+    );
+    s.operator(json!({"op":"device.rename","device":id,"name":"renamed"}))
+        .unwrap();
+    let view = s.operator(json!({"op":"console"})).unwrap();
+    assert_eq!(view["pending"], json!([]));
+    assert_eq!(view["invites"], json!([]));
+    assert_eq!(view["devices"][0]["id"], id.as_str());
+    assert_eq!(view["devices"][0]["linkId"], link.as_str());
+    assert_eq!(
+        console_ops(&s),
+        [
+            "device.rename",
+            "device.connect",
+            "link.enroll",
+            "link.create"
+        ]
+    );
+
+    // An unused link can be cancelled once; afterwards it neither enrolls nor cancels.
+    let unused = s.operator(create.clone()).unwrap();
+    let delete = json!({"op":"link.delete","id":unused["id"]});
+    s.operator(delete.clone()).unwrap();
+    assert_eq!(s.operator(delete).unwrap_err(), "LINK_NOT_FOUND");
+    assert_eq!(
+        s.operator(json!({"op":"console"})).unwrap()["invites"],
+        json!([])
+    );
+    let cancelled = transport(&unused["invite"]);
+    let late = link::Peer::enroll(
+        &dir.path().join("y"),
+        &cancelled,
+        "C",
+        &["normal".into()],
+        "UTC",
+    );
+    assert_eq!(late.err().unwrap(), "INVITE_INVALID");
+
+    // A manual invite still waits for the operator and is labelled by its device ID.
+    let manual_home = dir.path().join("manual");
+    let manual = s.operator(json!({"op":"invite"})).unwrap();
+    let manual_id = link::Peer::enroll(
+        &manual_home,
+        manual["invite"].as_str().unwrap(),
+        "M",
+        &["normal".into()],
+        "UTC",
+    )
+    .unwrap();
+    assert_eq!(link::Peer::load(&manual_home).err().unwrap(), "PENDING");
+    s.operator(json!({"op":"approve","id":manual_id})).unwrap();
+
+    let stored: Vec<String> = {
+        let db = s.db.lock().unwrap();
+        let mut q = db.prepare("SELECT v FROM audit").unwrap();
+        q.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let disk = std::fs::read(home.join("link").join("devices.json")).unwrap();
+    for text in stored.iter().chain([&String::from_utf8(disk).unwrap()]) {
+        assert!(!text.contains(&secret) && !text.contains("kanseito://"));
+    }
+
+    // The link ID survives a restart; legacy devices fall back to their device ID.
+    drop(peer);
+    drop(s);
+    let s = Server::open(&home).unwrap();
+    s.operator(json!({"op":"bind","name":"127.0.0.1:0"}))
+        .unwrap();
+    let view = s.operator(json!({"op":"console"})).unwrap();
+    let label = |dev: &str| {
+        view["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == dev)
+            .unwrap()["linkId"]
+            .clone()
+    };
+    assert_eq!(label(&id), link.as_str());
+    assert_eq!(label(&manual_id), manual_id.as_str());
+
+    // Revoking a linked device closes it with an authenticated REVOKED.
+    let next = s.operator(create).unwrap();
+    let next_home = dir.path().join("next");
+    let next_id = link::Peer::enroll(
+        &next_home,
+        &transport(&next["invite"]),
+        "N",
+        &["normal".into()],
+        "UTC",
+    )
+    .unwrap();
+    let peer = link::Peer::load(&next_home).unwrap();
+    assert!(peer.call("sync", json!({"after":0})).is_ok());
+    s.operator(json!({"op":"revoke","id":next_id})).unwrap();
+    assert_eq!(
+        peer.call("sync", json!({"after":0})).unwrap_err(),
+        "REVOKED"
+    );
+    let view = s.operator(json!({"op":"console"})).unwrap();
+    assert!(
+        view["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["id"] != next_id.as_str())
+    );
+}

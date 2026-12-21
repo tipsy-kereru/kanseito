@@ -1508,13 +1508,27 @@ fn paint_poly_stroke(
     }
 }
 
-/// N13 경보창 모따기 이중 테두리(`outer` 2px `14px` 모따기 + `inner` 1px `3px` 안쪽 `9px` 모따기).
-pub fn chamfer_double_frame(
-    outer_cut: f32,
-    inner_cut: f32,
-    inner_inset: f32,
-    color: Hsla,
-) -> Canvas<()> {
+// macOS의 창 마스크는 네 귀를 모두 자른다. 안쪽 선도 같은 중심을 사용한다.
+const MAC_WINDOW_RADIUS: f32 = 16.0;
+
+pub fn alert_frame(outer_cut: f32, inner_cut: f32, inner_inset: f32, color: Hsla) -> AnyElement {
+    if cfg!(target_os = "macos") {
+        return div()
+            .absolute()
+            .inset_0()
+            .border_2()
+            .border_color(color)
+            .rounded(px(MAC_WINDOW_RADIUS))
+            .p(px(inner_inset - 2.0))
+            .child(
+                div()
+                    .size_full()
+                    .border_1()
+                    .border_color(color)
+                    .rounded(px(MAC_WINDOW_RADIUS - inner_inset)),
+            )
+            .into_any_element();
+    }
     canvas(
         |_, _, _| (),
         move |b, _, window, _| {
@@ -1525,6 +1539,40 @@ pub fn chamfer_double_frame(
             paint_poly_stroke(window, b.origin, &inner, 1.0, color);
         },
     )
+    .absolute()
+    .inset_0()
+    .size_full()
+    .into_any_element()
+}
+
+/// 창 루트 외곽선. 모든 자식 뒤(체인 끝)에 적용한다. 루트는 `.relative()`여야 한다.
+/// Windows: 기존처럼 루트 자체의 사각(`radius`) 테두리. macOS: 루트 배경은 사각으로 두어(OS가 둥글게 자름)
+/// 모서리에 검은 틈이 생기지 않게 하고, 둥근 외곽선을 맨 위에 겹친다(마우스 이벤트 없음).
+pub fn window_border<E: Styled + ParentElement>(
+    root: E,
+    width: f32,
+    color: Hsla,
+    radius: f32,
+) -> E {
+    if cfg!(target_os = "macos") {
+        let ring = div()
+            .absolute()
+            .inset_0()
+            .rounded(px(MAC_WINDOW_RADIUS))
+            .border_color(color);
+        root.child(if width > 1.0 {
+            ring.border_2()
+        } else {
+            ring.border_1()
+        })
+    } else {
+        let root = root.border_color(color).rounded(px(radius));
+        if width > 1.0 {
+            root.border_2()
+        } else {
+            root.border_1()
+        }
+    }
 }
 
 /// N13 놓침 트리아지 카드 단일 모따기 테두리(`12px` 좌상단 45° 모따기, `2px` 선).

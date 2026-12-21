@@ -26,7 +26,6 @@ pub const W: f32 = 1100.0;
 pub const H: f32 = 720.0;
 const REFRESH: Duration = Duration::from_secs(1);
 const PIN_TTL: Duration = Duration::from_secs(10);
-const INVITE_TTL: Duration = Duration::from_secs(300);
 const PREVIEW_DELAY: Duration = Duration::from_millis(400);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +49,7 @@ enum Modal {
     Reissue(Occurrence),
     Rename(Device),
     Revoke(Device),
+    CancelLink(String),
     Delete(Schedule),
     Approve(Pending),
     Decline(Pending),
@@ -84,11 +84,6 @@ type ModalSpec = (
 struct Pin {
     occ: String,
     pin: String,
-    until: Instant,
-}
-
-struct Invite {
-    text: String,
     until: Instant,
 }
 
@@ -140,8 +135,8 @@ pub struct ConsoleView {
     sel_occ: Option<String>,
     notice: Option<Notice>,
     pin: Option<Pin>,
-    invite: Option<Invite>,
-    invite_expired: bool,
+    // Only the issuing window can re-share a link; snapshots contain public IDs.
+    links: HashMap<String, String>,
     // 예약 작성
     edit: Option<Schedule>,
     targets: Vec<String>,
@@ -435,8 +430,7 @@ impl ConsoleView {
             sel_occ: None,
             notice: None,
             pin: None,
-            invite: None,
-            invite_expired: false,
+            links: HashMap::new(),
             edit: None,
             targets: Vec::new(),
             kind: Kind::Alarm,
@@ -486,6 +480,8 @@ impl ConsoleView {
         self.applied_seq = seq;
         match r.map(serde_json::from_value::<Snapshot>) {
             Ok(Ok(s)) => {
+                self.links
+                    .retain(|id, _| s.invites.iter().any(|i| &i.id == id));
                 self.snap = s;
                 self.loaded = true;
                 self.conn_err = None;
@@ -515,10 +511,6 @@ impl ConsoleView {
         let now = Instant::now();
         if self.pin.as_ref().is_some_and(|p| p.until <= now) {
             self.pin = None;
-        }
-        if self.invite.as_ref().is_some_and(|i| i.until <= now) {
-            self.invite = None;
-            self.invite_expired = true;
         }
     }
 
@@ -727,6 +719,15 @@ impl ConsoleView {
                     }
                 }
             }
+            Modal::CancelLink(id) => self.send(
+                d::by_id("link.delete", &id),
+                move |v, _, _, _| {
+                    v.links.remove(&id);
+                    v.done(tr::link_deleted());
+                },
+                window,
+                cx,
+            ),
             Modal::Revoke(dv) => self.send(
                 d::by_id("revoke", &dv.id),
                 |v, _, _, _| v.done(tr::revoked()),
@@ -2705,86 +2706,25 @@ impl ConsoleView {
         let invite_btn = self.button(
             "invite-new",
             tr::new_invite(),
-            (None, Btn::Go, true),
+            (None, Btn::Go, listening_bind(&self.snap.bind).is_some()),
             window,
             cx,
             |v, w, cx| {
                 v.send(
-                    d::op("invite"),
-                    |v, data, _, _| match d::invite_of(&data) {
-                        Some(text) => {
-                            v.invite = Some(Invite {
-                                text,
-                                until: Instant::now() + INVITE_TTL,
-                            });
-                            v.invite_expired = false;
+                    d::op("link.create"),
+                    |v, data, _, _| match serde_json::from_value::<d::CreatedLink>(data) {
+                        Ok(link) => {
+                            // An older poll must not erase the newly issued URL.
+                            v.applied_seq = v.fetch_seq + 1;
+                            v.links.insert(link.id, link.invite);
                         }
-                        None => v.fail(tr::bad_response()),
+                        Err(_) => v.fail(tr::bad_response()),
                     },
                     w,
                     cx,
                 )
             },
         );
-        let invite = self.invite.as_ref().map(|i| (i.text.clone(), i.until));
-        let invite_box = match invite {
-            Some((text, until)) => {
-                let left = until.saturating_duration_since(Instant::now()).as_secs();
-                let shown = text.clone();
-                let copy = self.button(
-                    "invite-copy",
-                    tr::copy(),
-                    (None, Btn::Plain, true),
-                    window,
-                    cx,
-                    move |v, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                        v.done(tr::copied());
-                        cx.notify();
-                    },
-                );
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(S2))
-                    .p(px(S3))
-                    .border_1()
-                    .border_color(t.line)
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .child(txt(tr::invite_code(), Ty::Micro, t.soft))
-                            .child(
-                                txt(
-                                    format!("{:02}:{:02}", left / 60, left % 60),
-                                    Ty::Code,
-                                    t.amber,
-                                )
-                                .id("invite-left")
-                                .role(Role::Timer),
-                            ),
-                    )
-                    .child(txt(shown, Ty::Code, t.amber))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(txt(tr::invite_not_pin(), Ty::Micro, t.soft))
-                            .child(copy),
-                    )
-            }
-            None => div().child(txt(
-                if self.invite_expired {
-                    tr::invite_expired()
-                } else {
-                    tr::invite_none()
-                },
-                Ty::Caption,
-                t.soft,
-            )),
-        };
         let server = div()
             .flex()
             .flex_col()
@@ -2844,13 +2784,125 @@ impl ConsoleView {
                     .child(invite_btn),
             )
             .child(txt(tr::invite_hint(), Ty::Caption, t.soft))
-            .child(invite_box)
             .child(kv(tr::scope_label(), tr::scope_value(), t.ink, &t))
             .child(kv(tr::private_label(), tr::not_allowed(), t.amber, &t))
             .id("link-server")
             .overflow_y_scrollbar();
-        let pending = self.snap.pending.clone();
         let mut cards = Vec::new();
+        let now = Timestamp::now().as_second();
+        for i in (0..self.snap.invites.len()).rev() {
+            let invite = &self.snap.invites[i];
+            let left = invite.expires.saturating_sub(now);
+            if left <= 0 {
+                continue;
+            }
+            let id = invite.id.clone();
+            let cancel_id = id.clone();
+            let cancel = self.button(
+                &format!("cancel-link-{i}"),
+                tr::delete(),
+                (None, Btn::Danger, true),
+                window,
+                cx,
+                move |v, w, cx| v.open_modal(Modal::CancelLink(cancel_id.clone()), w, cx),
+            );
+            let mut actions = div().flex().items_center().gap(px(S2));
+            if self.links.contains_key(&id) {
+                let key = id.clone();
+                actions = actions.child(self.button(
+                    &format!("copy-link-{i}"),
+                    tr::copy(),
+                    (None, Btn::Plain, !self.busy),
+                    window,
+                    cx,
+                    move |v, _, cx| {
+                        if let Some(url) = v.links.get(&key) {
+                            cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                            v.done(tr::copied());
+                            cx.notify();
+                        }
+                    },
+                ));
+            }
+            let ttl = tr::expires_in(format!("{:02}:{:02}", left / 60, left % 60));
+            cards.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(S2))
+                    .p(px(S3))
+                    .border_1()
+                    .border_color(t.line)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(badge(tr::waiting(), t.amber))
+                            .child(txt(ttl, Ty::CodeSm, t.ink)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(S2))
+                            .child(txt(id, Ty::CodeSm, t.soft).flex_1().min_w_0().truncate())
+                            .child(actions.child(cancel)),
+                    )
+                    .into_any_element(),
+            );
+        }
+        for i in 0..self.snap.devices.len() {
+            let dv = &self.snap.devices[i];
+            let name = dv.label().to_owned();
+            let link = dv.link_id.as_ref().unwrap_or(&dv.id).clone();
+            let status = tr::link_text(dv.link());
+            let state = link_badge(dv, &t);
+            let target = dv.clone();
+            let delete = self.button(
+                &format!("remove-link-{i}"),
+                tr::remove_link(),
+                (None, Btn::Danger, true),
+                window,
+                cx,
+                move |v, w, cx| v.open_modal(Modal::Revoke(target.clone()), w, cx),
+            );
+            cards.push(
+                div()
+                    .id(SharedString::from(format!("linked-{i}")))
+                    .role(Role::Group)
+                    .aria_label(format!("{name} · {status} · {link}"))
+                    .flex()
+                    .flex_col()
+                    .gap(px(S2))
+                    .p(px(S3))
+                    .border_1()
+                    .border_color(t.line)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(S2))
+                            .child(txt(name, Ty::Label, t.ink).flex_1().min_w_0().truncate())
+                            .child(state),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(S2))
+                            .child(txt(link, Ty::CodeSm, t.soft).flex_1().min_w_0().truncate())
+                            .child(delete),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let count = cards.len();
+        let pending = self.snap.pending.clone();
+        if !pending.is_empty() {
+            cards.push(note(tr::compare_both(), t.amber, &t).into_any_element());
+        }
         for (i, p) in pending.iter().enumerate() {
             let (activity, color) = match p.responding {
                 Some(true) => (tr::responding(), t.done),
@@ -2962,13 +3014,13 @@ impl ConsoleView {
             .border_color(t.ink)
             .child(heading(
                 tr::requests(),
-                "REQUESTS",
-                Some(txt(format!("{:02}", pending.len()), Ty::Code, t.amber).into_any_element()),
+                "LINKS",
+                Some(txt(format!("{count:02}"), Ty::Code, t.amber).into_any_element()),
                 &t,
             ))
-            .child(note(tr::compare_both(), t.amber, &t))
+            .child(note(tr::links_hint(), t.amber, &t))
             .children(if cards.is_empty() {
-                vec![txt(tr::no_requests(), Ty::Caption, t.soft).into_any_element()]
+                vec![txt(tr::invite_none(), Ty::Caption, t.soft).into_any_element()]
             } else {
                 cards
             })
@@ -3512,6 +3564,14 @@ impl ConsoleView {
                 Some((self.i_rename.clone(), "m-rename", tr::device_name())),
                 tr::save(),
                 false,
+            ),
+            Modal::CancelLink(id) => (
+                tr::cancel_link(),
+                vec![id.clone()],
+                None,
+                None,
+                tr::delete(),
+                true,
             ),
             Modal::Revoke(dv) => (
                 tr::revoke_q(),

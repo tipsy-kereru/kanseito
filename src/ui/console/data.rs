@@ -71,6 +71,8 @@ pub struct Snapshot {
     pub occurrences: Vec<Occurrence>,
     #[serde(default, deserialize_with = "nd")]
     pub pending: Vec<Pending>,
+    #[serde(default)]
+    pub invites: Vec<Invite>,
     #[serde(default, deserialize_with = "nd")]
     pub profiles: Vec<Profile>,
     #[serde(default, deserialize_with = "nd")]
@@ -84,6 +86,7 @@ pub struct Snapshot {
 pub struct Device {
     #[serde(default, deserialize_with = "nd")]
     pub id: String,
+    pub link_id: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -885,11 +888,17 @@ pub fn pin_of(v: &Value) -> Option<String> {
     (p.len() == 4 && p.bytes().all(|b| b.is_ascii_digit())).then(|| p.to_string())
 }
 
-pub fn invite_of(v: &Value) -> Option<String> {
-    v.get("invite")?
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+/// The console snapshot never contains the bearer URL.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Invite {
+    pub id: String,
+    pub expires: i64,
+}
+
+#[derive(Deserialize)]
+pub struct CreatedLink {
+    pub id: String,
+    pub invite: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1488,8 +1497,16 @@ mod tests {
         assert_eq!(pin_of(&json!({"pin":"042"})), None);
         assert_eq!(pin_of(&json!({"pin":"００４２"})), None);
         assert_eq!(pin_of(&json!({"pin":42})), None);
-        assert_eq!(invite_of(&json!({"invite":"abc"})).as_deref(), Some("abc"));
-        assert_eq!(invite_of(&json!({"invite":""})), None);
+        let links: Snapshot = serde_json::from_value(json!({
+            "invites": [{"id":"unused","expires":42}],
+            "devices": [{"id":"A","name":"Renamed","linkId":"bound"}, {"id":"B"}]
+        }))
+        .unwrap();
+        assert_eq!(links.invites[0].id, "unused");
+        assert_eq!(links.devices[0].link_id.as_deref(), Some("bound"));
+        assert_eq!(links.devices[0].label(), "Renamed");
+        assert!(links.devices[1].link_id.is_none());
+        assert!(serde_json::from_value::<CreatedLink>(json!({"invite":"orphan"})).is_err());
         assert_eq!(
             preview_of(
                 &json!({"times":[{"device":"2026-12-15T18:00:00+09:00[Asia/Seoul]","server":"2026-12-15T09:00:00Z"}]})

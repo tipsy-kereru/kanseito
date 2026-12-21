@@ -385,6 +385,67 @@ fn client_cache_and_operator_complete_all_three_modes_over_tls() {
     assert!(client.tick().unwrap().device.is_empty());
 }
 
+/// `link.create` hands out `kanseito://invite/<body>`; the GUI turns it into the transport string.
+fn link_invite(server: &std::sync::Arc<Server>) -> String {
+    let made = server.operator(json!({"op":"link.create"})).unwrap();
+    let uri = made["invite"].as_str().unwrap();
+    format!(
+        "KANSEITO1.{}",
+        uri.strip_prefix("kanseito://invite/").unwrap()
+    )
+}
+
+#[test]
+fn operator_link_pairs_a_client_without_approval_and_revoke_stops_only_future_alerts() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::open(&root.path().join("server")).unwrap();
+    server
+        .operator(json!({"op":"bind","name":"127.0.0.1:0"}))
+        .unwrap();
+    let client = Client::open(&root.path().join("client")).unwrap();
+    let modes = vec![Ack::Normal, Ack::Server];
+    let device = client
+        .enroll(&link_invite(&server), "A", modes.clone())
+        .unwrap();
+    let console = server.operator(json!({"op":"console"})).unwrap();
+    assert_eq!(console["pending"], json!([]));
+    assert_eq!(console["devices"][0]["id"], device.as_str());
+    server
+        .operator(json!({"op":"notify.send","title":"now","device":device,"ack":"server"}))
+        .unwrap();
+    server
+        .operator(json!({"op":"schedule.add","title":"later","device":device,"inSeconds":3600,"ack":"normal","requestId":"later"}))
+        .unwrap();
+    eventually(|| {
+        let s = client.tick().unwrap();
+        s.pending.len() == 1 && s.next.len() == 1
+    });
+    let alert = client.tick().unwrap().pending[0].slot.id.clone();
+    client.shown(&alert, true).unwrap();
+
+    server.operator(json!({"op":"revoke","id":device})).unwrap();
+    eventually(|| client.tick().unwrap().error.as_deref() == Some("REVOKED"));
+    let status = client.tick().unwrap();
+    // The outstanding alert stays unconfirmed; only cached future alerts stop.
+    assert_eq!(status.pending.len(), 1);
+    assert_eq!(status.pending[0].slot.id, alert);
+    assert!(status.next.is_empty());
+    assert_eq!(client.obligations().unwrap(), 1);
+    assert_eq!(
+        client.enroll(&link_invite(&server), "A", modes.clone()),
+        Err("ALREADY_PAIRED".into())
+    );
+
+    // Re-pairing goes through the explicit forget, then a fresh link admits a new device.
+    client.forget(&device).unwrap();
+    let again = client.enroll(&link_invite(&server), "A", modes).unwrap();
+    assert_ne!(again, device);
+    eventually(|| {
+        let s = client.tick().unwrap();
+        s.device == again && s.online && s.error.is_none()
+    });
+}
+
 fn check_cross_binary_keychain(home: &Path) {
     let started = Instant::now();
     let mut c = kanseito(home);

@@ -25,6 +25,7 @@ use super::logic::{
 };
 use super::parts::{
     HudButton, HudIcon, HudMeter, HudWinCtrlButton, media_badge, mirrored_hazard_band, seg7,
+    window_border,
 };
 use super::theme::{HudTheme, dim, opacity};
 use super::views::has_state_gif;
@@ -151,7 +152,7 @@ impl Render for BannerView {
                     .when(i >= lit, |d| d.opacity(opacity::OFF))
             }));
 
-        div()
+        let root = div()
             .id("banner-root")
             .role(Role::Status)
             .accessibility_id("banner-root")
@@ -160,9 +161,6 @@ impl Render for BannerView {
             .size_full()
             .overflow_hidden()
             .bg(t.ground)
-            .border_2()
-            .border_color(frame_col)
-            .rounded(px(dim::RADIUS))
             .text_color(t.ink)
             .track_focus(&self.root_focus)
             .on_hover(cx.listener(|v, hovered, _, cx| v.set_hovered(*hovered, cx)))
@@ -279,7 +277,8 @@ impl Render for BannerView {
                     )
                     // 하단 8칸 1초 분절 TTL 막대
                     .child(ttl_bar),
-            )
+            );
+        window_border(root, 2.0, frame_col, dim::RADIUS)
     }
 }
 
@@ -1086,7 +1085,7 @@ impl Render for MiniBarView {
                 ))
         };
 
-        div()
+        let root = div()
             .id("minibar-root")
             .role(Role::Status)
             .accessibility_id("minibar-root")
@@ -1095,9 +1094,6 @@ impl Render for MiniBarView {
             .size_full()
             .overflow_hidden()
             .bg(t.ground)
-            .border_1()
-            .border_color(frame_col)
-            .rounded(px(dim::RADIUS))
             .text_color(t.ink)
             // 상단 2px 상태 강조 바
             .child(
@@ -1150,6 +1146,7 @@ impl Render for MiniBarView {
                                 .on_click(move |_, w, cx| on_expand(w, cx)),
                             ),
                     ),
-            )
+            );
+        window_border(root, 1.0, frame_col, dim::RADIUS)
     }
 }

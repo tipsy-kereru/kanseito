@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::{DefaultBodyLimit, Path as UrlPath, Query, State};
@@ -26,6 +26,11 @@ use crate::network::{Contact, secret};
 
 /// 인증된 기기 요청 처리기: (기기 ID, 동작 "sync"|"events"|"pin", JSON 본문) → JSON 응답.
 pub type Handler = Arc<dyn Fn(&str, &str, Value) -> Result<Value, String> + Send + Sync>;
+
+/// 연결 링크 등록 처리기: (기기 ID, `{link,name,modes,tz}`, 승인 함수). 서버는 자기 DB 트랜잭션 안에서
+/// 승인 함수를 불러 기기 인증서를 발급한다(잠금 순서 서버 DB → 기기 목록). 실패하면 등록 전체가 실패한다.
+pub type Linker =
+    Arc<dyn Fn(&str, &Value, &dyn Fn() -> Result<(), String>) -> Result<(), String> + Send + Sync>;
 
 const HOST_KEY_PURPOSE: &str = "link-host-key";
 const INVITE_TTL: i64 = 300;
@@ -80,6 +85,9 @@ pub(super) struct Device {
     cert_hash: Option<String>,
     #[serde(default)]
     expires: Option<i64>,
+    /// 이 기기를 등록한 연결 링크의 공개 ID(수동 초대로 온 기기는 없음).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link: Option<String>,
 }
 
 impl Device {
@@ -107,6 +115,8 @@ impl Device {
 pub(super) struct Ticket {
     hash: [u8; 32],
     pub(super) expires: i64,
+    /// 서버가 만든 연결 링크의 공개 ID. 있으면 첫 등록을 운영자 확인 없이 승인한다(요청 내용과 무관).
+    link: Option<String>,
 }
 
 pub(super) struct Book {
@@ -125,6 +135,7 @@ pub(super) struct Shared {
     anonymous: Mutex<Vec<IpAddr>>,
     device_slots: Semaphore,
     handler: Handler,
+    linker: OnceLock<Linker>,
     /// 폐기 때마다 증가. 열린 연결이 자기 기기 상태를 다시 확인한다.
     epoch: watch::Sender<u64>,
 }
@@ -228,6 +239,8 @@ impl Shared {
         if !pki::device_key_ok(&key)
             || claim.len() != 32
             || !enrollment_ok(&r.name, &r.modes, &r.tz)
+            // The server's device-name rule, checked before an invite or link is spent.
+            || !crate::network::valid(&r.name)
         {
             return Err(bad("INVALID_REQUEST"));
         }
@@ -246,10 +259,8 @@ impl Shared {
             return Err((StatusCode::CONFLICT, "DUPLICATE_DEVICE".into()));
         }
         // 초대는 저장 성공 여부와 관계없이 한 번만 쓴다.
-        book.invites.remove(i);
-        let mut devices = book.devices.clone();
-        devices.retain(|d| d.status != Status::Pending || d.pending_at(now));
-        devices.push(Device {
+        let ticket = book.invites.remove(i);
+        let device = Device {
             id: id.clone(),
             name: r.name,
             modes: r.modes,
@@ -262,9 +273,50 @@ impl Shared {
             cert: None,
             cert_hash: None,
             expires: None,
-        });
-        self.commit(&mut book, devices).map_err(internal)?;
+            link: ticket.link,
+        };
+        let Some(link) = device.link.clone() else {
+            let mut devices = book.devices.clone();
+            devices.retain(|d| d.status != Status::Pending || d.pending_at(now));
+            devices.push(device);
+            self.commit(&mut book, devices).map_err(internal)?;
+            return Ok(id);
+        };
+        // 서버 DB 잠금을 기기 목록 잠금보다 먼저 잡도록 놓고 처리기를 부른다.
+        drop(book);
+        let info =
+            json!({"link": link, "name": device.name, "modes": device.modes, "tz": device.tz});
+        let linker = self
+            .linker
+            .get()
+            .ok_or_else(|| internal("LINK_UNAVAILABLE".into()))?;
+        linker(&id, &info, &|| self.admit_linked(device.clone(), now)).map_err(|e| {
+            match e.as_str() {
+                "DUPLICATE_DEVICE" => (StatusCode::CONFLICT, "DUPLICATE_DEVICE".into()),
+                "INVALID_INPUT" => bad("INVALID_REQUEST"),
+                // 내부 오류 내용(경로 등)은 익명 요청자에게 보이지 않는다.
+                _ => internal("ENROLL_FAILED".into()),
+            }
+        })?;
         Ok(id)
+    }
+
+    /// 연결 링크로 온 기기를 바로 승인한다. 처리기가 서버 DB 트랜잭션 안에서 부른다.
+    fn admit_linked(&self, mut d: Device, now: i64) -> Result<(), String> {
+        let mut book = self.lock()?;
+        if book.devices.iter().any(|x| x.id == d.id) {
+            return Err("DUPLICATE_DEVICE".into());
+        }
+        let expires = now + CERT_TTL;
+        let cert = pki::issue(&self.key, &b64d(&d.key)?, &d.id, now, expires)?;
+        d.cert_hash = Some(b64e(&sha(&cert)));
+        d.cert = Some(b64e(&cert));
+        d.expires = Some(expires);
+        d.status = Status::Approved;
+        let mut devices = book.devices.clone();
+        devices.retain(|x| x.status != Status::Pending || x.pending_at(now));
+        devices.push(d);
+        self.commit(&mut book, devices)
     }
 
     fn poll(&self, r: PollReq) -> Result<Value, Fail> {
@@ -377,9 +429,12 @@ async fn enroll(State(c): State<Conn>, Json(r): Json<EnrollReq>) -> Response {
     if !c.anon_allowed() {
         return fail(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED");
     }
-    match c.shared.enroll(r) {
-        Ok(id) => c.shared.ok(json!({ "id": id })),
-        Err((s, code)) => fail(s, &code),
+    // 연결 링크 등록은 서버 DB 잠금을 기다릴 수 있어 런타임 작업자를 막지 않는다.
+    let shared = c.shared.clone();
+    match tokio::task::spawn_blocking(move || shared.enroll(r)).await {
+        Ok(Ok(id)) => c.shared.ok(json!({ "id": id })),
+        Ok(Err((s, code))) => fail(s, &code),
+        Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "ENROLL_FAILED"),
     }
 }
 
@@ -585,6 +640,7 @@ impl Host {
             anonymous: Mutex::new(Vec::with_capacity(MAX_ANONYMOUS)),
             device_slots: Semaphore::new(MAX_DEVICE_CONNS),
             handler,
+            linker: OnceLock::new(),
             epoch: watch::Sender::new(0),
         });
         let app = router();
@@ -648,8 +704,12 @@ impl Host {
             .collect())
     }
 
-    /// 5분 유효·1회용 초대. 서버 주소와 서버 인증서 지문을 담는다.
+    /// 5분 유효·1회용 초대. 서버 주소와 서버 인증서 지문을 담는다. 등록은 운영자 승인을 기다린다.
     pub fn invite(&self) -> Result<String, String> {
+        Ok(self.ticket(None)?.0)
+    }
+
+    fn ticket(&self, link: Option<String>) -> Result<(String, i64), String> {
         let now = now();
         let mut book = self.shared.lock()?;
         book.invites.retain(|t| t.expires > now);
@@ -658,16 +718,78 @@ impl Host {
         }
         let secret = random::<32>();
         let expires = now + INVITE_TTL;
-        book.invites.push(Ticket {
-            hash: sha(&secret),
-            expires,
-        });
-        encode_invite(&Invite {
+        let invite = encode_invite(&Invite {
             a: self.shared.addrs.clone(),
             p: b64e(&self.shared.pin),
             s: b64e(&secret),
             e: expires,
-        })
+        })?;
+        book.invites.push(Ticket {
+            hash: sha(&secret),
+            expires,
+            link,
+        });
+        Ok((invite, expires))
+    }
+
+    /// A replaced listener may still have an enrollment in spawn_blocking.
+    pub(in crate::network) fn binding_check(&self) -> impl Fn(&Self) -> bool + use<> {
+        let binding = Arc::downgrade(&self.shared);
+        move |host| binding.as_ptr() == Arc::as_ptr(&host.shared)
+    }
+
+    pub(in crate::network) fn set_linker(&self, linker: Linker) {
+        let _ = self.shared.linker.set(linker);
+    }
+
+    /// 1기기용 연결 링크: (공개 ID, `kanseito://invite/<초대 본문>`, 만료 UNIX 초). 비밀은 메모리에 해시로만 둔다.
+    pub(in crate::network) fn link(&self) -> Result<(String, String, i64), String> {
+        if self.shared.linker.get().is_none() {
+            return Err("LINK_UNAVAILABLE".into());
+        }
+        let id: String = random::<16>().iter().map(|b| format!("{b:02x}")).collect();
+        let (invite, expires) = self.ticket(Some(id.clone()))?;
+        let body = invite
+            .strip_prefix(super::INVITE_PREFIX)
+            .ok_or("INVITE_INVALID")?;
+        Ok((id, format!("kanseito://invite/{body}"), expires))
+    }
+
+    /// 아직 쓰이지 않은 유효 연결 링크 `[{id, expires}]`(자격 정보 없음).
+    pub(in crate::network) fn links(&self) -> Result<Vec<Value>, String> {
+        let now = now();
+        Ok(self
+            .shared
+            .lock()?
+            .invites
+            .iter()
+            .filter(|t| t.expires > now)
+            .filter_map(|t| Some(json!({"id": t.link.as_ref()?, "expires": t.expires})))
+            .collect())
+    }
+
+    /// 쓰이지 않은 유효 연결 링크를 취소한다. 이미 쓰였거나 만료·취소됐으면 `LINK_NOT_FOUND`.
+    pub(in crate::network) fn cancel_link(&self, id: &str) -> Result<(), String> {
+        let now = now();
+        let mut book = self.shared.lock()?;
+        let i = book
+            .invites
+            .iter()
+            .position(|t| t.expires > now && t.link.as_deref() == Some(id))
+            .ok_or("LINK_NOT_FOUND")?;
+        book.invites.remove(i);
+        Ok(())
+    }
+
+    /// 연결 링크로 등록된 기기 ID → 링크 공개 ID.
+    pub(in crate::network) fn link_ids(&self) -> Result<HashMap<String, String>, String> {
+        Ok(self
+            .shared
+            .lock()?
+            .devices
+            .iter()
+            .filter_map(|d| Some((d.id.clone(), d.link.clone()?)))
+            .collect())
     }
 
     /// 승인 대기 요청과 이번 실행 중의 조회 활동. 조회는 원래 만료 시각을 연장하지 않는다.
@@ -888,4 +1010,130 @@ fn certificate_expiry_is_confirmed_even_when_tls_fails_before_the_handler() {
         matches!(err.as_str(), "TLS_FAILED" | "LINK_CLOSED"),
         "{err}"
     );
+}
+
+#[test]
+fn link_tickets_admit_exactly_one_device_by_server_state_and_fail_closed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::start(
+        dir.path(),
+        "127.0.0.1:0",
+        Arc::new(|_, _, _| unreachable!()),
+    )
+    .unwrap();
+    assert_eq!(host.link().unwrap_err(), "LINK_UNAVAILABLE");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fail = Arc::new(Mutex::new(true));
+    let (c, f) = (calls.clone(), fail.clone());
+    host.set_linker(Arc::new(move |id, info, approve| {
+        c.fetch_add(1, Ordering::SeqCst);
+        assert!(id.len() == 16 && info["link"].is_string());
+        if *f.lock().unwrap() {
+            return Err("STORAGE_ERROR at /private/path".into());
+        }
+        approve()
+    }));
+    let req = |secret: &str, byte: u8| {
+        let (_, public) = pki::new_device_key().unwrap();
+        EnrollReq {
+            invite: secret.into(),
+            key: b64e(&public),
+            claim: b64e(&[byte; 32]),
+            name: "A".into(),
+            modes: vec!["normal".into()],
+            tz: "UTC".into(),
+        }
+    };
+    let secret_of = |uri: &str| {
+        let invite = format!(
+            "{}{}",
+            super::INVITE_PREFIX,
+            &uri["kanseito://invite/".len()..]
+        );
+        super::decode_invite(&invite).unwrap().s
+    };
+
+    // A server-side failure burns the ticket, stores nothing and leaks no internal detail.
+    let (_, uri, _) = host.link().unwrap();
+    let secret = secret_of(&uri);
+    let err = host.shared.enroll(req(&secret, 1)).unwrap_err();
+    assert_eq!(
+        err,
+        (StatusCode::INTERNAL_SERVER_ERROR, "ENROLL_FAILED".into())
+    );
+    assert!(host.shared.lock().unwrap().devices.is_empty());
+    assert_eq!(
+        host.shared.enroll(req(&secret, 1)).unwrap_err().1,
+        "INVITE_INVALID"
+    );
+    *fail.lock().unwrap() = false;
+
+    // Manual invites never reach the linker and stay pending.
+    let manual = super::decode_invite(&host.invite().unwrap()).unwrap().s;
+    let pending = host.shared.enroll(req(&manual, 2)).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(host.pending().unwrap()[0]["id"], pending.as_str());
+
+    // Concurrent claims of one link: exactly one device is admitted.
+    let (link, uri, expires) = host.link().unwrap();
+    assert_eq!(
+        host.links().unwrap(),
+        vec![json!({"id": link, "expires": expires})]
+    );
+    let secret = secret_of(&uri);
+    // Input the server would refuse is rejected before the link is spent.
+    let mut odd = req(&secret, 9);
+    odd.name = "A\u{2028}B".into();
+    assert_eq!(host.shared.enroll(odd).unwrap_err().1, "INVALID_REQUEST");
+    assert_eq!(host.links().unwrap().len(), 1);
+    let results: Vec<_> = std::thread::scope(|s| {
+        let tasks: Vec<_> = (0..4u8)
+            .map(|i| {
+                let r = req(&secret, 10 + i);
+                let shared = host.shared.clone();
+                s.spawn(move || shared.enroll(r))
+            })
+            .collect();
+        tasks.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    let admitted: Vec<_> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+    assert_eq!(admitted.len(), 1);
+    assert!(
+        results
+            .iter()
+            .filter_map(|r| r.as_ref().err())
+            .all(|e| e.1 == "INVITE_INVALID")
+    );
+    let id = admitted[0].clone();
+    assert_eq!(host.link_ids().unwrap()[&id], link);
+    assert!(
+        host.pending()
+            .unwrap()
+            .iter()
+            .all(|p| p["id"] != id.as_str())
+    );
+    let book = host.shared.lock().unwrap();
+    let d = book.devices.iter().find(|d| d.id == id).unwrap();
+    assert!(d.status == Status::Approved && d.authorization(now()).is_ok());
+    drop(book);
+    assert!(host.links().unwrap().is_empty());
+    assert_eq!(host.cancel_link(&link).unwrap_err(), "LINK_NOT_FOUND");
+
+    // Expired links cannot be listed, cancelled or used.
+    let (old, uri, _) = host.link().unwrap();
+    host.shared
+        .lock()
+        .unwrap()
+        .invites
+        .last_mut()
+        .unwrap()
+        .expires = now();
+    assert!(host.links().unwrap().is_empty());
+    assert_eq!(host.cancel_link(&old).unwrap_err(), "LINK_NOT_FOUND");
+    assert_eq!(
+        host.shared.enroll(req(&secret_of(&uri), 20)).unwrap_err().1,
+        "INVITE_INVALID"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

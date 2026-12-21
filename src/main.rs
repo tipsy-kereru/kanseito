@@ -6,6 +6,13 @@ use clap::Parser;
 use kanseito::cli::Cli;
 
 fn main() {
+    // 딥 링크 실행(`"<exe>" "<url>"`)은 clap·콘솔 연결 전에 가로챈다. 거부한 URL은 아무것도 하지 않는다.
+    if let Some(invite) = ui::deep_link::from_args(std::env::args_os()) {
+        match invite {
+            Some(t) => return ui::run(false, false, Some(t)),
+            None => std::process::exit(1),
+        }
+    }
     // clap 기본 exit code(2) 대신 입력 오류 = 1(`cli` 모듈 문서).
     let cli = Cli::try_parse();
     #[cfg(windows)]
@@ -22,7 +29,7 @@ fn main() {
         std::process::exit(code)
     });
     match cli.cmd {
-        None => ui::run(cli.hidden, cli.toast),
+        None => ui::run(cli.hidden, cli.toast, None),
         Some(_) if cli.hidden || cli.toast => {
             eprintln!("--hidden은 서브커맨드 없이만 쓸 수 있음");
             std::process::exit(1);

@@ -212,6 +212,11 @@ jobs:
             <key>NSHighResolutionCapable</key><true/>
             <key>NSLocalNetworkUsageDescription</key><string>Find or advertise Kanseito servers on your local network when you enable LAN discovery.</string>
             <key>NSBonjourServices</key><array><string>_kanseito._tcp</string></array>
+            <key>CFBundleURLTypes</key><array><dict>
+              <key>CFBundleURLName</key><string>com.kanseito.invite</string>
+              <key>CFBundleTypeRole</key><string>Viewer</string>
+              <key>CFBundleURLSchemes</key><array><string>kanseito</string></array>
+            </dict></array>
             <key>LSMinimumSystemVersion</key><string>12.0</string>
           </dict>
           </plist>

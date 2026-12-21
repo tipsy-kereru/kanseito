@@ -1,6 +1,6 @@
 use super::*;
-use crate::ui::hud::parts::{chamfer_double_frame, mirrored_hazard_band};
-use gpui_component::input::{Input, InputEvent, InputState};
+use crate::ui::hud::parts::{alert_frame, mirrored_hazard_band};
+use gpui_component::input::{Input, InputState};
 use kanseito::network::{
     Ack,
     client::{Client, Status},
@@ -98,11 +98,18 @@ fn connection(s: &Status) -> String {
     }
     line
 }
+struct Invitation {
+    ticket: String,
+    identity: String,
+}
+
 struct Hub {
     path: PathBuf,
     /// `client` 모드일 때만 켠다. 다른 모드에서는 `Client::open`(= `managed.sqlite` 생성)을 부르지 않는다.
     enabled: bool,
     client: Option<Arc<Client>>,
+    summary: Option<Rc<Status>>,
+    invitation: Option<Invitation>,
     opening: bool,
     show: bool,
     settings: SharedSettings,
@@ -124,6 +131,8 @@ pub(super) fn init(
         path,
         enabled,
         client: None,
+        summary: None,
+        invitation: None,
         opening: false,
         show: false,
         settings,
@@ -135,6 +144,25 @@ pub(super) fn init(
         start(false, cx);
     }
 }
+pub(super) fn summary(cx: &App) -> Option<Rc<Status>> {
+    cx.try_global::<Shared>()?.0.borrow().summary.clone()
+}
+
+/// Opening a URL only presents the verified target; it never submits an enrollment.
+pub(crate) fn open_invite(ticket: String, cx: &mut App) {
+    let Ok(identity) = kanseito::network::link::server_identity(&ticket) else {
+        return;
+    };
+    let hub = cx.global::<Shared>().0.clone();
+    let mut h = hub.borrow_mut();
+    if !h.enabled {
+        return;
+    }
+    h.invitation = Some(Invitation { ticket, identity });
+    drop(h);
+    start(true, cx);
+}
+
 pub(super) fn start(show: bool, cx: &mut App) {
     let hub = cx.global::<Shared>().0.clone();
     let mut h = hub.borrow_mut();
@@ -175,8 +203,16 @@ fn refresh(hub: &Rc<RefCell<Hub>>, s: Status, cx: &mut App) {
         return;
     };
     let show = std::mem::take(&mut h.show);
+    let mut invitation = h.invitation.take();
+    let changed = h.summary.as_deref() != Some(&s);
+    if changed {
+        h.summary = Some(Rc::new(s.clone()));
+    }
     let alerts = h.alerts.clone();
     drop(h);
+    if changed {
+        cx.refresh_windows();
+    }
     let mut group = alerts.borrow_mut();
     let before = group.active.len();
     group.active.retain(|a| {
@@ -202,9 +238,16 @@ fn refresh(hub: &Rc<RefCell<Hub>>, s: Status, cx: &mut App) {
                 }
                 if !alarm && show {
                     let _ = p.window.update(cx, |_, w, _| w.activate_window());
+                    if let Some(offer) = invitation.take() {
+                        p.offer(offer, !s.device.is_empty());
+                        cx.notify();
+                    }
                 }
                 if p.status != s {
                     p.status = s.clone();
+                    if !s.device.is_empty() {
+                        p.invitation = None;
+                    }
                     if !s.pending.iter().any(|a| a.slot.id == p.current) {
                         p.current = String::new();
                     }
@@ -218,6 +261,7 @@ fn refresh(hub: &Rc<RefCell<Hub>>, s: Status, cx: &mut App) {
                 (600., 530.)
             };
             let initial = s.clone();
+            let offer = if alarm { None } else { invitation.take() };
             let c = client.clone();
             let handle = hub.clone();
             let future = cx.open_window(
@@ -229,15 +273,20 @@ fn refresh(hub: &Rc<RefCell<Hub>>, s: Status, cx: &mut App) {
                     ))),
                     focus: !alarm,
                     is_resizable: !alarm,
-                    titlebar: Some(TitlebarOptions {
-                        title: Some(if alarm {
-                            "kanseito / ALERT".into()
-                        } else {
-                            "kanseito / LINK".into()
-                        }),
-                        appears_transparent: alarm,
-                        traffic_light_position: None,
-                    }),
+                    // 로컬 경보와 마찬가지로 macOS의 신호등이 경보 띠를 가리지 않게 한다.
+                    titlebar: if alarm && cfg!(target_os = "macos") {
+                        None
+                    } else {
+                        Some(TitlebarOptions {
+                            title: Some(if alarm {
+                                "kanseito / ALERT".into()
+                            } else {
+                                "kanseito / LINK".into()
+                            }),
+                            appears_transparent: alarm,
+                            traffic_light_position: None,
+                        })
+                    },
                     ..Default::default()
                 },
                 move |window, cx| {
@@ -245,6 +294,12 @@ fn refresh(hub: &Rc<RefCell<Hub>>, s: Status, cx: &mut App) {
                         window.on_window_should_close(cx, |_, _| false);
                     }
                     let view = cx.new(|cx| Panel::new(c, initial, alarm, window, cx));
+                    if let Some(offer) = offer {
+                        view.update(cx, |p, cx| {
+                            p.offer(offer, !p.status.device.is_empty());
+                            cx.notify();
+                        });
+                    }
                     let mut target = handle.borrow_mut();
                     if alarm {
                         target.alarm = Some(view.downgrade())
@@ -292,7 +347,7 @@ struct Panel {
     server: bool,
     busy: bool,
     error: String,
-    identity: String,
+    invitation: Option<Invitation>,
     search: Search,
     confirm_forget: bool,
     current: String,
@@ -324,15 +379,6 @@ impl Panel {
                 input
             }
         });
-        if !alarm {
-            cx.subscribe(&input, |p, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    p.identity.clear();
-                    cx.notify();
-                }
-            })
-            .detach();
-        }
         Self {
             client,
             status,
@@ -345,13 +391,38 @@ impl Panel {
             server: false,
             busy: false,
             error: String::new(),
-            identity: String::new(),
+            invitation: None,
             search: Search::Idle,
             confirm_forget: false,
             current: String::new(),
             painted: None,
         }
     }
+    fn offer(&mut self, offer: Invitation, paired: bool) {
+        if paired {
+            self.error = text(
+                "이미 연결된 기기입니다. 기존 연결을 먼저 확인하세요.",
+                "接続済みです。現在の接続を確認してください。",
+                "设备已连接。请先检查现有连接。",
+                "Already paired. Review the current connection first.",
+            )
+            .into();
+        } else if self.invitation.is_some() {
+            self.error = text(
+                "먼저 열린 초대를 취소한 뒤 새 링크를 열어 주세요.",
+                "先に開いた招待をキャンセルしてから新しいリンクを開いてください。",
+                "请先取消当前邀请，再打开新链接。",
+                "Cancel the current invitation before opening another link.",
+            )
+            .into();
+        } else if !self.busy {
+            self.pin = false;
+            self.server = false;
+            self.error.clear();
+            self.invitation = Some(offer);
+        }
+    }
+
     fn button(&self, n: usize, name: &'static str) -> HudButton {
         HudButton::new(("net-act", n), name, "")
             .small()
@@ -458,10 +529,10 @@ impl Panel {
             .into(),
             Search::Searching => text("검색 중…", "検索中…", "正在搜索…", "Searching…").into(),
             Search::Done(Err(_)) => text(
-                "검색 불가 · 초대를 입력하세요",
-                "検索不可 · 招待を入力してください",
-                "无法搜索，请输入邀请",
-                "Search unavailable. Enter an invite.",
+                "검색 불가 · 초대 링크를 여세요",
+                "検索不可 · 招待リンクを開いてください",
+                "无法搜索，请打开邀请链接",
+                "Search unavailable. Open your invite link.",
             )
             .into(),
             Search::Done(Ok(v)) if v.is_empty() => text(
@@ -472,7 +543,11 @@ impl Panel {
             )
             .into(),
             Search::Done(Ok(found)) => {
-                let matches = discovery::matches_invite(&self.input.read(cx).value(), found);
+                let matches = self
+                    .invitation
+                    .as_ref()
+                    .map(|i| discovery::matches_invite(&i.ticket, found))
+                    .unwrap_or_default();
                 let matched = text("초대와 일치", "招待と一致", "与邀请匹配", "In invite");
                 found
                     .iter()
@@ -535,7 +610,19 @@ impl Panel {
                 &t,
             ));
         if self.status.device.is_empty() {
-            let invite = text("초대 정보", "招待情報", "邀请信息", "Invitation");
+            let target = self
+                .invitation
+                .as_ref()
+                .map(|i| i.identity.clone())
+                .unwrap_or_else(|| {
+                    text(
+                        "받은 초대 링크를 이 기기에서 열어 주세요.",
+                        "この端末で招待リンクを開いてください。",
+                        "请在此设备上打开邀请链接。",
+                        "Open the invitation link on this device.",
+                    )
+                    .into()
+                });
             body = body
                 .child(text(
                     "서버가 보낸 알림만 받습니다. 개인 일정과 명령은 공유하지 않습니다.",
@@ -549,8 +636,15 @@ impl Panel {
                     "设备名称",
                     "Device name",
                 )))
-                .child(invite)
-                .child(Input::new(&self.input).aria_label(invite))
+                .child(
+                    div()
+                        .id("link-target")
+                        .role(gpui::Role::Status)
+                        .aria_label(target.clone())
+                        .hud_type(HudType::CodeSm)
+                        .text_color(t.amber)
+                        .child(target),
+                )
                 .child(self.discovery_row(cx))
                 .child(text(
                     "일반 확인 외에 허용할 방식",
@@ -589,64 +683,92 @@ impl Panel {
                     "切断時もサーバー解除を待ちます。",
                     "离线时仍需等待服务器解除。",
                     "Server-locked alerts wait for a release, even offline.",
-                )))
-                .child(div().hud_type(HudType::CodeSm).child(self.identity.clone()))
-                .child(
+                )));
+            #[cfg(windows)]
+            if self.invitation.is_none() && std::env::var_os("KANSEITO_HOME").is_none() {
+                body = body.child(
                     self.button(
-                        2,
-                        if self.identity.is_empty() {
-                            text(
-                                "서버 지문 확인",
-                                "指紋を確認",
-                                "检查服务器指纹",
-                                "Review server fingerprint",
-                            )
-                        } else {
-                            text(
-                                "동의하고 등록 요청",
-                                "同意して申請",
-                                "同意并请求注册",
-                                "Agree and request pairing",
-                            )
-                        },
+                        4,
+                        text(
+                            "이 PC에서 초대 링크 열기 허용",
+                            "このPCで招待リンクを有効化",
+                            "允许在此电脑上打开邀请链接",
+                            "Enable invite links on this PC",
+                        ),
                     )
-                    .go()
-                    .on_click(cx.listener(|p, _, w, cx| {
-                        let name = p.name.read(cx).value().to_string();
-                        let invite = p.input.read(cx).value().to_string();
-                        match kanseito::network::link::server_identity(&invite) {
-                            Ok(info) if info == p.identity => {}
-                            Ok(info) => {
-                                p.identity = info;
-                                p.error.clear();
-                                cx.notify();
-                                return;
-                            }
-                            Err(_) => {
-                                p.identity.clear();
-                                p.error = text(
-                                    "초대 정보를 확인하세요",
-                                    "招待情報を確認",
-                                    "检查邀请信息",
-                                    "Check the invitation",
-                                )
-                                .into();
-                                cx.notify();
-                                return;
-                            }
+                    .on_click(cx.listener(|p, _, _, cx| {
+                        p.error = match crate::ui::deep_link::register() {
+                            Ok(()) => text(
+                                "초대 링크를 열 수 있습니다.",
+                                "招待リンクが有効です。",
+                                "已启用邀请链接。",
+                                "Invite links enabled.",
+                            ),
+                            Err(_) => text(
+                                "링크 등록 실패 · 설치 위치를 확인하세요.",
+                                "リンクの登録に失敗しました。",
+                                "链接注册失败。",
+                                "Could not register invite links. Check the installation.",
+                            ),
                         }
-                        p.identity.clear();
-                        let mut modes = vec![Ack::Normal];
-                        if p.pin {
-                            modes.push(Ack::Pin)
-                        }
-                        if p.server {
-                            modes.push(Ack::Server)
-                        }
-                        p.input.update(cx, |s, cx| s.set_value("", w, cx));
-                        p.perform(cx, move |c| c.enroll(&invite, &name, modes).map(|_| ()));
+                        .into();
+                        cx.notify();
                     })),
                 );
+            }
+            if self.invitation.is_some() {
+                body = body.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            self.button(
+                                2,
+                                text(
+                                    "동의하고 연결",
+                                    "同意して接続",
+                                    "同意并连接",
+                                    "Agree and connect",
+                                ),
+                            )
+                            .go()
+                            .on_click(cx.listener(|p, _, _, cx| {
+                                let name = p.name.read(cx).value().trim().to_owned();
+                                if name.is_empty() {
+                                    p.error = text(
+                                        "기기 이름을 입력하세요.",
+                                        "端末名を入力してください。",
+                                        "请输入设备名称。",
+                                        "Enter a device name.",
+                                    )
+                                    .into();
+                                    cx.notify();
+                                    return;
+                                }
+                                let Some(invite) = p.invitation.as_ref().map(|i| i.ticket.clone())
+                                else {
+                                    return;
+                                };
+                                let mut modes = vec![Ack::Normal];
+                                if p.pin {
+                                    modes.push(Ack::Pin)
+                                }
+                                if p.server {
+                                    modes.push(Ack::Server)
+                                }
+                                p.perform(cx, move |c| c.enroll(&invite, &name, modes).map(|_| ()));
+                            })),
+                        )
+                        .child(
+                            self.button(4, text("취소", "キャンセル", "取消", "Cancel"))
+                                .on_click(cx.listener(|p, _, _, cx| {
+                                    p.invitation = None;
+                                    p.error.clear();
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
         } else {
             let status = &self.status;
             let mut list = div().flex_1().min_h_0().flex().flex_col().gap_2();
@@ -841,12 +963,7 @@ impl Panel {
             .flex()
             .flex_col()
             .gap_2()
-            .child(
-                chamfer_double_frame(17., 13., 6., t.ink)
-                    .absolute()
-                    .inset_0()
-                    .size_full(),
-            )
+            .child(alert_frame(17., 13., 6., t.ink))
             .child(mirrored_hazard_band(
                 24.,
                 6.,
