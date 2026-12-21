@@ -37,33 +37,36 @@ pub enum FireResult {
     NoOp(Phase),
 }
 
-fn try_run_lock(store: &Store, id: &str) -> Result<Option<File>> {
+struct RunLock(File);
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        // fork·dup으로 같은 파일을 참조하는 동안에는 close만으로 flock이 풀리지 않는다.
+        if let Err(e) = self.0.unlock() {
+            eprintln!("kanseito: run 락 해제 실패: {e}");
+        }
+    }
+}
+
+fn try_run_lock(store: &Store, id: &str) -> Result<Option<RunLock>> {
     let f = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(store.run_lock_path(id)?)?;
     match f.try_lock() {
-        Ok(()) => Ok(Some(f)),
+        Ok(()) => Ok(Some(RunLock(f))),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => Err(e.into()),
     }
 }
 
-/// store 락 안에서: `running > 0`인데 run 락이 비었으면 러너가 exit 없이 사라진 것(F18).
-fn recover_one(l: &Locked, id: &str, t: &mut Timer, now: Timestamp) -> Result<bool> {
-    if t.state.running == 0 {
-        return Ok(false);
-    }
-    let Some(run_lock) = try_run_lock(l.store(), id)? else {
-        return Ok(false);
-    };
+/// store 락과 run 락을 함께 쥔 상태에서 exit 없이 사라진 러너를 복구한다(F18).
+fn recover_one(l: &Locked, id: &str, t: &mut Timer, now: Timestamp) -> Result<()> {
     t.apply(&Event::Recover, now);
     let mut e = HistoryEntry::new(id, Kind::Recover, now);
     e.outcome = Some(Outcome::Lost);
-    l.append(&e)?;
-    drop(run_lock);
-    Ok(true)
+    l.append(&e)
 }
 
 /// 앱·러너 시작 시 복구 스캔. 복구한 타이머 id를 돌려준다.
@@ -73,7 +76,10 @@ pub fn recover_all(store: &Store) -> Result<Vec<String>> {
     let mut timers = l.load(now)?;
     let mut ids = Vec::new();
     for (id, t) in timers.iter_mut() {
-        if recover_one(&l, id, t, now)? {
+        if t.state.running > 0
+            && let Some(_run_lock) = try_run_lock(store, id)?
+        {
+            recover_one(&l, id, t, now)?;
             ids.push(id.clone());
         }
     }
@@ -220,9 +226,12 @@ fn fire_inner(store: &Store, id: &str, scheduled: Option<&Scheduled>) -> Result<
             return Ok(FireResult::NoOp(t.state.phase));
         }
     }
-    let recovered = recover_one(&l, id, t, now)?;
-
+    // 복구와 발화는 같은 run 락으로 판정한다. 중간에 풀고 다시 잡지 않는다.
     let run_lock = try_run_lock(store, id)?;
+    let recovered = run_lock.is_some() && t.state.running > 0;
+    if recovered {
+        recover_one(&l, id, t, now)?;
+    }
     if run_lock.is_none() && t.state.running == 0 {
         // 저장 상태와 run 락이 어긋남(강등 직후). 상태는 그대로 두고 overlap만 알린다(FINDINGS 로드 검증 규약).
         l.save(&timers)?;
@@ -439,6 +448,35 @@ mod tests {
     use super::*;
     use crate::schedule::Schedule;
     use jiff::SignedDuration;
+
+    #[test]
+    fn duplicate_handle_cannot_keep_a_finished_run_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let id = store
+            .add(
+                "alarm",
+                Schedule::Countdown { secs: 5 },
+                None,
+                Timestamp::now(),
+            )
+            .unwrap();
+        let lock = {
+            let _store_lock = store.lock().unwrap();
+            try_run_lock(&store, &id).unwrap().unwrap()
+        };
+        let duplicate = lock.0.try_clone().unwrap();
+        assert_eq!(
+            fire(&store, &id).unwrap(),
+            FireResult::Overlap { recorded: false }
+        );
+        {
+            let _store_lock = store.lock().unwrap();
+            drop(lock);
+        }
+        assert_eq!(fire(&store, &id).unwrap(), FireResult::Notified);
+        drop(duplicate);
+    }
 
     #[test]
     fn busy_scheduler_preserves_one_shots_and_revalidates_dispatched_commands() {

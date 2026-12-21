@@ -83,10 +83,10 @@ N2의 `transition()`은 Lean `step`과 1:1이다. 이름은 아래 표를 따르
 
 `fire <id>` 순서:
 
-1. `lock(store)` → 로드 → `normalize`(아래 로드 검증). `running > 0`이면 run 락 `try_lock`을 시도해 성공하면 `transition(Recover)`을 적용하고 run 락을 푼다.
-2. run 락 `try_lock`.
-   - 실패: 위 불변식상 저장 상태는 `running > 0`이므로 `transition(Fire)`가 `skippedOverlap`을 기록한다. 저장 → `unlock(store)` → 호출자에게 overlap 보고.
-   - 성공: `transition(Fire)`(승인 해시 = 명령 해시 검사 포함). 결과가 Running이 아니면 run 락을 풀고 저장 → `unlock(store)`로 끝.
+1. `lock(store)` → 로드 → `normalize`(아래 로드 검증).
+2. run 락 `try_lock`을 한 번만 시도한다.
+   - 실패: `running > 0`이면 복구하지 않고 `transition(Fire)`를 적용한다. `running = 0`이면 강등 직후의 예외로 상태를 바꾸지 않고 overlap을 보고한다.
+   - 성공: `running > 0`이면 `transition(Recover)`를 적용한다. 같은 run 락을 유지한 채 `transition(Fire)`(승인 해시 = 명령 해시 검사 포함)를 적용한다. 결과가 Running이 아니면 run 락을 명시적으로 풀고 저장 → `unlock(store)`로 끝.
 3. 결과가 Running이면 `(command, cwd, timeout)` 스냅샷 → 저장 → `unlock(store)`.
 4. 스냅샷으로 spawn(재로드 금지, TOCTOU 방지). `spawn()` 실패는 5번을 `exit fail`로 진행(F19). 종료 대기, 타임아웃이면 kill 후 `timeout`.
 5. `lock(store)` → 재로드 → `transition(Exit k)` → 저장 → run 락 해제 → `unlock(store)`.
