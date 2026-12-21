@@ -207,6 +207,32 @@ fn restart_and_suspension_do_not_invent_timeouts() {
 }
 
 #[test]
+fn concurrent_contacts_keep_one_session_and_its_successful_sync() {
+    let dir = tempdir().unwrap();
+    let s = test_server(dir.path());
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                start.wait();
+                s.incoming("a", "sync", json!({"after":0})).unwrap();
+                // Authenticated contact, even if the payload is rejected.
+                assert!(s.incoming("a", "pin", json!({})).is_err());
+            });
+        }
+    });
+    let view = s.operator(json!({"op":"console"})).unwrap();
+    let dev = view["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "a")
+        .unwrap();
+    assert_eq!(dev["recentSync"], true);
+    assert_eq!(console_ops(&s), ["device.connect"]);
+}
+
+#[test]
 fn console_retains_only_the_latest_500_transitions_without_trimming_audit() {
     let dir = tempdir().unwrap();
     let s = test_server(dir.path());
@@ -228,6 +254,7 @@ fn console_retains_only_the_latest_500_transitions_without_trimming_audit() {
     }
     let view = s.operator(json!({"op":"console"})).unwrap();
     assert_eq!(view["audit"][0]["op"], "device.reconnect");
+    assert_eq!(view["audit"][500]["op"], "device.rename");
     assert!(
         view["audit"]
             .as_array()

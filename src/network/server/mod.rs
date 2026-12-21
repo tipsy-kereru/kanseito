@@ -254,8 +254,9 @@ impl Server {
     }
 
     fn incoming(&self, d: &str, op: &str, payload: Value) -> Result<Value> {
-        let arrived = Contact::now();
         let mut db = self.db.lock().db()?;
+        // Sample both clocks in arrival order so concurrent requests cannot mimic a rollback.
+        let arrived = Contact::now();
         let version = self.arrive(&db, d, op, arrived)?;
         if op == "sync"
             && let Some(after) = payload["after"].as_u64()

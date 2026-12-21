@@ -87,8 +87,8 @@ fn journal(
     let mut q = db
         .prepare_cached(if audit && auth.profile.is_none() && r.op == "console" {
             "SELECT * FROM (SELECT seq,dev,v,0 AS ord FROM audit WHERE seq>?1 ORDER BY seq DESC LIMIT 500)
-             UNION ALL SELECT audit_seq,dev,v,seq FROM presence_log WHERE audit_seq>=?1
-             ORDER BY 1 DESC,4 DESC LIMIT 500"
+             UNION ALL SELECT * FROM (SELECT audit_seq,dev,v,seq FROM presence_log WHERE audit_seq>=?1 ORDER BY seq DESC LIMIT 500)
+             ORDER BY 1 DESC,4 DESC"
         } else if audit {
             "SELECT seq,dev,v FROM audit WHERE seq>? ORDER BY seq DESC LIMIT 500"
         } else {
