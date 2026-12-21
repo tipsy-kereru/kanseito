@@ -92,18 +92,52 @@ fn history_and_outbound_reports_cannot_authorize_a_reminder() {
     assert!(history.is_string());
     drop(s);
     let s = Server::open(dir.path()).unwrap();
+    let console_device = || {
+        let view = s
+            .command(None, json!({"op":"console","device":"a"}), now())
+            .unwrap();
+        view["devices"][0].clone()
+    };
+    assert_eq!(console_device()["recentSync"], false);
     let before = status(&s, "a");
     assert_eq!(before["online"], false);
     assert_eq!(before["lastSeen"], history);
     receipt(&s, &slot, "displayed", None).unwrap();
     let remind = || s.command(None, occurrence("occurrence.remind", &slot), now());
-    assert_eq!(status(&s, "a")["online"], true);
+    let event_only = console_device();
+    assert_eq!(event_only["online"], true);
+    assert_eq!(event_only["recentSync"], false);
     assert_eq!(remind().unwrap_err(), NOT_PENDING);
     assert!(s.incoming("a", "sync", json!({"after":"invalid"})).is_err());
+    assert_eq!(console_device()["recentSync"], false);
     assert_eq!(remind().unwrap_err(), NOT_PENDING);
     sync(&s, "a");
+    assert_eq!(console_device()["recentSync"], true);
+    assert!(status(&s, "a").get("recentSync").is_none());
     remind().unwrap();
     assert_eq!(sync(&s, "a").reminders, vec![slot.id]);
+
+    // A fresh event cannot extend the lifetime of a successful sync.
+    s.presence
+        .lock()
+        .unwrap()
+        .get_mut("a")
+        .unwrap()
+        .synced
+        .as_mut()
+        .unwrap()
+        .wall = Timestamp::now()
+        .checked_sub(jiff::SignedDuration::from_secs(65))
+        .unwrap();
+    let expired = console_device();
+    assert_eq!(expired["online"], true);
+    assert_eq!(expired["recentSync"], false);
+    sync(&s, "a");
+    s.command(None, json!({"op":"device.suspend","device":"a"}), now())
+        .unwrap();
+    let suspended = console_device();
+    assert_eq!(suspended["online"], false);
+    assert_eq!(suspended["recentSync"], false);
 }
 
 #[test]

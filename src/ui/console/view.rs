@@ -209,9 +209,16 @@ fn zoned(ts: &str, tz: Option<&str>) -> Option<Zoned> {
 
 /// 서버 PC 시간대의 `MM.DD HH:MM:SS`.
 fn local_hms(ts: Option<&str>) -> String {
-    ts.and_then(|s| zoned(s, None))
-        .map(|z| z.strftime("%m.%d %H:%M:%S").to_string())
-        .unwrap_or_else(|| "—".into())
+    local_time(ts.and_then(|s| s.parse().ok()))
+}
+
+fn local_time(ts: Option<Timestamp>) -> String {
+    ts.map(|t| {
+        t.to_zoned(TimeZone::system())
+            .strftime("%m.%d %H:%M:%S")
+            .to_string()
+    })
+    .unwrap_or_else(|| "—".into())
 }
 
 /// 미리보기 시각은 형식이 열려 있어 읽을 수 있을 때만 다시 쓴다.
@@ -330,11 +337,27 @@ fn ack_name(a: &str) -> String {
 }
 
 fn link_badge(dv: &Device, t: &Theme) -> Div {
-    match dv.link() {
-        d::Link::Online => badge(tr::online(), t.done),
-        d::Link::Offline => badge(tr::offline(), t.amber),
-        d::Link::Suspended => badge(tr::suspended(), t.soft),
+    let color = match dv.link() {
+        d::Link::Online => t.done,
+        d::Link::Offline => t.amber,
+        d::Link::Never | d::Link::Suspended => t.soft,
+    };
+    badge(tr::link_text(dv.link()), color)
+}
+
+fn device_status(dv: &Device) -> [String; 3] {
+    let sync = if dv.synced() {
+        tr::sync_ok()
+    } else {
+        tr::no_sync()
+    };
+    let version = |v: Option<u64>| v.map_or_else(|| "—".into(), |v| format!("v{v}"));
+    let mut versions = tr::versions(version(dv.applied), version(dv.version));
+    if dv.pending_apply() {
+        versions.push_str(" · ");
+        versions.push_str(&tr::apply_wait());
     }
+    [sync, versions, tr::last_contact(local_time(dv.last_seen))]
 }
 
 fn sched_color(s: d::SchedState, t: &Theme) -> Hsla {
@@ -1335,6 +1358,12 @@ impl ConsoleView {
         let mut rows = Vec::new();
         for (i, dv) in devs.iter().enumerate() {
             let sel = self.sel_dev.as_deref() == Some(dv.id.as_str());
+            let [sync, versions, last] = device_status(dv);
+            let label = format!(
+                "{}, {}, {sync}, {versions}, {last}",
+                dv.label(),
+                tr::link_text(dv.link())
+            );
             let marker = if dv.link() == d::Link::Online {
                 t.done
             } else {
@@ -1363,7 +1392,19 @@ impl ConsoleView {
                         .flex_1()
                         .min_w_0()
                         .gap(px(2.0))
-                        .child(txt(dv.label().to_string(), Ty::Label, t.ink).truncate())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(S1))
+                                .child(
+                                    txt(dv.label().to_string(), Ty::Label, t.ink)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate(),
+                                )
+                                .child(link_badge(dv, &t)),
+                        )
                         .child(
                             txt(
                                 format!("{} · {}", dv.id, dv.tz.as_deref().unwrap_or("—")),
@@ -1376,19 +1417,20 @@ impl ConsoleView {
                             dv.skew_warn()
                                 .map(|s| txt(tr::skew_short(s), Ty::Micro, t.amber)),
                         )
-                        .children(
-                            dv.pending_apply()
-                                .then(|| txt(tr::delivering(), Ty::Micro, t.amber)),
-                        )
+                        .child(txt(sync, Ty::Micro, t.ink))
+                        .child(txt(
+                            versions,
+                            Ty::Micro,
+                            if dv.pending_apply() { t.amber } else { t.ink },
+                        ))
+                        .child(txt(last, Ty::Micro, t.soft))
                         .children(
                             dv.last_rejection
                                 .as_ref()
                                 .map(|_| txt(tr::report_rejected(), Ty::Micro, t.danger)),
                         ),
-                )
-                .child(link_badge(dv, &t));
+                );
             let id = dv.id.clone();
-            let label = format!("{}, {}", dv.label(), tr::link_text(dv.link()));
             rows.push(
                 self.hit(
                     hit(format!("dev-{i}"), Role::ListItem, label),
@@ -1508,12 +1550,8 @@ impl ConsoleView {
                 .child(div().flex().child(link))
                 .into_any_element();
         };
-        let last = dv
-            .last_seen
-            .as_deref()
-            .map(|s| local_hms(Some(s)))
-            .unwrap_or_else(|| "—".into());
-        let suspend = if dv.suspended {
+        let [sync, versions, last] = device_status(&dv);
+        let suspend = if dv.suspended == Some(true) {
             let id = dv.id.clone();
             self.button(
                 "dev-resume",
@@ -1535,7 +1573,7 @@ impl ConsoleView {
             self.button(
                 "dev-suspend",
                 tr::suspend_assign(),
-                (None, Btn::Plain, true),
+                (None, Btn::Plain, dv.suspended.is_some()),
                 window,
                 cx,
                 move |v, w, cx| {
@@ -1568,12 +1606,9 @@ impl ConsoleView {
         );
         let mut warns = Vec::new();
         match dv.link() {
-            d::Link::Offline => warns.push(note(tr::offline_detail(&last), t.amber, &t)),
+            d::Link::Offline => warns.push(note(tr::offline_detail(), t.amber, &t)),
             d::Link::Suspended => warns.push(note(tr::suspended_detail(), t.soft, &t)),
-            d::Link::Online => {}
-        }
-        if dv.pending_apply() {
-            warns.push(note(tr::apply_pending(dv.applied, dv.version), t.amber, &t));
+            d::Link::Online | d::Link::Never => {}
         }
         if let Some(rejection) = &dv.last_rejection {
             warns.push(note(
@@ -1621,7 +1656,20 @@ impl ConsoleView {
                             .child(badge(dv.tz.clone().unwrap_or_else(|| "—".into()), t.ink))
                             .child(link_badge(&dv, &t)),
                     )
-                    .child(txt(tr::last_contact(&last), Ty::Caption, t.soft).flex_none()),
+                    .flex_wrap()
+                    .child(txt(last, Ty::Caption, t.soft).flex_none()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(S3))
+                    .child(txt(sync, Ty::Caption, t.ink))
+                    .child(txt(
+                        versions,
+                        Ty::Caption,
+                        if dv.pending_apply() { t.amber } else { t.ink },
+                    )),
             )
             .child(
                 div()
@@ -1845,21 +1893,23 @@ impl ConsoleView {
                 move |v, w, cx| v.open_modal(Modal::Release(rl.clone()), w, cx),
             ));
         }
+        let block = o.remind_block(dv, self.conn_err.is_none());
+        let reason = match block {
+            Some(d::RemindBlock::Disconnected(link)) => Some(tr::link_text(link)),
+            Some(d::RemindBlock::NoSync) => Some(tr::sync_required()),
+            Some(d::RemindBlock::Unknown) => Some(tr::status_unknown()),
+            _ => None,
+        };
         if st == d::State::Displayed {
             let rm = o.clone();
-            let label = if o.reminded {
-                tr::reminded()
-            } else {
-                tr::remind()
-            };
             actions.push(self.button(
                 "occ-remind",
-                label,
-                (
-                    None,
-                    Btn::Plain,
-                    !o.reminded && dv.link() == d::Link::Online,
-                ),
+                if block == Some(d::RemindBlock::Reminded) {
+                    tr::reminded()
+                } else {
+                    tr::remind()
+                },
+                (None, Btn::Plain, block.is_none()),
                 window,
                 cx,
                 move |v, w, cx| {
@@ -1906,7 +1956,10 @@ impl ConsoleView {
             .border_color(border)
             .id("receipt")
             .role(Role::Group)
-            .aria_label(tr::current_occurrence())
+            .aria_label(match &reason {
+                Some(r) => format!("{}, {}", tr::current_occurrence(), tr::remind_blocked(r)),
+                None => tr::current_occurrence(),
+            })
             .child(
                 div()
                     .flex()
@@ -1956,7 +2009,10 @@ impl ConsoleView {
                                     .items_center()
                                     .gap(px(S2))
                                     .child(txt(tr::occ_version(o.version), Ty::Micro, t.soft))
-                                    .children(o.reminded.then(|| badge(tr::reminded(), t.soft))),
+                                    .children(
+                                        (o.reminded == Some(true) && st != d::State::Displayed)
+                                            .then(|| badge(tr::reminded(), t.soft)),
+                                    ),
                             ),
                     )
                     .child(
@@ -1993,8 +2049,19 @@ impl ConsoleView {
                     .items_center()
                     .justify_between()
                     .gap(px(S3))
-                    .child(div().flex_1().min_w_0().children(pin_line))
-                    .child(div().flex().gap(px(S2)).children(actions)),
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .gap(px(S1))
+                            .children(pin_line)
+                            .children(
+                                reason.map(|r| txt(tr::remind_blocked(r), Ty::Caption, t.amber)),
+                            ),
+                    )
+                    .child(div().flex().flex_wrap().gap(px(S2)).children(actions)),
             )
             .into_any_element()
     }

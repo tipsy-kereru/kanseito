@@ -92,13 +92,12 @@ pub struct Device {
     #[serde(default, deserialize_with = "nd")]
     pub online: bool,
     #[serde(default)]
-    pub last_seen: Option<String>,
+    pub last_seen: Option<Timestamp>,
     #[serde(default, deserialize_with = "nd")]
-    pub version: u64,
-    #[serde(default, deserialize_with = "nd")]
-    pub applied: u64,
-    #[serde(default, deserialize_with = "nd")]
-    pub suspended: bool,
+    pub recent_sync: bool,
+    pub version: Option<u64>,
+    pub applied: Option<u64>,
+    pub suspended: Option<bool>,
     #[serde(default)]
     pub skew: Option<i64>,
     #[serde(default)]
@@ -115,6 +114,7 @@ pub struct Rejection {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Link {
+    Never,
     Online,
     Offline,
     Suspended,
@@ -128,15 +128,19 @@ impl Device {
             .unwrap_or(&self.id)
     }
     pub fn link(&self) -> Link {
-        match (self.suspended, self.online) {
-            (true, _) => Link::Suspended,
-            (false, true) => Link::Online,
-            (false, false) => Link::Offline,
+        match (self.suspended, self.last_seen, self.online) {
+            (Some(true), _, _) => Link::Suspended,
+            (_, None, _) => Link::Never,
+            (Some(false), Some(_), true) => Link::Online,
+            _ => Link::Offline,
         }
+    }
+    pub fn synced(&self) -> bool {
+        self.link() == Link::Online && self.recent_sync
     }
     /// 서버 버전을 기기가 아직 적용하지 않음.
     pub fn pending_apply(&self) -> bool {
-        self.applied < self.version
+        self.applied.zip(self.version).is_none_or(|(a, v)| a < v)
     }
     pub fn skew_warn(&self) -> Option<i64> {
         self.skew.filter(|s| s.abs() >= SKEW_WARN)
@@ -263,13 +267,45 @@ pub struct Occurrence {
     pub state: String,
     #[serde(default)]
     pub by: Option<String>,
-    #[serde(default, deserialize_with = "nd")]
-    pub reminded: bool,
+    pub reminded: Option<bool>,
     #[serde(default)]
     pub applied: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemindBlock {
+    NotDisplayed,
+    Reminded,
+    Unknown,
+    Disconnected(Link),
+    NoSync,
+}
+
 impl Occurrence {
+    pub fn remind_block(&self, dev: &Device, current: bool) -> Option<RemindBlock> {
+        if self.state() != State::Displayed {
+            return Some(RemindBlock::NotDisplayed);
+        }
+        if self.reminded == Some(true) {
+            return Some(RemindBlock::Reminded);
+        }
+        if !current
+            || self.reminded.is_none()
+            || dev.suspended.is_none()
+            || dev.version.is_none()
+            || dev.applied.is_none()
+            || self.id.is_empty()
+            || self.version == 0
+            || dev.id.is_empty()
+            || self.device_id != dev.id
+        {
+            return Some(RemindBlock::Unknown);
+        }
+        if dev.link() != Link::Online {
+            return Some(RemindBlock::Disconnected(dev.link()));
+        }
+        (!dev.synced()).then_some(RemindBlock::NoSync)
+    }
     pub fn state(&self) -> State {
         State::parse(&self.state)
     }
@@ -904,6 +940,9 @@ mod tests {
             id: id.into(),
             name: Some(format!("{id} name")),
             modes: modes.iter().map(|m| m.to_string()).collect(),
+            suspended: Some(false),
+            version: Some(1),
+            applied: Some(1),
             ..Default::default()
         }
     }
@@ -926,14 +965,18 @@ mod tests {
         let s: Snapshot = serde_json::from_value(v).unwrap();
         assert_eq!(s.bind, None);
         let d = &s.devices[0];
-        assert_eq!((d.label(), d.version, d.applied), ("pc-a", 0, 2));
-        assert!(!d.pending_apply());
+        assert_eq!((d.label(), d.version, d.applied), ("pc-a", None, Some(2)));
+        assert!(d.pending_apply());
         assert_eq!(d.skew_warn(), Some(-75));
-        assert_eq!(d.link(), Link::Offline);
+        assert_eq!(d.link(), Link::Never);
         assert!(s.schedules.is_empty() && !s.paused);
         assert_eq!(s.occurrences[0].state(), State::Displayed);
         assert_eq!(s.occurrences[0].ack(), Some(Ack::Pin));
-        assert!(!s.occurrences[0].reminded);
+        assert_eq!(s.occurrences[0].reminded, None);
+        assert_eq!(
+            s.occurrences[0].remind_block(d, true),
+            Some(RemindBlock::Unknown)
+        );
         assert_eq!(s.profiles[0].start, 17);
         assert_eq!(result_text(&s.audit[0].result), r#"{"delivery":"pending"}"#);
         assert_eq!(
@@ -947,17 +990,78 @@ mod tests {
     #[test]
     fn device_link_and_skew_thresholds() {
         let mut d = dev("pc-a", &["normal"]);
+        assert_eq!(d.link(), Link::Never);
+        d.last_seen = Some(ts("2026-12-15T09:00:00Z"));
+        assert_eq!(d.link(), Link::Offline);
         d.online = true;
         assert_eq!(d.link(), Link::Online);
-        d.suspended = true;
+        d.suspended = Some(true);
         assert_eq!(d.link(), Link::Suspended);
         d.skew = Some(59);
         assert_eq!(d.skew_warn(), None);
         d.skew = Some(60);
         assert_eq!(d.skew_warn(), Some(60));
-        d.version = 5;
-        d.applied = 4;
+        d.version = Some(5);
+        d.applied = Some(4);
         assert!(d.pending_apply());
+    }
+
+    #[test]
+    fn reminder_requires_current_presence_not_application() {
+        let mut d = dev("a", &["server"]);
+        let mut o = occ("slot", "a", "2026-12-15T09:00:00Z", "displayed");
+        o.reminded = Some(false);
+        assert_eq!(
+            o.remind_block(&d, true),
+            Some(RemindBlock::Disconnected(Link::Never))
+        );
+        d.last_seen = o.when();
+        assert_eq!(
+            o.remind_block(&d, true),
+            Some(RemindBlock::Disconnected(Link::Offline))
+        );
+        d.online = true;
+        assert_eq!(o.remind_block(&d, true), Some(RemindBlock::NoSync));
+        d.recent_sync = true;
+        d.version = Some(2);
+        assert!(d.synced() && d.pending_apply());
+        assert_eq!(o.remind_block(&d, true), None);
+        assert_eq!(o.remind_block(&d, false), Some(RemindBlock::Unknown));
+        d.suspended = Some(true);
+        assert!(!d.synced());
+        assert_eq!(
+            o.remind_block(&d, true),
+            Some(RemindBlock::Disconnected(Link::Suspended))
+        );
+        d.suspended = Some(false);
+        o.reminded = Some(true);
+        assert_eq!(o.remind_block(&d, true), Some(RemindBlock::Reminded));
+        o.reminded = Some(false);
+        o.state = "decided".into();
+        assert_eq!(o.remind_block(&d, true), Some(RemindBlock::NotDisplayed));
+    }
+
+    #[test]
+    fn incomplete_snapshots_cannot_enable_reminders() {
+        let good = json!({
+            "devices":[{"id":"a","online":true,"recentSync":true,"lastSeen":"2026-12-15T09:00:00Z",
+                        "suspended":false,"version":3,"applied":2}],
+            "occurrences":[{"id":"slot","deviceId":"a","state":"displayed","version":1,"reminded":false}]
+        });
+        let allowed = |v| {
+            let s: Snapshot = serde_json::from_value(v).unwrap();
+            s.occurrences[0].remind_block(&s.devices[0], true).is_none()
+        };
+        assert!(allowed(good.clone()));
+        for key in ["devices", "occurrences"] {
+            for field in good[key][0].as_object().unwrap().keys() {
+                let mut v = good.clone();
+                v[key][0].as_object_mut().unwrap().remove(field);
+                assert!(!allowed(v.clone()), "missing {key}.{field}");
+                v[key][0][field.as_str()] = Value::Null;
+                assert!(!allowed(v), "null {key}.{field}");
+            }
+        }
     }
 
     #[test]
@@ -989,7 +1093,7 @@ mod tests {
         };
         let mut d = dev("a", &["normal"]);
         assert_eq!(sched_state(&s, Some(&d), &[]), SchedState::Applied);
-        d.version = 2;
+        d.version = Some(2);
         assert_eq!(sched_state(&s, Some(&d), &[]), SchedState::Delivering);
         assert_eq!(sched_state(&s, None, &[]), SchedState::Delivering);
         let mut queued = occ("next", "a", "2026-12-16T09:00:00Z", "queued");

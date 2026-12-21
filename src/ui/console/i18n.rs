@@ -68,15 +68,22 @@ catalog! {
     agent_log: ["자동화 기록 보기 →", "自動化記録を見る →", "查看自动化记录 →", "Automation log →"];
     no_devices: ["등록된 기기 없음", "登録機器なし", "暂无已登记设备", "No devices"];
     no_devices_hint: ["등록된 기기가 없습니다. 기기 연결에서 일회용 초대를 만드세요.", "登録された機器がありません。機器接続でワンタイム招待を作成してください。", "暂无已登记设备。请在设备连接中创建一次性邀请。", "No devices yet. Create a one-time invite under Link device."];
-    online: ["연결됨", "接続中", "已连接", "ONLINE"];
-    offline: ["연결 끊김", "切断", "已断开", "OFFLINE"];
+    never_connected: ["최초 접속 전", "未接続", "从未连接", "Never connected"];
+    online: ["온라인", "オンライン", "在线", "ONLINE"];
+    offline: ["오프라인", "オフライン", "离线", "OFFLINE"];
+    sync_ok: ["최근 동기화 성공", "直近の同期成功", "近期同步成功", "Recent sync succeeded"];
+    no_sync: ["최근 동기화 없음", "直近の同期なし", "近期未同步", "No recent sync"];
+    sync_required: ["동기화 필요", "同期が必要", "需要同步", "Sync required"];
+    versions(a, v): ["적용 {a} / 서버 {v}", "適用 {a} / サーバー {v}", "已应用 {a} / 服务器 {v}", "Applied {a} / server {v}"];
+    apply_wait: ["적용 대기", "適用待ち", "等待应用", "Pending"];
+    status_unknown: ["상태 확인 불가", "状態不明", "状态未知", "Status unknown"];
+    remind_blocked(reason): ["재알림 불가 · {reason}", "再通知不可 · {reason}", "无法再次提醒 · {reason}", "Cannot remind · {reason}"];
     suspended: ["배정 중지", "割当停止", "已停止分配", "SUSPENDED"];
     delivering: ["전달 대기", "配信待ち", "等待送达", "Delivering"];
     skew_short(s): ["시각 오차 {s}초", "時刻ずれ {s}秒", "时钟偏差 {s} 秒", "Clock skew {s}s"];
     skew_detail(s): ["기기 시각이 서버와 {s}초 다릅니다. 기기의 OS 시각은 바꾸지 않습니다.", "機器の時刻がサーバーと {s}秒ずれています。機器のOS時刻は変更しません。", "设备时钟与服务器相差 {s} 秒。不会修改设备的系统时间。", "Device clock differs from the server by {s}s. The device OS clock is not changed."];
-    offline_detail(last): ["연결 끊김 · 마지막 접촉 {last}. 기기에 이미 저장된 예약은 계속 울립니다.", "切断 · 最終接触 {last}。機器に保存済みの予約は引き続き鳴ります。", "已断开 · 最后联系 {last}。设备上已保存的预约仍会响起。", "Offline · last contact {last}. Schedules already stored on the device keep firing."];
+    offline_detail: ["기기에 이미 저장된 예약은 계속 울립니다.", "機器に保存済みの予約は引き続き鳴ります。", "设备上已保存的预约仍会响起。", "Schedules already stored on the device keep firing."];
     suspended_detail: ["새 배정 중지. 이미 열린 알림 창은 닫지 않습니다.", "新規割当停止中。既に開いた通知は閉じません。", "已停止新分配。已打开的通知不会关闭。", "New assignments stopped. Open alerts are not closed."];
-    apply_pending(a, v): ["전달 대기 · 기기 적용 v{a} / 서버 v{v}", "配信待ち · 機器適用 v{a} / サーバー v{v}", "等待送达 · 设备已应用 v{a} / 服务器 v{v}", "Delivering · device applied v{a} / server v{v}"];
     report_rejected: ["보고 거절 이력", "報告拒否の履歴", "报告拒绝记录", "Report rejection"];
     last_rejection(at, code): ["최근 보고 거절 · {at} · {code}", "直近の報告拒否 · {at} · {code}", "最近一次报告被拒 · {at} · {code}", "Last report rejected · {at} · {code}"];
     last_contact(t): ["마지막 접촉 {t}", "最終接触 {t}", "最后联系 {t}", "Last contact {t}"];
@@ -195,7 +202,7 @@ catalog! {
     profiles: ["프로필", "プロファイル", "配置", "Profiles"];
     add_profile: ["프로필 추가", "プロファイル追加", "添加配置", "Add profile"];
     no_profiles: ["자동화 프로필이 없습니다. 기본은 권한 없음입니다.", "自動化プロファイルがありません。既定は権限なしです。", "暂无自动化配置。默认无权限。", "No automation profiles. Default is no access."];
-    offline_no_remind: ["판단은 하네스가, 허용 여부와 상태 변경은 서버가 맡습니다. 기기가 오프라인이면 재알림을 보내지 않습니다.", "判断はハーネス、許可と状態変更はサーバーが担います。機器がオフラインなら再通知しません。", "判断由调用方负责，许可与状态变更由服务器负责。设备离线时不发送再次提醒。", "The harness decides; the server checks rights and changes state. No reminder while the device is offline."];
+    offline_no_remind: ["판단은 하네스가, 허용 여부와 상태 변경은 서버가 맡습니다. 재알림에는 온라인 상태와 최근 동기화 성공이 필요합니다.", "判断はハーネス、許可と状態変更はサーバーが担います。再通知にはオンライン状態と直近の同期成功が必要です。", "判断由调用方负责，许可与状态变更由服务器负责。再次提醒需要设备在线且近期同步成功。", "The harness decides; the server checks rights and changes state. Reminders require an online device and a recent successful sync."];
     profile_active: ["실행 중", "実行中", "运行中", "ACTIVE"];
     profile_expired: ["만료", "期限切れ", "已过期", "EXPIRED"];
     withdraw: ["철회", "取消", "撤销", "Revoke"];
@@ -332,6 +339,7 @@ pub fn repeat(r: &Repeat) -> String {
 
 pub fn link_text(l: Link) -> String {
     match l {
+        Link::Never => never_connected(),
         Link::Online => online(),
         Link::Offline => offline(),
         Link::Suspended => suspended(),

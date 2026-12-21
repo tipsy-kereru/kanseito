@@ -163,11 +163,14 @@ fn view(
             continue;
         }
         if console || r.op.starts_with("device.") {
-            let contact = presence.get(&d.id).map(|p| p.latest);
+            let contact = presence.get(&d.id);
             let mut v = json!(d);
-            v["online"] = json!(!d.suspended && contact.is_some_and(|c| c.recent(now)));
-            if console && let Some(rejection) = get::<Value>(db, "last_rejection", &d.id)? {
-                v["lastRejection"] = rejection;
+            v["online"] = json!(!d.suspended && contact.is_some_and(|p| p.latest.recent(now)));
+            if console {
+                v["recentSync"] = json!(!d.suspended && contact.is_some_and(|p| p.can_remind(now)));
+                if let Some(rejection) = get::<Value>(db, "last_rejection", &d.id)? {
+                    v["lastRejection"] = rejection;
+                }
             }
             devices.push(v);
         }
