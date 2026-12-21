@@ -3765,6 +3765,7 @@ pub fn run(
             approval_for_quit.close(cx);
             close_minibar(&mini_for_quit, cx);
             *tray_for_quit.borrow_mut() = None;
+            cx.global::<Runtime>().stop_discovery();
             async {}
         })
         .detach();

@@ -324,6 +324,15 @@ impl Server {
         let op = body["op"].as_str().ok_or(INVALID)?;
         match op {
             "bind" => self.bind(body["name"].as_str().ok_or(INVALID)?)?,
+            "mdns" => {
+                let enabled = body["enabled"].as_bool().ok_or(INVALID)?;
+                let mut host = self.host.lock().db()?;
+                if let Some(host) = host.as_mut() {
+                    host.set_advertising(enabled)?;
+                } else if enabled {
+                    return Err("NOT_LISTENING".into());
+                }
+            }
             "invite" => {
                 return Ok(
                     json!({"invite":self.host.lock().db()?.as_ref().ok_or("NOT_LISTENING")?.invite()?}),
@@ -424,6 +433,7 @@ impl Server {
                     None => vec![],
                 });
                 if let Some(host) = guard.as_ref() {
+                    view["mdns"] = json!(host.advertising());
                     let expired = host.expired_devices()?;
                     if let Some(devices) = view["devices"].as_array_mut() {
                         for dev in devices {

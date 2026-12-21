@@ -66,6 +66,8 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key><string>${version}</string>
   <key>CFBundleVersion</key><string>${version}</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>Find or advertise Kanseito servers on your local network when you enable LAN discovery.</string>
+  <key>NSBonjourServices</key><array><string>_kanseito._tcp</string></array>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
 </dict>
 </plist>

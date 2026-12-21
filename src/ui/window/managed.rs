@@ -1,12 +1,14 @@
 use super::*;
 use crate::ui::hud::parts::{chamfer_double_frame, mirrored_hazard_band};
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputEvent, InputState};
 use kanseito::network::{
     Ack,
     client::{Client, Status},
+    link::discovery,
 };
 use kanseito::schedule::ScheduleKind;
 use kanseito::scheduler::NoticeKind;
+use std::net::SocketAddrV4;
 use std::sync::Arc;
 
 fn text(ko: &'static str, ja: &'static str, zh: &'static str, en: &'static str) -> &'static str {
@@ -272,6 +274,12 @@ fn refresh(hub: &Rc<RefCell<Hub>>, s: Status, cx: &mut App) {
         }
     }
 }
+enum Search {
+    Idle,
+    Searching,
+    Done(Result<Vec<SocketAddrV4>, &'static str>),
+}
+
 struct Panel {
     client: Arc<Client>,
     status: Status,
@@ -285,6 +293,7 @@ struct Panel {
     busy: bool,
     error: String,
     identity: String,
+    search: Search,
     confirm_forget: bool,
     current: String,
     painted: Option<(String, bool)>,
@@ -315,6 +324,15 @@ impl Panel {
                 input
             }
         });
+        if !alarm {
+            cx.subscribe(&input, |p, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    p.identity.clear();
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         Self {
             client,
             status,
@@ -328,6 +346,7 @@ impl Panel {
             busy: false,
             error: String::new(),
             identity: String::new(),
+            search: Search::Idle,
             confirm_forget: false,
             current: String::new(),
             painted: None,
@@ -412,6 +431,88 @@ impl Panel {
         })
         .detach();
     }
+    fn search_lan(&mut self, cx: &mut Context<Self>) {
+        if self.busy || matches!(self.search, Search::Searching) {
+            return;
+        }
+        self.search = Search::Searching;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async { discovery::browse() }).await;
+            let _ = this.update(cx, |p, cx| {
+                p.search = Search::Done(result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn discovery_row(&self, cx: &mut Context<Self>) -> Div {
+        let status = match &self.search {
+            Search::Idle => text(
+                "초대와 지문 확인 필요",
+                "招待と指紋確認が必要",
+                "仍需邀请和指纹确认",
+                "Invite and fingerprint check required",
+            )
+            .into(),
+            Search::Searching => text("검색 중…", "検索中…", "正在搜索…", "Searching…").into(),
+            Search::Done(Err(_)) => text(
+                "검색 불가 · 초대를 입력하세요",
+                "検索不可 · 招待を入力してください",
+                "无法搜索，请输入邀请",
+                "Search unavailable. Enter an invite.",
+            )
+            .into(),
+            Search::Done(Ok(v)) if v.is_empty() => text(
+                "찾은 서버 없음",
+                "サーバーなし",
+                "未发现服务器",
+                "No servers found",
+            )
+            .into(),
+            Search::Done(Ok(found)) => {
+                let matches = discovery::matches_invite(&self.input.read(cx).value(), found);
+                let matched = text("초대와 일치", "招待と一致", "与邀请匹配", "In invite");
+                found
+                    .iter()
+                    .map(|addr| {
+                        if matches.contains(addr) {
+                            format!("{addr} ({matched})")
+                        } else {
+                            addr.to_string()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("  ·  ")
+            }
+        };
+        let status = gpui::SharedString::from(status);
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                self.button(
+                    3,
+                    text("LAN에서 찾기", "LAN で検索", "搜索局域网", "Find on LAN"),
+                )
+                .accessibility_id("lan-search")
+                .disabled(self.busy || matches!(self.search, Search::Searching))
+                .on_click(cx.listener(|p, _, _, cx| p.search_lan(cx))),
+            )
+            .child(
+                div()
+                    .id("lan-results")
+                    .role(gpui::Role::Status)
+                    .aria_label(status.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .hud_type(HudType::CodeSm)
+                    .child(status),
+            )
+    }
+
     fn control(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = HudTheme::normal();
         let mut body = div()
@@ -450,6 +551,7 @@ impl Panel {
                 )))
                 .child(invite)
                 .child(Input::new(&self.input).aria_label(invite))
+                .child(self.discovery_row(cx))
                 .child(text(
                     "일반 확인 외에 허용할 방식",
                     "許可する追加方式",
@@ -649,8 +751,14 @@ impl Panel {
                     })),
                 );
         }
-        body.child(div().text_color(t.danger).child(self.error.clone()))
-            .into_any_element()
+        let body = body.child(div().text_color(t.danger).child(self.error.clone()));
+        if self.status.device.is_empty() {
+            body.id("link-pairing")
+                .overflow_y_scrollbar()
+                .into_any_element()
+        } else {
+            body.into_any_element()
+        }
     }
     fn alert(&mut self, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = HudTheme::normal();

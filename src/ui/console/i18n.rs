@@ -175,6 +175,10 @@ catalog! {
     bind_hint: ["사설 IP:포트를 쉼표로 구분하세요. 방화벽과 라우터는 바꾸지 않습니다.", "プライベートIP:ポートをカンマで区切ります。ファイアウォールとルーターは変更しません。", "请用英文逗号分隔私有 IP:端口。不会修改防火墙和路由器。", "Separate private IP:port pairs with commas. Firewall and router are not changed."];
     apply: ["적용", "適用", "应用", "Apply"];
     bind_saved: ["접속 주소를 저장했습니다.", "接続アドレスを保存しました。", "已保存监听地址。", "Bind address saved."];
+    mdns_off: ["LAN 검색 꺼짐", "LAN 検索 オフ", "局域网发现已关闭", "LAN discovery OFF"];
+    mdns_on: ["LAN 검색 켜짐", "LAN 検索 オン", "局域网发现已开启", "LAN discovery ON"];
+    mdns_hint: ["이번 실행에만 사설 IPv4 주소와 포트를 알립니다.", "今回のみプライベート IPv4 とポートを公開します。", "仅本次运行公布私有 IPv4 地址和端口。", "Share private IPv4 and port for this session only."];
+    mdns_requires_lan: ["사설 LAN IPv4 주소로 수신해야 합니다.", "プライベート LAN の IPv4 で待ち受けてください。", "请先监听局域网私有 IPv4 地址。", "Bind a private LAN IPv4 address first."];
     one_time_invite: ["일회용 초대", "ワンタイム招待", "一次性邀请", "One-time invite"];
     invite_hint: ["5분 동안 한 번만 쓸 수 있습니다. 신뢰할 수 있는 별도 경로로 전달한 뒤 아래 요청 식별값을 양쪽에서 대조하세요.", "5分間に1回のみ使えます。信頼できる別経路で伝えた後、要求識別値を双方で照合してください。", "5 分钟内仅可使用一次。通过可信的其他途径传递后，请在双方核对请求标识。", "Valid once for 5 minutes. Send it over a trusted channel, then compare the request ID on both sides."];
     new_invite: ["초대 만들기", "招待を作成", "创建邀请", "Create invite"];
@@ -193,6 +197,10 @@ catalog! {
     no_requests: ["대기 중인 등록 요청이 없습니다. 수신 기기의 설정 → 서버 연결에서 초대를 입력하세요.", "待機中の登録要求はありません。受信機器の 設定 → サーバー接続 で招待を入力してください。", "暂无等待中的登记请求。请在接收设备的 设置 → 服务器连接 中输入邀请。", "No pending requests. Enter the invite on the device under Settings → Server link."];
     request_of(name): ["{name}의 등록 요청", "{name} の登録要求", "{name} 的登记请求", "Request from {name}"];
     request_id: ["요청 식별값", "要求識別値", "请求标识", "Request ID"];
+    responding: ["응답 중", "応答あり", "正在响应", "Responding"];
+    poll_stale: ["응답 지연", "応答遅延", "响应超时", "Stale"];
+    poll_times(start, last): ["요청 {start}  ·  마지막 조회 {last}", "要求 {start}  ·  最終照会 {last}", "请求 {start}  ·  上次查询 {last}", "Requested {start}  ·  Last poll {last}"];
+    expires_in(left): ["만료까지 {left}", "期限まで {left}", "剩余 {left}", "Expires in {left}"];
     requesting_device: ["요청 기기", "要求機器", "请求设备", "Device"];
     allowed_modes: ["허용 확인 방식", "許可する確認方式", "允许的确认方式", "Allowed dismissal"];
     fingerprint: ["기기 키 지문", "機器鍵フィンガープリント", "设备密钥指纹", "Device key fingerprint"];
@@ -588,6 +596,13 @@ pub fn right(r: &str) -> String {
 /// 서버 오류 코드를 문장으로. 코드는 함께 보여 준다.
 pub fn error_text(code: &str) -> String {
     let v = match code {
+        "MDNS_LAN_REQUIRED" => return mdns_requires_lan(),
+        "MDNS_FAILED" => [
+            "LAN 검색을 켤 수 없습니다. 초대는 그대로 사용할 수 있습니다.",
+            "LAN 検索を開始できません。招待は引き続き使えます。",
+            "无法开启局域网发现。仍可使用邀请。",
+            "Cannot start LAN discovery. Invitations still work.",
+        ],
         "FORBIDDEN" => [
             "권한이 없습니다.",
             "権限がありません。",

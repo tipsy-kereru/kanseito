@@ -449,6 +449,21 @@ fn late_poll_cannot_supersede_newer_sync_or_cross_suspension() {
 }
 
 #[test]
+fn discovery_is_operator_only_and_cannot_advertise_loopback() {
+    let dir = tempdir().unwrap();
+    let s = Server::open(dir.path()).unwrap();
+    let enable = json!({"op":"mdns", "enabled":true});
+    assert_eq!(s.operator(enable.clone()).unwrap_err(), "NOT_LISTENING");
+    s.operator(json!({"op":"bind","name":"127.0.0.1:0"}))
+        .unwrap();
+    assert!(s.command(Some("bot"), enable.clone(), now()).is_err());
+    assert_eq!(s.operator(enable).unwrap_err(), "MDNS_LAN_REQUIRED");
+    assert!(s.operator(json!({"op":"console"})).unwrap()["mdns"].is_null());
+    s.operator(json!({"op":"mdns","enabled":false})).unwrap();
+    assert!(s.operator(json!({"op":"invite"})).unwrap()["invite"].is_string());
+}
+
+#[test]
 fn revoked_and_unknown_devices_leave_no_presence() {
     let dir = tempdir().unwrap();
     let s = Server::open(dir.path()).unwrap();

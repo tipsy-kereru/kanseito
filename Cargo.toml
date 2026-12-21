@@ -13,6 +13,8 @@ gpui = { package = "gpui-pre", version = "=0.3.16" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit"] }
 notify-rust = "4.19.0"
 interprocess = "2.4.11"
+mdns-sd = { version = "0.12", default-features = false }
+if-addrs = "0.13"
 futures = "0.3"
 raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false, features = ["gif", "png"] }

@@ -72,6 +72,9 @@ pub(super) struct Device {
     claim: String,
     status: Status,
     pub(super) created: i64,
+    /// 조회 시각은 표시용, 응답 여부는 이 프로세스의 단조 시계로만 판단한다.
+    #[serde(skip)]
+    last_poll: Option<(i64, Instant)>,
     #[serde(default)]
     cert: Option<String>,
     #[serde(default)]
@@ -83,6 +86,13 @@ pub(super) struct Device {
 impl Device {
     fn pending_at(&self, now: i64) -> bool {
         self.status == Status::Pending && self.created + PENDING_TTL > now
+    }
+
+    fn responding(&self, tick: Instant) -> Option<bool> {
+        self.last_poll.map(|(_, last)| {
+            tick.checked_duration_since(last)
+                .is_some_and(|age| age < Duration::from_secs(65))
+        })
     }
 
     fn authorization(&self, now: i64) -> Result<(), &'static str> {
@@ -252,6 +262,7 @@ impl Shared {
             claim: b64e(&sha(&claim)),
             status: Status::Pending,
             created: now,
+            last_poll: None,
             cert: None,
             cert_hash: None,
             expires: None,
@@ -263,13 +274,20 @@ impl Shared {
     fn poll(&self, r: PollReq) -> Result<Value, Fail> {
         let claim = b64d(&r.claim).map_err(|_| bad("INVALID_REQUEST"))?;
         let h = b64e(&sha(&claim));
-        let now = now();
-        let book = self
+        let mut book = self
             .lock()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let now = now();
         Ok(
-            match book.devices.iter().find(|d| d.id == r.id && d.claim == h) {
-                Some(d) if d.pending_at(now) => json!({ "status": "pending" }),
+            match book
+                .devices
+                .iter_mut()
+                .find(|d| d.id == r.id && d.claim == h)
+            {
+                Some(d) if d.pending_at(now) => {
+                    d.last_poll = Some((now, Instant::now()));
+                    json!({ "status": "pending" })
+                }
                 Some(d) => match d.authorization(now) {
                     Ok(()) => json!({ "status": "approved", "cert": d.cert }),
                     Err("REVOKED") => json!({ "status": "revoked" }),
@@ -520,6 +538,7 @@ fn load_or_create_host(home: &Path) -> Result<(Vec<u8>, Vec<u8>), String> {
 pub struct Host {
     pub(super) shared: Arc<Shared>,
     rt: Option<tokio::runtime::Runtime>,
+    advertisements: Vec<super::discovery::Session>,
 }
 
 impl Host {
@@ -578,7 +597,28 @@ impl Host {
         Ok(Host {
             shared,
             rt: Some(rt),
+            advertisements: Vec::new(),
         })
+    }
+
+    pub(in crate::network) fn advertising(&self) -> Option<bool> {
+        self.shared
+            .addrs
+            .iter()
+            .any(|addr| super::discovery::private_bind(addr).is_some())
+            .then_some(!self.advertisements.is_empty())
+    }
+
+    pub(in crate::network) fn set_advertising(&mut self, enabled: bool) -> Result<(), String> {
+        if !enabled {
+            self.advertisements.clear();
+        } else if self.advertisements.is_empty() {
+            if self.advertising().is_none() {
+                return Err("MDNS_LAN_REQUIRED".into());
+            }
+            self.advertisements = super::discovery::advertise(&self.shared.addrs)?;
+        }
+        Ok(())
     }
 
     pub(in crate::network) fn watch_presence(
@@ -633,10 +673,10 @@ impl Host {
         })
     }
 
-    /// 승인 대기 중인 등록 요청: `{id, name, modes, fingerprint, tz}`.
+    /// 승인 대기 요청과 이번 실행 중의 조회 활동. 조회는 원래 만료 시각을 연장하지 않는다.
     pub fn pending(&self) -> Result<Vec<Value>, String> {
-        let now = now();
         let book = self.shared.lock()?;
+        let (now, tick) = (now(), Instant::now());
         book.devices
             .iter()
             .filter(|d| d.pending_at(now))
@@ -647,6 +687,10 @@ impl Host {
                     "modes": d.modes,
                     "fingerprint": fingerprint(&b64d(&d.key)?),
                     "tz": d.tz,
+                    "requestedAt": d.created,
+                    "lastPoll": d.last_poll.map(|(wall, _)| wall),
+                    "responding": d.responding(tick),
+                    "remainingSecs": d.created + PENDING_TTL - now,
                 }))
             })
             .collect()
@@ -661,6 +705,7 @@ impl Host {
             .iter_mut()
             .find(|d| d.id == id && d.pending_at(now))
             .ok_or("NOT_PENDING")?;
+        d.last_poll = None;
         if allow {
             let expires = now + CERT_TTL;
             let cert = pki::issue(&self.shared.key, &b64d(&d.key)?, id, now, expires)?;
@@ -686,6 +731,7 @@ impl Host {
             if d.status == Status::Revoked {
                 return Ok(());
             }
+            d.last_poll = None;
             d.status = Status::Revoked;
             self.shared.commit(&mut book, devices)?;
         }
@@ -696,10 +742,89 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        self.advertisements.clear();
         if let Some(rt) = self.rt.take() {
             rt.shutdown_timeout(Duration::from_secs(2));
         }
     }
+}
+
+#[test]
+fn only_valid_pending_polls_update_volatile_activity_without_extending_expiry() {
+    let home = tempfile::tempdir().unwrap();
+    let start = || {
+        Host::start(
+            home.path(),
+            "127.0.0.1:0",
+            Arc::new(|_, _, _| unreachable!()),
+        )
+        .unwrap()
+    };
+    let host = start();
+    let enroll = || {
+        let invite = super::decode_invite(&host.invite().unwrap()).unwrap();
+        let (_, public) = pki::new_device_key().unwrap();
+        host.shared
+            .enroll(EnrollReq {
+                invite: invite.s,
+                key: b64e(&public),
+                claim: b64e(&[1; 32]),
+                name: "A".into(),
+                modes: vec!["normal".into()],
+                tz: "UTC".into(),
+            })
+            .unwrap()
+    };
+    let id = enroll();
+    let poll = |host: &Host, id: &str, byte| {
+        host.shared
+            .poll(PollReq {
+                id: id.into(),
+                claim: b64e(&[byte; 32]),
+            })
+            .unwrap()
+    };
+    assert_eq!(poll(&host, &id, 2)["status"], "rejected");
+    assert_eq!(poll(&host, "missing", 1)["status"], "rejected");
+    let before = host.pending().unwrap().remove(0);
+    assert!(before["lastPoll"].is_null() && before["responding"].is_null());
+    assert_eq!(poll(&host, &id, 1)["status"], "pending");
+    let after = host.pending().unwrap().remove(0);
+    assert!(after["lastPoll"].is_i64());
+    assert_eq!(after["responding"], true);
+    assert_eq!(after["requestedAt"], before["requestedAt"]);
+    assert!(after["remainingSecs"].as_i64().unwrap() <= before["remainingSecs"].as_i64().unwrap());
+    {
+        let book = host.shared.lock().unwrap();
+        let d = &book.devices[0];
+        let (_, last) = d.last_poll.unwrap();
+        assert_eq!(
+            d.responding(last + Duration::from_millis(64_999)),
+            Some(true)
+        );
+        assert_eq!(d.responding(last + Duration::from_secs(65)), Some(false));
+    }
+    // A second enrollment persists the device list while the first request is still active.
+    let second = enroll();
+    drop(host);
+    let host = start();
+    let restored = host.pending().unwrap().remove(0);
+    assert_eq!(restored["requestedAt"], before["requestedAt"]);
+    assert!(restored["lastPoll"].is_null() && restored["responding"].is_null());
+    host.shared.lock().unwrap().devices[0].created = now() - PENDING_TTL;
+    assert_eq!(poll(&host, &id, 1)["status"], "rejected");
+    assert_eq!(host.approve(&id, true).unwrap_err(), "NOT_PENDING");
+    host.approve(&second, true).unwrap();
+    assert_eq!(poll(&host, &second, 1)["status"], "approved");
+    assert!(
+        host.shared
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .all(|d| d.last_poll.is_none())
+    );
+    assert!(host.pending().unwrap().is_empty());
 }
 
 #[test]

@@ -2678,6 +2678,30 @@ impl ConsoleView {
                 }
             },
         );
+        let advertising = self.snap.mdns.unwrap_or(false);
+        let discovery = self.button(
+            "lan-discovery",
+            if advertising {
+                tr::mdns_on()
+            } else {
+                tr::mdns_off()
+            },
+            (
+                None,
+                if advertising { Btn::Go } else { Btn::Plain },
+                self.snap.mdns.is_some() && !self.busy,
+            ),
+            window,
+            cx,
+            move |v, w, cx| {
+                v.send(
+                    serde_json::json!({"op":"mdns", "enabled":!advertising}),
+                    move |v, _, _, _| v.snap.mdns = Some(!advertising),
+                    w,
+                    cx,
+                );
+            },
+        );
         let invite_btn = self.button(
             "invite-new",
             tr::new_invite(),
@@ -2795,6 +2819,22 @@ impl ConsoleView {
                 div()
                     .flex()
                     .items_center()
+                    .gap(px(S3))
+                    .child(discovery)
+                    .child(txt(
+                        if self.snap.mdns.is_some() {
+                            tr::mdns_hint()
+                        } else {
+                            tr::mdns_requires_lan()
+                        },
+                        Ty::Micro,
+                        t.soft,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
                     .justify_between()
                     .child(txt(tr::one_time_invite(), Ty::Sub, t.ink))
                     .child(invite_btn),
@@ -2802,10 +2842,22 @@ impl ConsoleView {
             .child(txt(tr::invite_hint(), Ty::Caption, t.soft))
             .child(invite_box)
             .child(kv(tr::scope_label(), tr::scope_value(), t.ink, &t))
-            .child(kv(tr::private_label(), tr::not_allowed(), t.amber, &t));
+            .child(kv(tr::private_label(), tr::not_allowed(), t.amber, &t))
+            .id("link-server")
+            .overflow_y_scrollbar();
         let pending = self.snap.pending.clone();
         let mut cards = Vec::new();
         for (i, p) in pending.iter().enumerate() {
+            let (activity, color) = match p.responding {
+                Some(true) => (tr::responding(), t.done),
+                Some(false) => (tr::poll_stale(), t.amber),
+                None => (tr::status_unknown(), t.soft),
+            };
+            let stamp = |s: Option<i64>| local_time(s.and_then(|s| Timestamp::from_second(s).ok()));
+            let times = tr::poll_times(stamp(p.requested_at), stamp(p.last_poll));
+            let expiry = p
+                .remaining_secs
+                .map(|s| tr::expires_in(format!("{:02}:{:02}", s / 60, s % 60)));
             let pa = p.clone();
             let approve = self.button(
                 &format!("pend-ok-{i}"),
@@ -2840,7 +2892,19 @@ impl ConsoleView {
                     .border_color(t.line)
                     .id(SharedString::from(format!("pend-card-{i}")))
                     .role(Role::Group)
-                    .aria_label(tr::request_of(p.name.as_deref().unwrap_or(&p.id)))
+                    .aria_label(format!(
+                        "{} · {activity} · {times} · {}",
+                        tr::request_of(p.name.as_deref().unwrap_or(&p.id)),
+                        expiry.as_deref().unwrap_or_default()
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .child(badge(activity, color))
+                            .children(expiry.map(|s| txt(s, Ty::Caption, t.ink))),
+                    )
+                    .child(txt(times, Ty::Caption, t.ink))
                     .child(txt(tr::request_id(), Ty::Micro, t.soft))
                     .child(txt(p.id.clone(), Ty::Section, t.amber))
                     .child(kv(

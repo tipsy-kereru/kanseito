@@ -46,6 +46,17 @@ impl Runtime {
         }
     }
 
+    /// 관리 채널도 서버를 소유하므로 앱 종료 때 Drop에만 의존할 수 없다.
+    pub fn stop_discovery(&self) {
+        if let Some(server) = &self.server
+            && server
+                .operator(serde_json::json!({"op":"mdns", "enabled":false}))
+                .is_err()
+        {
+            eprintln!("kanseito: failed to stop LAN discovery");
+        }
+    }
+
     /// 지금 켜져 있는 모드.
     pub fn active(&self) -> Mode {
         self.startup.active

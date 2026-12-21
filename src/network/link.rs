@@ -3,6 +3,7 @@
 //! 기기 키는 기기에서 만들고, 운영자 승인 후 서버가 기기 인증서를 발급한다. 이후 요청은 상호 TLS로만 받는다.
 //! 관리·CLI 경로는 기기 네트워크에 두지 않는다. 자격은 `secret`(OS 키)로 봉인해 `<home>/link/`에 둔다.
 //! 오류 문자열 중 대문자 코드(`PENDING`, `REJECTED`, `INVITE_INVALID` 등)는 호출 측이 번역한다.
+pub mod discovery;
 mod host;
 mod peer;
 mod pki;

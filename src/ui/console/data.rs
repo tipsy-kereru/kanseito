@@ -62,6 +62,7 @@ pub fn listening_bind(bind: &Option<String>) -> Option<&str> {
 pub struct Snapshot {
     #[serde(default)]
     pub bind: Option<String>,
+    pub mdns: Option<bool>,
     #[serde(default, deserialize_with = "nd")]
     pub devices: Vec<Device>,
     #[serde(default, deserialize_with = "nd")]
@@ -332,6 +333,10 @@ pub struct Pending {
     pub tz: Option<String>,
     #[serde(default)]
     pub fingerprint: Option<String>,
+    pub requested_at: Option<i64>,
+    pub last_poll: Option<i64>,
+    pub responding: Option<bool>,
+    pub remaining_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
