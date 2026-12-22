@@ -360,6 +360,11 @@ fn refresh(hub: &Rc<RefCell<Hub>>, s: Status, cx: &mut App) {
                         size(px(w), px(h)),
                         cx,
                     ))),
+                    kind: if alarm {
+                        alert_kind()
+                    } else {
+                        WindowKind::Normal
+                    },
                     focus: !alarm,
                     is_resizable: !alarm,
                     is_minimizable: !alarm,

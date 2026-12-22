@@ -3235,6 +3235,16 @@ fn configure_approval_popup_window(window: &Window) {
 #[cfg(not(any(windows, target_os = "macos")))]
 fn configure_approval_popup_window(_window: &Window) {}
 
+/// 알림창 종류. macOS는 다른 앱의 전체 화면 위에 비활성 패널(`PopUp`)만 보인다. Windows의 `PopUp`은 Alt+Tab에서
+/// 빠지므로 보통 창을 쓴다.
+fn alert_kind() -> WindowKind {
+    if cfg!(target_os = "macos") {
+        WindowKind::PopUp
+    } else {
+        WindowKind::Normal
+    }
+}
+
 /// 미니 바와 확인이 필요한 알림창을 다른 창 위에 둔다. 포커스는 가져오지 않는다.
 #[cfg(windows)]
 fn keep_on_top(window: &Window) {
@@ -3857,7 +3867,7 @@ fn open_pin_window(
                 cx,
             ))),
             window_decorations: Some(WindowDecorations::Client),
-            kind: WindowKind::Normal,
+            kind: alert_kind(),
             // 키 입력을 가로채지 않는다: 사용자가 창을 눌러 활성화한 뒤 입력한다.
             focus: false,
             show: true,
@@ -3938,7 +3948,7 @@ fn open_popup(
             kind: if dispatch.red {
                 WindowKind::PopUp
             } else {
-                WindowKind::Normal
+                alert_kind()
             },
             // 입력 중이던 Esc·Space가 알림을 닫지 않게 포커스를 가져오지 않는다.
             focus: false,
