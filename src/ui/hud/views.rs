@@ -19,6 +19,7 @@ use kanseito::model::{MAX_RETRIES, PauseReason, Phase};
 use kanseito::settings::Settings;
 use kanseito::store::{CommandSpec, HistoryEntry, Timer};
 
+use super::super::guide::{self, Target};
 use super::super::model::{self, Done};
 use super::debug_notify;
 use super::fonts::{HudText, HudType, mixed, mixed_highlighted};
@@ -525,12 +526,13 @@ fn action_buttons(
         } else {
             HudButton::new(format!("btn-pause-{id}"), tr::pause(), "PAUSE")
         };
-        out.push(mk(
+        let btn = mk(
             btn,
             &focuses[3],
             format!("pause-{id}"),
             MainAction::PauseOrResume(id.to_string()),
-        ));
+        );
+        out.push(guide::mark(Target::Pause, btn));
     }
     out.push(mk(
         HudButton::new(format!("btn-rm-{id}"), tr::delete_menu(), "DELETE").danger(),

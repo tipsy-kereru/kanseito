@@ -25,6 +25,7 @@ use kanseito::settings::{
 };
 use kanseito::store::{CommandSpec, Store, Timer};
 
+use super::super::guide::{self, Target};
 use super::super::model::{self, Done, Kind};
 use super::super::sound::{self, SoundCue};
 use super::fonts::{HudText, HudType, mixed};
@@ -446,6 +447,13 @@ impl HudFormView {
         }
     }
 
+    /// 새 타이머에 꼭 필요한 제목과 시간을 적었는지. 형식은 저장할 때 검사한다.
+    pub fn required_filled(&self, cx: &App) -> bool {
+        [&self.title, &self.when]
+            .iter()
+            .all(|s| !s.read(cx).value().trim().is_empty())
+    }
+
     pub fn edit_id(&self) -> Option<&str> {
         self.edit.as_ref().map(|(id, _)| id.as_str())
     }
@@ -849,7 +857,7 @@ impl Render for HudFormView {
                         .theme(t),
                     )
                     .when(title_bad, |d| d.child(error_caption(err_str.unwrap(), &t)));
-                body = body.child(form_field_row(tr::title(), "TITLE", true, title_box, &t));
+                let title_row = form_field_row(tr::title(), "TITLE", true, title_box, &t);
 
                 // 시간 / 간격 / 시각 + 시계 아이콘 시간 피커 버튼(UC-18, UC-18b)
                 let (when_ko, when_en, when_hint, picker_aria) = match kind {
@@ -924,7 +932,17 @@ impl Render for HudFormView {
                     .when(self.picker.open, |d| {
                         d.child(self.render_picker_popover(window, cx))
                     });
-                body = body.child(when_group);
+                body = body.child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .children(guide::probe(Target::Form))
+                        .child(title_row)
+                        .child(when_group),
+                );
 
                 // 알람 요일 토글
                 if kind == Kind::Alarm {
@@ -2224,6 +2242,7 @@ pub struct SettingsDialogView {
     alert_editor: AlertEditor,
     preview_focus: [FocusHandle; 2],
     last_preview: Option<(SoundCue, usize)>,
+    guide_focus: FocusHandle,
     cancel_focus: FocusHandle,
     save_focus: FocusHandle,
     // 작동 모드(NET-02). 판정은 `mode::verdict`/`mode::switch`가 하고 이 화면은 보여 주기만 한다.
@@ -2316,6 +2335,7 @@ impl SettingsDialogView {
             alert_editor: AlertEditor::new(cx),
             preview_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             last_preview: None,
+            guide_focus: cx.focus_handle().tab_stop(true),
             cancel_focus,
             save_focus,
             home: home.to_path_buf(),
@@ -2338,6 +2358,10 @@ impl SettingsDialogView {
         &self.save_focus
     }
 
+    pub fn guide_focus(&self) -> &FocusHandle {
+        &self.guide_focus
+    }
+
     pub fn focus_order(&self, cx: &App) -> Vec<FocusHandle> {
         let mut out = Vec::with_capacity(30);
         out.extend(self.language_focus.iter().cloned());
@@ -2357,6 +2381,7 @@ impl SettingsDialogView {
                 out.push(self.mode_apply_focus.clone());
             }
         }
+        out.push(self.guide_focus.clone());
         out.push(self.cancel_focus.clone());
         if !switching {
             out.push(self.save_focus.clone());
@@ -2661,10 +2686,11 @@ impl SettingsDialogView {
         if cx.global::<Runtime>().switching {
             return None;
         }
-        // 작동 모드는 `mode::switch`로만 바뀐다. 열어 둔 사이 바뀐 값을 이 저장이 되돌리지 않게 디스크 값을 따른다.
+        // 작동 모드(`mode::switch`)와 가이드 완료 기록은 다른 곳에서 바뀐다. 이 저장이 되돌리지 않게 디스크 값을 따른다.
         let on_disk = settings::load(dir);
         if on_disk.error.is_none() {
             self.draft.mode = on_disk.settings.mode;
+            self.draft.guide_seen = on_disk.settings.guide_seen.clone();
         }
         let disk_mode = on_disk
             .error

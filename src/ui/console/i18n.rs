@@ -57,6 +57,7 @@ catalog! {
     pairing: ["기기 연결", "機器接続", "设备连接", "Pairing"];
     editing: ["예약 편집", "予約編集", "编辑预约", "EDIT"];
     new_schedule: ["새 예약", "新規予約", "新预约", "NEW"];
+    applied: ["적용됨", "適用済み", "已应用", "Applied"];
     back: ["← 관제로", "← 管制へ", "← 返回监控", "← Console"];
     add_schedule: ["예약 추가", "予約追加", "添加预约", "Add schedule"];
     automation: ["자동화", "自動化", "自动化", "Automation"];
@@ -459,7 +460,7 @@ pub fn sched_state(s: SchedState) -> String {
             "Release in transit",
         ]),
         SchedState::Delivering => delivering(),
-        SchedState::Applied => pick(["적용됨", "適用済み", "已应用", "Applied"]),
+        SchedState::Applied => applied(),
         SchedState::Ended(state) => occ_status(state, None, None).0,
         SchedState::NoRecord => pick(["기록 없음", "記録なし", "无记录", "No record"]),
     }

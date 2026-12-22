@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::guide::Facts;
 use crate::ui::hud::parts::{HudToggle, alert_frame, mirrored_hazard_band};
 use gpui_component::input::{Input, InputState};
 use kanseito::network::{
@@ -29,8 +30,27 @@ fn reconnect() -> &'static str {
         "Reconnect to enter PIN",
     )
 }
-pub(super) fn title() -> &'static str {
+pub(crate) fn title() -> &'static str {
     text("서버 연결", "サーバー接続", "连接服务器", "Server link")
+}
+pub(crate) fn agree() -> &'static str {
+    text(
+        "동의하고 연결",
+        "同意して接続",
+        "同意并连接",
+        "Agree and connect",
+    )
+}
+pub(crate) fn confirm() -> &'static str {
+    text("확인", "確認", "确认", "Confirm")
+}
+pub(crate) fn allow_links() -> &'static str {
+    text(
+        "이 PC에서 초대 링크 열기 허용",
+        "このPCで招待リンクを有効化",
+        "允许在此电脑上打开邀请链接",
+        "Enable invite links on this PC",
+    )
 }
 /// HUD 서버 배정 칸과 연결 창이 같은 분류를 쓴다. 첫 동기화 전에도 기록된 오류를 그대로 드러낸다.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -197,6 +217,25 @@ pub(super) fn init(
 pub(super) fn summary(cx: &App) -> Option<Rc<Status>> {
     cx.try_global::<Shared>()?.0.borrow().summary.clone()
 }
+/// 메인 창이 읽는 클라이언트 가이드 상태.
+pub(super) fn guide_facts(cx: &App) -> Facts {
+    let (paired, view) = cx.try_global::<Shared>().map_or((false, None), |s| {
+        let hub = s.0.borrow();
+        (
+            hub.summary.as_ref().is_some_and(|s| !s.device.is_empty()),
+            hub.view.as_ref().and_then(|v| v.upgrade()),
+        )
+    });
+    match view {
+        Some(v) => v.read(cx).guide_facts(),
+        None => Facts::Client {
+            panel: false,
+            offer: false,
+            allow: false,
+            paired,
+        },
+    }
+}
 
 /// Opening a URL only presents the verified target; it never submits an enrollment.
 pub(crate) fn open_invite(ticket: String, cx: &mut App) {
@@ -346,6 +385,9 @@ fn refresh(hub: &Rc<RefCell<Hub>>, s: Status, cx: &mut App) {
                         window.on_window_should_close(cx, |_, _| false);
                     }
                     let view = cx.new(|cx| Panel::new(c, initial, alarm, window, cx));
+                    if alarm {
+                        guide::yield_to(&view, cx);
+                    }
                     if let Some(offer) = offer {
                         view.update(cx, |p, cx| {
                             p.offer(offer, !p.status.device.is_empty());
@@ -433,6 +475,10 @@ impl Panel {
                 input
             }
         });
+        if !alarm {
+            // 창을 닫으면 메인 창의 안내가 앞 단계로 돌아간다.
+            cx.on_release(|_, cx| guide::refresh(cx)).detach();
+        }
         Self {
             client,
             status,
@@ -476,6 +522,25 @@ impl Panel {
             self.server = false;
             self.error.clear();
             self.invitation = Some(offer);
+        }
+    }
+
+    /// 초대 링크를 열려면 먼저 이 PC에 등록해야 하는지. 테스트 폴더에서는 등록하지 않는다.
+    #[cfg(windows)]
+    fn can_allow_links(&self) -> bool {
+        self.invitation.is_none() && std::env::var_os("KANSEITO_HOME").is_none()
+    }
+
+    fn guide_facts(&self) -> Facts {
+        #[cfg(windows)]
+        let allow = self.can_allow_links() && !self.links_enabled;
+        #[cfg(not(windows))]
+        let allow = false;
+        Facts::Client {
+            panel: true,
+            offer: self.invitation.is_some(),
+            allow,
+            paired: !self.status.device.is_empty(),
         }
     }
 
@@ -698,9 +763,11 @@ impl Panel {
                         .id("link-target")
                         .role(gpui::Role::Status)
                         .aria_label(target.clone())
+                        .relative()
                         .hud_type(HudType::CodeSm)
                         .text_color(t.amber)
-                        .child(target),
+                        .child(target)
+                        .children(guide::probe(Target::Offer)),
                 )
                 .child(self.discovery_row(cx))
                 .child(text(
@@ -741,7 +808,7 @@ impl Panel {
                     "Server-locked alerts wait for a release, even offline.",
                 )));
             #[cfg(windows)]
-            if self.invitation.is_none() && std::env::var_os("KANSEITO_HOME").is_none() {
+            if self.can_allow_links() {
                 let label = if self.links_enabled {
                     text(
                         "초대 링크를 열 수 있습니다.",
@@ -750,14 +817,10 @@ impl Panel {
                         "Invite links enabled.",
                     )
                 } else {
-                    text(
-                        "이 PC에서 초대 링크 열기 허용",
-                        "このPCで招待リンクを有効化",
-                        "允许在此电脑上打开邀请链接",
-                        "Enable invite links on this PC",
-                    )
+                    allow_links()
                 };
-                body = body.child(
+                body = body.child(guide::mark(
+                    Target::Allow,
                     self.button(4, label)
                         .disabled(self.busy || self.links_enabled)
                         .on_click(cx.listener(|p, _, _, cx| {
@@ -778,51 +841,47 @@ impl Panel {
                             }
                             cx.notify();
                         })),
-                );
+                ));
             }
             if self.invitation.is_some() {
                 body = body.child(
                     div()
                         .flex()
                         .gap_2()
-                        .child(
-                            self.button(
-                                2,
-                                text(
-                                    "동의하고 연결",
-                                    "同意して接続",
-                                    "同意并连接",
-                                    "Agree and connect",
-                                ),
-                            )
-                            .go()
-                            .on_click(cx.listener(|p, _, _, cx| {
-                                let name = p.name.read(cx).value().trim().to_owned();
-                                if name.is_empty() {
-                                    p.error = text(
-                                        "기기 이름을 입력하세요.",
-                                        "端末名を入力してください。",
-                                        "请输入设备名称。",
-                                        "Enter a device name.",
-                                    )
-                                    .into();
-                                    cx.notify();
-                                    return;
-                                }
-                                let Some(invite) = p.invitation.as_ref().map(|i| i.ticket.clone())
-                                else {
-                                    return;
-                                };
-                                let mut modes = vec![Ack::Normal];
-                                if p.pin {
-                                    modes.push(Ack::Pin)
-                                }
-                                if p.server {
-                                    modes.push(Ack::Server)
-                                }
-                                p.perform(cx, move |c| c.enroll(&invite, &name, modes).map(|_| ()));
-                            })),
-                        )
+                        .child(guide::mark(
+                            Target::Agree,
+                            self.button(2, agree())
+                                .go()
+                                .on_click(cx.listener(|p, _, _, cx| {
+                                    let name = p.name.read(cx).value().trim().to_owned();
+                                    if name.is_empty() {
+                                        p.error = text(
+                                            "기기 이름을 입력하세요.",
+                                            "端末名を入力してください。",
+                                            "请输入设备名称。",
+                                            "Enter a device name.",
+                                        )
+                                        .into();
+                                        cx.notify();
+                                        return;
+                                    }
+                                    let Some(invite) =
+                                        p.invitation.as_ref().map(|i| i.ticket.clone())
+                                    else {
+                                        return;
+                                    };
+                                    let mut modes = vec![Ack::Normal];
+                                    if p.pin {
+                                        modes.push(Ack::Pin)
+                                    }
+                                    if p.server {
+                                        modes.push(Ack::Server)
+                                    }
+                                    p.perform(cx, move |c| {
+                                        c.enroll(&invite, &name, modes).map(|_| ())
+                                    });
+                                })),
+                        ))
                         .child(
                             self.button(4, text("취소", "キャンセル", "取消", "Cancel"))
                                 .on_click(cx.listener(|p, _, _, cx| {
@@ -1155,7 +1214,7 @@ impl Panel {
         });
         if slot.ack != Ack::Server {
             controls = controls.child(
-                self.button(1, text("확인", "確認", "确认", "Confirm"))
+                self.button(1, confirm())
                     .go()
                     .disabled(
                         self.busy || !a.shown || (slot.ack == Ack::Pin && !self.status.online),
@@ -1176,10 +1235,17 @@ impl Panel {
 impl Render for Panel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.alarm {
-            self.alert(w, cx)
-        } else {
-            self.control(cx)
+            return self.alert(w, cx);
         }
+        if guide::active() {
+            guide::sync(Place::Panel, &self.guide_facts(), false, cx);
+        }
+        div()
+            .relative()
+            .size_full()
+            .child(self.control(cx))
+            .children(guide::overlay(Place::Panel))
+            .into_any_element()
     }
 }
 

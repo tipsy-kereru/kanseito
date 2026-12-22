@@ -4,6 +4,7 @@ use crate::ui::hud::i18n as tr;
 mod console;
 pub(crate) mod deep_link;
 mod gallery;
+mod guide;
 mod hud;
 mod model;
 mod runtime;

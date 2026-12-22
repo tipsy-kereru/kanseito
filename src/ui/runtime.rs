@@ -57,6 +57,11 @@ impl Runtime {
         }
     }
 
+    /// 관제창을 열 수 있는지.
+    pub fn has_server(&self) -> bool {
+        self.server.is_some()
+    }
+
     /// 지금 켜져 있는 모드.
     pub fn active(&self) -> Mode {
         self.startup.active

@@ -7,7 +7,7 @@
 mod data;
 mod draw;
 mod fonts;
-mod i18n;
+pub(super) mod i18n;
 mod view;
 
 use gpui::{
@@ -32,6 +32,15 @@ enum Slot {
 
 struct Single(Rc<Cell<Slot>>);
 impl Global for Single {}
+
+/// 관제창이 떠 있거나 뜨는 중인지.
+pub fn is_open(cx: &App) -> bool {
+    match cx.try_global::<Single>().map(|s| s.0.get()) {
+        Some(Slot::Opening) => true,
+        Some(Slot::Open(h)) => cx.windows().contains(&h),
+        _ => false,
+    }
+}
 
 /// 관제창을 열고, 이미 열려 있으면 앞으로 가져온다. `host_error`는 서버 시작 실패 사유이며 창에 계속 표시한다.
 pub fn open(cx: &mut App, call: Call, host_error: Option<String>) {

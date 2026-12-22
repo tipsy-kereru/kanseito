@@ -55,6 +55,51 @@ fn language_round_trips_without_losing_legacy_preferences() {
 }
 
 #[test]
+fn finished_guides_are_kept_per_mode_and_never_touch_an_unreadable_file() {
+    let d = dir();
+    settings::mark_guide_seen(d.path(), Mode::Server).unwrap();
+    let p = settings::path(d.path());
+    let mut v: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+    assert_eq!(v["guideSeen"], json!(["server"]));
+    // 가이드 기록이 작동 모드를 정해 버리면 안 된다.
+    assert!(v.get("mode").is_none());
+    v["future"] = json!(1);
+    fs::write(&p, v.to_string()).unwrap();
+    settings::mark_guide_seen(d.path(), Mode::Server).unwrap();
+    settings::mark_guide_seen(d.path(), Mode::Local).unwrap();
+    let s = settings::load(d.path()).settings;
+    assert_eq!(s.guide_seen, [Mode::Server, Mode::Local]);
+    assert_eq!(s.extra["future"], 1);
+
+    let bad = br#"{"language":"jp"}"#;
+    fs::write(&p, bad).unwrap();
+    settings::mark_guide_seen(d.path(), Mode::Client).unwrap();
+    assert_eq!(fs::read(&p).unwrap(), bad);
+    assert_eq!(files(d.path()), ["settings.json"]);
+}
+
+#[test]
+fn first_install_language_follows_the_preferred_supported_language() {
+    for (tags, want) in [
+        (&["ko-KR", "en-US"][..], UiLang::Ko),
+        (&["ja"], UiLang::Ja),
+        (&["zh-Hans-CN"], UiLang::Zh),
+        (&["zh_TW.UTF-8"], UiLang::Zh),
+        (&["EN-nz"], UiLang::En),
+        (&["fr-FR", "ja-JP"], UiLang::Ja),
+        (&["fr-FR"], UiLang::En),
+        (&[], UiLang::En),
+    ] {
+        let got = settings::first_supported(tags.iter().map(|t| t.to_string()));
+        assert_eq!(got, want, "{tags:?}");
+    }
+    // 언어를 정한 적 없는 예전 설정 파일은 보던 한국어를 유지한다.
+    let d = dir();
+    fs::write(settings::path(d.path()), r#"{"closeAction":"quit"}"#).unwrap();
+    assert_eq!(settings::load(d.path()).settings.language, UiLang::Ko);
+}
+
+#[test]
 fn invalid_language_is_preserved_until_save_then_backed_up() {
     let d = dir();
     let p = settings::path(d.path());
@@ -82,7 +127,15 @@ fn missing_file_gives_current_behavior_defaults() {
     let d = dir();
     let Loaded { settings: s, error } = settings::load(d.path());
     assert_eq!(error, None);
-    assert_eq!(s, Settings::default());
+    // 언어만 실행하는 PC의 시스템 언어를 따른다.
+    let language = s.language;
+    assert_eq!(
+        s,
+        Settings {
+            language,
+            ..Default::default()
+        }
+    );
     assert_eq!(s.close_action, CloseAction::Tray);
     assert!(s.reuse_finished);
     assert!(s.auto_approval_popup, "N14: 외부 명령 승인 팝업 기본 켜짐");

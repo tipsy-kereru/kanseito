@@ -7,6 +7,7 @@ use super::data::{
 use super::draw::{self, DISABLED, RADIUS, S1, S2, S3, S4, S6, Theme};
 use super::fonts::{self, HudText, Ty};
 use super::i18n::{self as tr, Lang};
+use crate::ui::guide::{self, Page, Place, Target};
 use crate::ui::runtime::{self, Runtime};
 use gpui::prelude::*;
 use gpui::{
@@ -403,6 +404,7 @@ impl ConsoleView {
                 cx.notify();
             }
         }));
+        cx.on_release(|_, cx| guide::refresh(cx)).detach();
         let poll = cx.spawn(async move |this, cx| {
             loop {
                 let Ok((seq, call)) = this.update(cx, |v, _| v.fetch_job()) else {
@@ -467,6 +469,29 @@ impl ConsoleView {
             pin_task: None,
             preview_task: None,
         }
+    }
+
+    /// 이 창에서 보이는 상태로 첫 사용 가이드를 맞춘다. 첫 응답 전에는 기기 수를 모르므로 기다린다.
+    fn sync_guide(&self, cx: &mut Context<Self>) {
+        if !self.loaded || !guide::active() {
+            return;
+        }
+        let facts = guide::Facts::Console(guide::ConsoleFacts {
+            page: match self.screen {
+                Screen::Console => Page::Home,
+                Screen::Editor => Page::Editor,
+                Screen::Link => Page::Link,
+                Screen::Agent => Page::Agent,
+            },
+            listening: listening_bind(&self.snap.bind).is_some(),
+            invites: self.snap.invites.len(),
+            copyable: !self.links.is_empty(),
+            copied: self.notice.as_ref().is_some_and(|n| n.invite.is_some()),
+            devices: self.snap.devices.len(),
+            schedules: self.snap.schedules.len(),
+        });
+        let blocked = self.modal.is_some() || self.host_error.is_some();
+        guide::sync(Place::Console, &facts, blocked, cx);
     }
 
     // ───── 동기화 ─────
@@ -1720,7 +1745,11 @@ impl ConsoleView {
             )
             .children(warns)
             .children(self.receipt(&dv, window, cx))
-            .child(self.schedule_table(&dv, window, cx))
+            .child(
+                self.schedule_table(&dv, window, cx)
+                    .relative()
+                    .children(guide::probe(Target::Schedules)),
+            )
             .child(
                 div()
                     .flex()
@@ -2577,6 +2606,7 @@ impl ConsoleView {
             cx,
             |v, w, cx| v.save(w, cx),
         );
+        let save = guide::mark(Target::Compose, save);
         let form = div()
             .id("ed-form")
             .flex()
@@ -2860,7 +2890,9 @@ impl ConsoleView {
                         window,
                         cx,
                     )))
-                    .child(apply),
+                    .child(apply)
+                    .relative()
+                    .children(guide::probe(Target::Bind)),
             )
             .child(txt(tr::bind_hint(), Ty::Micro, t.soft))
             .child(
@@ -2889,7 +2921,7 @@ impl ConsoleView {
                     .items_center()
                     .justify_between()
                     .child(txt(tr::one_time_invite(), Ty::Sub, t.ink))
-                    .child(invite_btn),
+                    .child(guide::mark(Target::Invite, invite_btn)),
             )
             .child(txt(tr::invite_hint(), Ty::Caption, t.soft))
             .child(kv(tr::scope_label(), tr::scope_value(), t.ink, &t))
@@ -2918,7 +2950,7 @@ impl ConsoleView {
             let can_copy = self.links.contains_key(&id);
             if can_copy {
                 let key = id.clone();
-                actions = actions.child(self.button(
+                let copy = self.button(
                     &format!("copy-link-{i}"),
                     tr::copy(),
                     (None, Btn::Plain, !self.busy),
@@ -2934,7 +2966,8 @@ impl ConsoleView {
                             cx.notify();
                         }
                     },
-                ));
+                );
+                actions = actions.child(guide::mark(Target::Copy, copy));
             }
             let ttl = tr::expires_in(format!("{:02}:{:02}", left / 60, left % 60));
             cards.push(
@@ -3160,7 +3193,15 @@ impl ConsoleView {
                     .min_h_0()
                     .gap(px(S6))
                     .child(server)
-                    .child(requests),
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(requests)
+                            .children(guide::probe(Target::Devices)),
+                    ),
             )
     }
 
@@ -3887,16 +3928,18 @@ impl ConsoleView {
 
 impl Render for ConsoleView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_guide(cx);
         let t = draw::theme();
         let back = |v: &mut Self, window: &Window, cx: &mut Context<Self>| {
-            v.button(
+            let back = v.button(
                 "nav-back",
                 tr::back(),
                 (None, Btn::Plain, true),
                 window,
                 cx,
                 |v, _, cx| v.go(Screen::Console, cx),
-            )
+            );
+            guide::mark(Target::Back, back)
         };
         let (sub, actions, body) = match self.screen {
             Screen::Console => {
@@ -3949,7 +3992,12 @@ impl Render for ConsoleView {
                 // 저장 뒤 자동 복귀 직후의 클릭이 서버 중지로 가는 일을 막는다.
                 (
                     None,
-                    vec![stop, add, agent, link],
+                    vec![
+                        stop,
+                        guide::mark(Target::NavAdd, add),
+                        agent,
+                        guide::mark(Target::NavLink, link),
+                    ],
                     self.console(window, cx).into_any_element(),
                 )
             }
@@ -4048,6 +4096,7 @@ impl Render for ConsoleView {
             .child(body)
             .child(footer)
             .children(modal)
+            .children(guide::overlay(Place::Console))
     }
 }
 

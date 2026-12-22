@@ -2,6 +2,7 @@
 //!
 //! 규약:
 //! - 파일이 없거나 필드가 빠지면 기본값(`#[serde(default)]`). 기본값은 N12 이전 동작과 같다.
+//!   단, 파일이 없으면(첫 설치) 언어는 시스템 표시 언어를 따르고 처음 저장할 때 그 값으로 굳는다.
 //! - 알 수 없는 최상위 필드는 `extra`에 보존해 다시 저장할 때 그대로 쓴다(새 버전이 쓴 필드를 이전
 //!   버전이 지우지 않게). 종류별 알림 객체(`KindNotify`) 안의 알 수 없는 필드는 무시한다(저장 시 빠짐).
 //! - 읽기·파싱 실패는 기본값 + 오류 문자열(`Loaded::error`)이고 파일은 건드리지 않는다. 그 상태에서
@@ -36,6 +37,22 @@ pub enum UiLang {
     Ja,
     Zh,
     En,
+}
+
+/// 선호 순서대로 처음 지원하는 언어. 하나도 없으면 영어.
+pub fn first_supported(tags: impl IntoIterator<Item = String>) -> UiLang {
+    tags.into_iter()
+        .find_map(|tag| {
+            let primary = tag.split(['-', '_']).next()?.to_ascii_lowercase();
+            match primary.as_str() {
+                "ko" => Some(UiLang::Ko),
+                "ja" => Some(UiLang::Ja),
+                "zh" => Some(UiLang::Zh),
+                "en" => Some(UiLang::En),
+                _ => None,
+            }
+        })
+        .unwrap_or(UiLang::En)
 }
 
 /// 창 닫기(X) 동작.
@@ -292,6 +309,9 @@ pub struct Settings {
     /// 파일에 명시된 작동 모드. 적용할 모드는 `effective_mode`로 구한다.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<Mode>,
+    /// 첫 사용 가이드를 끝냈거나 건너뛴 모드.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub guide_seen: Vec<Mode>,
     /// 알 수 없는 최상위 필드(보존).
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -306,6 +326,7 @@ impl Default for Settings {
             notify: KindDefaults::default(),
             auto_approval_popup: true,
             mode: None,
+            guide_seen: Vec::new(),
             extra: Map::new(),
         }
     }
@@ -373,7 +394,10 @@ fn read(dir: &Path) -> std::result::Result<Option<Settings>, String> {
 pub fn load(dir: &Path) -> Loaded {
     match read(dir) {
         Ok(s) => Loaded {
-            settings: s.unwrap_or_default(),
+            settings: s.unwrap_or_else(|| Settings {
+                language: first_supported(sys_locale::get_locales()),
+                ..Default::default()
+            }),
             error: None,
         },
         Err(e) => Loaded {
@@ -381,6 +405,19 @@ pub fn load(dir: &Path) -> Loaded {
             error: Some(e),
         },
     }
+}
+
+/// `mode`의 첫 사용 가이드를 끝냈다고 기록한다. 읽을 수 없는 설정은 옮기거나 덮어쓰지 않는다.
+pub fn mark_guide_seen(dir: &Path, mode: Mode) -> Result<()> {
+    let Loaded {
+        mut settings,
+        error,
+    } = load(dir);
+    if error.is_some() || settings.guide_seen.contains(&mode) {
+        return Ok(());
+    }
+    settings.guide_seen.push(mode);
+    save(dir, &settings)
 }
 
 /// 원자적 저장. 대상 디렉터리가 없으면 먼저 만들고, 기존 파일을 파싱할 수 없으면

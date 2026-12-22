@@ -37,6 +37,7 @@ use kanseito::store::{HistoryEntry, Store, Timer, Timers};
 #[cfg(any(windows, target_os = "macos"))]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+use super::guide::{self, Place, Target};
 use super::hud::debug_notify;
 use super::hud::dialogs::{
     ApprovalActionFn, ApprovalPopupAction, ApprovalPopupItem, ApprovalPopupView, ApproveState,
@@ -1308,7 +1309,8 @@ impl Main {
         let Some(top) = self.modals.last() else {
             return;
         };
-        let order = top.focus_order(cx);
+        let mut order = top.focus_order(cx);
+        order.extend(guide::focus_order(Place::Hud));
         if order.is_empty() {
             return;
         }
@@ -1716,6 +1718,53 @@ impl Main {
         self.reload(cx);
     }
 
+    /// 이 창에서 보이는 상태로 첫 사용 가이드를 맞춘다. 대상 요소를 그리기 전에 부른다.
+    fn sync_guide(&self, mode: Mode, cx: &mut Context<Self>) {
+        if !guide::active() {
+            return;
+        }
+        let top = self.modals.last();
+        let mut blocked = top.is_some();
+        let facts = match mode {
+            Mode::Local => {
+                let form = match top {
+                    Some(Modal::Form(f)) if f.read(cx).edit_id().is_none() => {
+                        let f = f.read(cx);
+                        blocked = f.is_picker_open();
+                        Some(f.required_filled(cx))
+                    }
+                    _ => None,
+                };
+                // 폼 위에 PIN 창이 열려 있어도 폼 단계는 그대로다.
+                if form.is_none() && matches!(top, Some(Modal::Pin(_))) {
+                    return guide::hide(Place::Hud);
+                }
+                guide::Facts::Local {
+                    timers: self.timers.len(),
+                    paused: self
+                        .selected
+                        .as_ref()
+                        .and_then(|id| self.timers.get(id))
+                        .filter(|t| {
+                            t.state.phase != Phase::Pending
+                                && model::done(t, &Zoned::now()) == Done::No
+                        })
+                        .map(|t| matches!(t.state.phase, Phase::Paused(_))),
+                    form,
+                    settings: matches!(top, Some(Modal::Settings(_))),
+                }
+            }
+            Mode::Client => managed::guide_facts(cx),
+            Mode::Server => {
+                blocked |= !cx.global::<Runtime>().has_server();
+                guide::Facts::ServerHud {
+                    console: super::console::is_open(cx),
+                }
+            }
+        };
+        guide::sync(Place::Hud, &facts, blocked, cx);
+    }
+
     fn render_modal(&self, idx: usize, modal: &Modal, cx: &mut Context<Self>) -> AnyElement {
         let t = HudTheme::normal();
         match modal {
@@ -1759,51 +1808,56 @@ impl Main {
                         .accessibility_id("form-cancel")
                         .on_click(cx.listener(|m, _, w, cx| m.close_top_modal(w, cx)))
                         .into_any_element(),
-                    HudButton::new("form-save", tr::save(), "SAVE")
-                        .go()
-                        .theme(t)
-                        .track_focus(&save_fh)
-                        .accessibility_id("form-save")
-                        .on_click(cx.listener(move |m, _, w, cx| {
-                            let saved = form_save.update(cx, |f, cx| f.submit(&m.ctx.store, w, cx));
-                            // 로컬 PIN: 폼은 그대로 두고 그 위에 PIN 모달을 연다(PIN과 함께 등록).
-                            if let Some(draft) = saved.as_ref().and_then(|o| o.pin_draft.clone()) {
-                                m.open_pin(PinMode::Create(draft), w, cx);
-                                return;
-                            }
-                            if let Some(outcome) = saved {
-                                // N14: GUI 폼으로 생성·편집한 명령 타이머는 독립 자동 승인 팝업을 중복 띄우지 않는다.
-                                if let Ok(Some(created)) =
-                                    m.ctx.store.get(&outcome.id, Timestamp::now())
-                                    && let Some(hash) = pending_approval_hash(&created)
-                                    && m.approval.mark_seen_only(&outcome.id, &hash)
+                    guide::mark(
+                        Target::Save,
+                        HudButton::new("form-save", tr::save(), "SAVE")
+                            .go()
+                            .theme(t)
+                            .track_focus(&save_fh)
+                            .accessibility_id("form-save")
+                            .on_click(cx.listener(move |m, _, w, cx| {
+                                let saved =
+                                    form_save.update(cx, |f, cx| f.submit(&m.ctx.store, w, cx));
+                                // 로컬 PIN: 폼은 그대로 두고 그 위에 PIN 모달을 연다(PIN과 함께 등록).
+                                if let Some(draft) =
+                                    saved.as_ref().and_then(|o| o.pin_draft.clone())
                                 {
-                                    let ap = m.approval.clone();
-                                    let store = m.ctx.store.clone();
-                                    cx.defer(move |cx| {
-                                        if let Ok(ts) = store.list(Timestamp::now()) {
-                                            ap.reconcile(&ts, cx);
-                                        }
-                                    });
+                                    m.open_pin(PinMode::Create(draft), w, cx);
+                                    return;
                                 }
-                                m.close_top_modal(w, cx);
-                                m.selected = Some(outcome.id);
-                                m.view_mode = ViewMode::Hud;
-                                if outcome.notify_only_kept_approval {
-                                    m.push_notice(
-                                        NoticeData {
-                                            title_ko: tr::notify_saved().into(),
-                                            title_en: "NOTIFY SAVED · APPROVAL KEPT".into(),
-                                            body: tr::notify_applied().into(),
-                                            tone: NoticeTone::Success,
-                                        },
-                                        cx,
-                                    );
+                                if let Some(outcome) = saved {
+                                    // N14: GUI 폼으로 생성·편집한 명령 타이머는 독립 자동 승인 팝업을 중복 띄우지 않는다.
+                                    if let Ok(Some(created)) =
+                                        m.ctx.store.get(&outcome.id, Timestamp::now())
+                                        && let Some(hash) = pending_approval_hash(&created)
+                                        && m.approval.mark_seen_only(&outcome.id, &hash)
+                                    {
+                                        let ap = m.approval.clone();
+                                        let store = m.ctx.store.clone();
+                                        cx.defer(move |cx| {
+                                            if let Ok(ts) = store.list(Timestamp::now()) {
+                                                ap.reconcile(&ts, cx);
+                                            }
+                                        });
+                                    }
+                                    m.close_top_modal(w, cx);
+                                    m.selected = Some(outcome.id);
+                                    m.view_mode = ViewMode::Hud;
+                                    if outcome.notify_only_kept_approval {
+                                        m.push_notice(
+                                            NoticeData {
+                                                title_ko: tr::notify_saved().into(),
+                                                title_en: "NOTIFY SAVED · APPROVAL KEPT".into(),
+                                                body: tr::notify_applied().into(),
+                                                tone: NoticeTone::Success,
+                                            },
+                                            cx,
+                                        );
+                                    }
+                                    m.reload(cx);
                                 }
-                                m.reload(cx);
-                            }
-                        }))
-                        .into_any_element(),
+                            })),
+                    ),
                 ];
                 HudDialogFrame::new(
                     ("form-dialog", idx),
@@ -1942,12 +1996,25 @@ impl Main {
             )
             .into_any_element(),
             Modal::Settings(dlg) => {
-                let (cancel_fh, save_fh) = {
+                let (guide_fh, cancel_fh, save_fh) = {
                     let s = dlg.read(cx);
-                    (s.cancel_focus().clone(), s.save_focus().clone())
+                    (
+                        s.guide_focus().clone(),
+                        s.cancel_focus().clone(),
+                        s.save_focus().clone(),
+                    )
                 };
                 let dlg_save = dlg.clone();
                 let actions = vec![
+                    HudButton::new("settings-guide", tr::guide_replay(), "GUIDE")
+                        .theme(t)
+                        .track_focus(&guide_fh)
+                        .accessibility_id("settings-guide")
+                        .on_click(cx.listener(|m, _, w, cx| {
+                            m.close_top_modal(w, cx);
+                            guide::restart(cx);
+                        }))
+                        .into_any_element(),
                     HudButton::new("settings-cancel", tr::cancel(), "CANCEL")
                         .theme(t)
                         .track_focus(&cancel_fh)
@@ -2140,6 +2207,8 @@ impl Main {
                         .aria_label(managed::title())
                         .on_click(|_, _, cx| managed::start(true, cx)),
                     )
+                    .relative()
+                    .children(guide::probe(Target::OpenPanel))
                     .into_any_element(),
             ),
             Mode::Server => Some(
@@ -2164,6 +2233,8 @@ impl Main {
                         .aria_label(tr::server_console())
                         .on_click(|_, _, cx| runtime::open_console(cx)),
                     )
+                    .relative()
+                    .children(guide::probe(Target::OpenConsole))
                     .into_any_element(),
             ),
             Mode::Local => None,
@@ -2252,21 +2323,37 @@ impl Main {
                     }),
             )
             .child(
-                div().flex_none().occlude().child(
-                    HudButton::new("hdr-add", tr::add(), "ADD")
-                        .small()
-                        .go()
-                        .theme(*t)
-                        .track_focus(&self.add_focus)
-                        .tab_stop(true)
-                        .accessibility_id("add")
-                        .on_click(
-                            cx.listener(|m, _, w, cx| m.open_form(None, Kind::Interval, w, cx)),
-                        ),
-                ),
+                div()
+                    .flex_none()
+                    .occlude()
+                    .child(
+                        HudButton::new("hdr-add", tr::add(), "ADD")
+                            .small()
+                            .go()
+                            .theme(*t)
+                            .track_focus(&self.add_focus)
+                            .tab_stop(true)
+                            .accessibility_id("add")
+                            .on_click(
+                                cx.listener(|m, _, w, cx| m.open_form(None, Kind::Interval, w, cx)),
+                            ),
+                    )
+                    .relative()
+                    .children(
+                        (!self.timers.is_empty())
+                            .then(|| guide::probe(Target::Pick))
+                            .flatten(),
+                    ),
             )
             .children(mode_btn)
-            .child(div().flex_none().occlude().child(settings_btn))
+            .child(
+                div()
+                    .flex_none()
+                    .occlude()
+                    .child(settings_btn)
+                    .relative()
+                    .children(guide::probe(Target::Settings)),
+            )
             .child(div().flex_none().occlude().child(quit_btn))
             .child(win_controls)
     }
@@ -2475,7 +2562,11 @@ impl Main {
                                                     .on_click(cx.listener(move |m, _, w, cx| {
                                                         m.open_form(None, kind, w, cx)
                                                     }));
-                                                if i == 0 { button.go() } else { button }
+                                                if i == 0 {
+                                                    guide::mark(Target::Pick, button.go())
+                                                } else {
+                                                    button.into_any_element()
+                                                }
                                             },
                                         ),
                                     ))
@@ -2649,6 +2740,8 @@ impl Main {
         };
         Some(
             div()
+                .relative()
+                .children(guide::probe(Target::Managed))
                 .flex_none()
                 .w_full()
                 .min_w_0()
@@ -2747,6 +2840,7 @@ impl Render for Main {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = HudTheme::normal();
         let mode = cx.global::<Runtime>().active();
+        self.sync_guide(mode, cx);
         let managed = self.render_managed(&t, mode, cx);
         let body: AnyElement = if self.timers.is_empty() {
             let empty = self.render_empty(&t, cx);
@@ -2888,7 +2982,8 @@ impl Render for Main {
             .children(self.render_runtime_bands(&t, cx))
             .child(body)
             .children(modals)
-            .children(notice_stack);
+            .children(notice_stack)
+            .children(guide::overlay(Place::Hud));
         // macOS의 OS 둥근 모서리가 사각 외곽선을 자르지 않게(Windows는 기존 사각 1px 그대로).
         window_border(root, 1.0, win_border, 0.0)
     }
@@ -3681,6 +3776,7 @@ fn open_pin_window(
             #[cfg(windows)]
             strip_resize_and_maximize(window);
             let view = cx.new(|cx| PinAlertView::new(store, items, on_mute, on_done, window, cx));
+            guide::yield_to(&view, cx);
             let for_close = view.clone();
             // 닫기 요청(Alt+F4·OS)은 확인이 아니다: 미확인이면 닫지 않고 안내한다.
             window.on_window_should_close(cx, move |_, cx| {
@@ -3760,6 +3856,7 @@ fn open_popup(
             let id = notice.timer_id.clone();
             let message = notice.message().map(str::to_owned);
             let v = cx.new(|cx| PopupView::new(theme_dir, have_gif, notice, dispatch, window, cx));
+            guide::yield_to(&v, cx);
             if dispatch.red {
                 configure_minibar_window(window);
                 {
@@ -4092,6 +4189,7 @@ pub fn run(
             client_on,
             cx,
         );
+        guide::init(ctx.store.dir(), cx.global::<Runtime>().active(), cx);
         super::deep_link::init(cx);
         // 로컬 PIN: 1초마다 장부의 미확인 회차를 읽어 확인창을 맞춘다(시작 시 미확인 복원 포함).
         let pin_ctx = ctx.clone();
