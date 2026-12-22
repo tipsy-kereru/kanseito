@@ -14,6 +14,7 @@ use jiff::{Timestamp, Zoned};
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
+use std::path::Path;
 
 use crate::model::{Event, Outcome, PauseReason, Phase};
 use crate::runner::{self, FireResult};
@@ -56,6 +57,16 @@ pub enum Cmd {
     },
     /// 타이머 목록.
     List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 앱 상태: 버전, 실행 여부, 작동 모드, 서버 연결.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 클라이언트가 서버에서 받은 알람(읽기 전용). 확인은 앱의 알림창에서만 한다.
+    Managed {
         #[arg(long)]
         json: bool,
     },
@@ -279,14 +290,38 @@ fn server(args: Vec<OsString>) -> i32 {
             return 3;
         }
     };
-    let (mode, _) = settings::effective_mode(&home, &settings::load(&home));
-    crate::network::admin::cli(&home.join("server"), args, mode == Mode::Server)
+    crate::network::admin::cli(&home.join("server"), args, server_mode(&home))
+}
+
+/// 서버 관리 요청을 보내도 되는 작동 모드인가(CLI·MCP 공용).
+pub fn server_mode(home: &Path) -> bool {
+    settings::effective_mode(home, &settings::load(home)).0 == Mode::Server
 }
 
 fn dispatch(cmd: Cmd) -> Res {
     // 자동 시작은 저장소를 열지 않는다(데이터 폴더와 무관).
     let cmd = match cmd {
         Cmd::Autostart { cmd } => return autostart(cmd),
+        Cmd::Status { json } => {
+            let s = svc_status(&crate::home().map_err(input)?)?;
+            if json {
+                return print_json(&s);
+            }
+            print_status(&s);
+            return Ok(());
+        }
+        Cmd::Managed { json } => {
+            let m = svc_managed(&crate::home().map_err(input)?)?;
+            if json {
+                return print_json(&m);
+            }
+            match &m {
+                None => println!("연결된 서버 없음"),
+                Some(m) if m.alarms.is_empty() => println!("서버에서 받은 알람 없음"),
+                Some(m) => print_managed(m),
+            }
+            return Ok(());
+        }
         other => other,
     };
     if let Cmd::Mcp = cmd {
@@ -338,9 +373,15 @@ fn dispatch(cmd: Cmd) -> Res {
                     .map(|(id, t)| view(id, t, &now, &cfg))
                     .collect();
                 print_json(&v)?;
-            } else if timers.is_empty() {
-                println!("타이머 없음");
             } else {
+                // 앱의 클라이언트 목록처럼 서버에서 받은 알람을 먼저 보인다. JSON은 개인 타이머만 담는다.
+                let managed = svc_managed(store.dir())?.filter(|m| !m.alarms.is_empty());
+                if let Some(m) = &managed {
+                    print_managed(m);
+                }
+                if timers.is_empty() && managed.is_none() {
+                    println!("타이머 없음");
+                }
                 for (id, t) in &timers {
                     println!("{}", line(id, t, &now, &cfg));
                 }
@@ -388,7 +429,12 @@ fn dispatch(cmd: Cmd) -> Res {
                 }
             }
         }
-        Cmd::Mcp | Cmd::GenGif | Cmd::Autostart { .. } | Cmd::Server { .. } => {
+        Cmd::Mcp
+        | Cmd::GenGif
+        | Cmd::Autostart { .. }
+        | Cmd::Server { .. }
+        | Cmd::Status { .. }
+        | Cmd::Managed { .. } => {
             unreachable!("위에서 처리")
         }
     }

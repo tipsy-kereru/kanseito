@@ -520,6 +520,13 @@ const OPS: &[Op] = &[
     op("automation.whoami", &[], &[]),
 ];
 
+/// 상태를 바꾸는 op는 모두 멱등 키(`requestId`)가 필수다.
+pub fn writes(op: &str) -> Option<bool> {
+    OPS.iter()
+        .find(|o| o.name == op)
+        .map(|o| o.need.contains(&"requestId"))
+}
+
 /// 요청 객체의 op·키·값 형식을 엄격히 검사한다. 권한·상태 판단은 서버 handler 몫이다.
 pub fn check(m: &Map<String, Value>) -> Result<(), String> {
     let name = m

@@ -230,11 +230,7 @@ pub fn mode_state(
 ) -> Result<crate::mode::State> {
     let file = home.join("managed.sqlite");
     let (pending, abandoned) = if file.is_file() {
-        let db = Connection::open_with_flags(
-            file,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .db()?;
+        let db = read_only(&file)?;
         (obligations(&db)?, has_abandoned(&db)?)
     } else {
         (0, false)
@@ -321,40 +317,9 @@ impl Client {
         };
         let now = Timestamp::now();
         due(&tx, now)?;
-        let s = synced(&tx)?;
-        let next = {
-            let mut q = tx
-                .prepare_cached(
-                    "SELECT v FROM future GROUP BY aid HAVING due=min(due) ORDER BY due",
-                )
-                .db()?;
-            q.query_map([], |r| r.get::<_, String>(0))
-                .db()?
-                .map(|r| serde_json::from_str(&r.db()?).db())
-                .collect::<Result<Vec<Slot>>>()?
-        };
-        let pending = list(&tx, "alert")?;
-        let rejected: Option<String> = tx.query_row(
-            "SELECT json_extract(v,'$.rejected') FROM outbox WHERE json_extract(v,'$.rejected') IS NOT NULL ORDER BY n DESC LIMIT 1",
-            [], |r| r.get(0),
-        ).optional().db()?;
-        let online =
-            s.error.is_none() && s.last.is_some_and(|t| now.as_second() - t.as_second() < 60);
+        let status = read(&tx, e, now)?;
         tx.commit().db()?;
-        Ok(Status {
-            device: e.id,
-            name: e.name,
-            source: e.source,
-            last: s.last,
-            online,
-            error: s
-                .error
-                .or_else(|| rejected.map(|code| format!("REPORT_REJECTED: {code}"))),
-            pending,
-            next,
-            modes: e.modes,
-            version: s.cursor,
-        })
+        Ok(status)
     }
     pub fn shown(&self, id: &str, success: bool) -> Result<()> {
         let mut db = self.db.lock().db()?;

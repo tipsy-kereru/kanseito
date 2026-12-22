@@ -122,6 +122,35 @@ fn run_cli(root: &Path, args: &[&str]) -> Output {
     out.stdout = json.into_bytes();
     out
 }
+/// `kanseito mcp` 도구 한 번 호출: `(isError, 본문)`.
+fn mcp(root: &Path, tool: &str, args: Value) -> (bool, Value) {
+    use std::io::{BufRead, Write};
+    let mut child = kanseito(root)
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for line in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18",
+            "capabilities":{},"clientInfo":{"name":"test","version":"0"}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":args}}),
+    ] {
+        writeln!(stdin, "{line}").unwrap();
+    }
+    let reply = std::io::BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(&l.unwrap()).unwrap())
+        .find(|v| v["id"] == 2)
+        .unwrap();
+    let _ = child.kill();
+    child.wait().unwrap();
+    let text = reply["result"]["content"][0]["text"].as_str();
+    let body = serde_json::from_str(text.unwrap_or_else(|| panic!("{reply}"))).unwrap();
+    (reply["result"]["isError"] == true, body)
+}
 fn cli(root: &Path, args: &[&str], status: i32) -> Value {
     let out = run_cli(root, args);
     let result: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
@@ -332,6 +361,14 @@ fn client_cache_and_operator_complete_all_three_modes_over_tls() {
     }
     eventually(|| client.tick().unwrap().pending.len() == 3);
     let pending = client.tick().unwrap().pending;
+    let seen = kanseito::cli::svc_managed(&root.path().join("client"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(seen.device, device);
+    assert_eq!(seen.alarms.len(), 3);
+    for a in &seen.alarms {
+        assert_eq!((a.title.as_str(), a.state), ("밥먹어", "unconfirmed"));
+    }
     for alert in &pending {
         client.shown(&alert.slot.id, true).unwrap();
     }

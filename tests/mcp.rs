@@ -169,6 +169,10 @@ fn tools_include_alert_control_and_have_no_approve() {
         "timer_resume",
         "timer_fire_now",
         "timer_runs",
+        "app_status",
+        "managed_list",
+        "server_read",
+        "server_write",
     ]
     .into();
     assert_eq!(names, want);

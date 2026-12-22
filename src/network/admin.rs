@@ -155,6 +155,35 @@ pub fn cli(home: &Path, args: Vec<OsString>, server_mode: bool) -> i32 {
     }
 }
 
+/// 요청 `op`이 상태를 바꾸는지. 모르는 op면 `None`.
+pub fn writes(op: &str) -> Option<bool> {
+    args::writes(op)
+}
+
+/// `kanseito server`와 같은 검사·모드 게이트·관리 채널로 요청 한 건을 보낸다(MCP용).
+/// 실패는 CLI `--json`의 `error`와 같은 객체다.
+pub fn request(
+    home: &Path,
+    profile: &str,
+    req: Map<String, Value>,
+    server_mode: bool,
+) -> Result<Value, Value> {
+    if !wire::valid_profile(profile) {
+        let msg = format!("프로필 이름 형식 오류: {profile:?}");
+        return Err(error("INVALID_INPUT", Some(&msg)));
+    }
+    args::check(&req).map_err(|e| error("INVALID_INPUT", Some(&e)))?;
+    if !server_mode {
+        return Err(error("SERVER_UNAVAILABLE", Some(NOT_SERVER_MODE)));
+    }
+    wire::call(home, profile, &Value::Object(req)).map_err(|f| {
+        if !f.diag.is_empty() {
+            eprintln!("{}", f.diag);
+        }
+        error(f.code, None)
+    })
+}
+
 /// `--input -`: 엄격한 JSON 객체 한 개(크기 상한 포함). 형식은 `args::check`가 본다.
 fn stdin_request() -> Result<Map<String, Value>, String> {
     let mut buf = Vec::new();
@@ -179,6 +208,11 @@ fn describe(code: &str) -> (i32, &'static str, bool, &'static str) {
         .find(|c| c.0 == code)
         .map(|c| (c.1, c.2, c.3, c.4))
         .unwrap_or((2, "state", false, "서버가 요청을 거부함"))
+}
+
+fn error(code: &str, msg: Option<&str>) -> Value {
+    let (_, kind, retryable, fixed) = describe(code);
+    json!({"kind": kind, "code": code, "retryable": retryable, "message": msg.unwrap_or(fixed)})
 }
 
 fn out(line: &str) -> bool {
@@ -209,11 +243,9 @@ const NOT_SERVER_MODE: &str = "이 앱의 작동 모드가 server가 아님(설�
 
 /// `msg`는 로컬에서 만든 설명(사용자 자신의 입력 오류, 모드 거부)일 때만 고정 문구를 대신한다.
 fn failure(json: bool, rid: Option<Value>, code: &str, msg: Option<&str>, diag: &str) -> i32 {
-    let (exit, kind, retryable, fixed) = describe(code);
-    let message = msg.unwrap_or(fixed);
+    let (exit, .., fixed) = describe(code);
     if json {
-        let mut e = json!({"schemaVersion": SCHEMA, "ok": false,
-            "error": {"kind": kind, "code": code, "retryable": retryable, "message": message}});
+        let mut e = json!({"schemaVersion": SCHEMA, "ok": false, "error": error(code, msg)});
         if let Some(r) = rid {
             e["requestId"] = r;
         }
@@ -221,7 +253,7 @@ fn failure(json: bool, rid: Option<Value>, code: &str, msg: Option<&str>, diag: 
             return 3;
         }
     } else {
-        eprintln!("오류 [{code}] {message}");
+        eprintln!("오류 [{code}] {}", msg.unwrap_or(fixed));
     }
     if !diag.is_empty() {
         eprintln!("{diag}");

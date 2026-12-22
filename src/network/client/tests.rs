@@ -717,3 +717,27 @@ fn smoke_fixture_with_one_obligation() {
     c.confirm("a1", "").unwrap();
     assert_eq!(c.obligations().unwrap(), 1);
 }
+
+#[test]
+fn cached_view_matches_the_app_and_never_moves_or_confirms_alarms() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(cached(dir.path()).unwrap().is_none());
+    let c = cache(dir.path());
+    let now = Timestamp::now();
+    let at = |secs| now + jiff::SignedDuration::from_secs(secs);
+    {
+        let db = c.db.lock().unwrap();
+        queue(&db, &slot("due", "x", at(-5), Ack::Normal)).unwrap();
+        queue(&db, &slot("later", "y", at(600), Ack::Normal)).unwrap();
+        queue(&db, &slot("last", "y", at(1200), Ack::Normal)).unwrap();
+    }
+    for _ in 0..2 {
+        let s = cached(dir.path()).unwrap().unwrap();
+        assert!(s.pending.is_empty());
+        let ids: Vec<_> = s.next.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["due", "later"]);
+    }
+    let live = c.tick().unwrap();
+    assert_eq!(live.pending.len(), 1);
+    assert!(cached(dir.path()).unwrap().unwrap() == live);
+}

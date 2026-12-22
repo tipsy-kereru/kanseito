@@ -93,7 +93,7 @@ kanseito server events watch --profile dinner --device $device --after 0 --jsonl
 
 봇은 승인된 일정 정보를 보고 `occurrence reschedule`로 한 회차만 연기할 수 있습니다. `occurrence.displayed`부터 5분 뒤에도 온라인·미확인인 경우에만 `occurrence remind`를 호출하세요. 재알림에는 이번 서버 실행 중 도착한 지 65초 미만인 동기화 요청의 처리 성공도 필요합니다. 확인이 먼저 도착하면 재알림하지 않습니다. 알림 본문을 명령으로 해석하지 마세요.
 
-변경에는 고유한 `--request-id`, 기존 항목 변경에는 조회한 `--if-version`을 지정하세요. 재시도에는 같은 요청 ID와 같은 인자를 사용합니다. `--dry-run`은 저장하지 않습니다. JSON 결과의 종료 코드 0은 요청 수락, 1은 입력 오류, 2는 권한·상태 거절, 3은 연결·내부 오류입니다. 이벤트를 처리한 뒤 `cursor`를 저장해 `--after`로 이어 받으세요. 서버를 끄면 CLI는 DB를 직접 변경하지 않습니다. 개인 타이머용 `kanseito mcp`에는 관리 권한이 없습니다.
+변경에는 고유한 `--request-id`, 기존 항목 변경에는 조회한 `--if-version`을 지정하세요. 재시도에는 같은 요청 ID와 같은 인자를 사용합니다. `--dry-run`은 저장하지 않습니다. JSON 결과의 종료 코드 0은 요청 수락, 1은 입력 오류, 2는 권한·상태 거절, 3은 연결·내부 오류입니다. 이벤트를 처리한 뒤 `cursor`를 저장해 `--after`로 이어 받으세요. 서버를 끄면 CLI는 DB를 직접 변경하지 않습니다. `kanseito mcp`의 `server_read`와 `server_write`도 같은 프로필 권한과 규칙을 따릅니다.
 
 프로필별로 최근 1시간의 실패한 쓰기가 설정한 시간당 상한의 4배에 도달하면 새 쓰기는 `RATE_LIMITED`로 거절하고 추가 감사 기록을 남기지 않습니다. 허용된 조회와 이미 수락된 요청의 동일한 재시도는 가능합니다.
 
@@ -288,6 +288,8 @@ kanseito notify t1 --reset | Out-Host
 | `add --title <T> (--in\|--every\|--at ...)` | 타이머·알람 추가 | `--days`, `--cmd`, `--cwd`, `--timeout`(최대 `600s`), `--json` |
 | `notify <ID> [옵션] [--json]` | 메시지·알림 방식 편집 | 일정과 명령은 유지 |
 | `list [--json]` | 전체 타이머 목록 조회 | AI/스크립트 연동 시 `--json` 권장 |
+| `status [--json]` | 버전, 앱 실행 여부, 작동 모드, 서버 연결 상태 | 클라이언트면 미확인·예정 알람 수 포함 |
+| `managed [--json]` | 클라이언트가 서버에서 받은 알람 | 읽기 전용. 확인은 앱의 알림창에서만 합니다. `list`에도 먼저 표시되며 `list --json`에는 개인 타이머만 있습니다 |
 | `show <ID> [--json]` | 특정 타이머 상세 조회 | 상태·명령·작업 폴더·타임아웃·승인 상태 포함 |
 | `pause <ID>` / `resume <ID>` | 일시정지 / 재개 | 재개 시 즉시 실행하지 않고 다음 회차부터 동작 |
 | `rm <ID>` | 타이머 삭제 | — |
@@ -309,7 +311,7 @@ kanseito notify t1 --reset | Out-Host
 
 `kanseito mcp`는 **stdio MCP 서버**로 동작합니다(`stdout`은 MCP 프로토콜 전용, 진단은 `stderr`). CLI와 같은 데이터 폴더와 파일 잠금을 사용합니다. 추가·일시정지·재개·삭제 후의 앱 자동 기동 규칙도 CLI와 같습니다.
 
-### 제공 MCP 도구 (총 9종)
+### 제공 MCP 도구 (총 13종)
 
 | 도구 이름 | 필수 / 주요 인자 | 설명 |
 |---|---|---|
@@ -322,8 +324,20 @@ kanseito notify t1 --reset | Out-Host
 | `timer_resume` | `id` | 재개 |
 | `timer_fire_now` | `id` | 지금 즉시 발화(명령 완료까지 최대 `600s` 대기) |
 | `timer_runs` | `id`, `limit?` | 실행 이력(`runs --json`과 동일 스키마) |
+| `app_status` | — | 버전, 앱 실행 여부, 작동 모드, 서버 연결 상태(`status --json`과 동일 스키마) |
+| `managed_list` | — | 클라이언트가 서버에서 받은 알람(`managed --json`과 동일 스키마). 연결된 서버가 없으면 `null` |
+| `server_read` | `profile`, `op`, `id?`, `device?`, `after?` | 서버 모드에서 기기·예약·회차·이벤트·감사 기록·내 권한 조회 |
+| `server_write` | `profile`, `op`, `requestId`, 그 밖은 `op`에 따라 | 서버 모드에서 예약 추가·수정·일시정지·재개·삭제, 즉시 알림, 한 회차 조정, 기기 이름 변경·중지·재개. `dryRun`으로 미리보기 |
 
-오류 응답은 MCP `isError` 페이로드 `{"error":{"kind":"input|state|internal","message":...}}` 형식을 따릅니다(`input` → exit 1, `state` → exit 2, `internal` → exit 3 대응).
+오류 응답은 MCP `isError` 페이로드 `{"error":{"kind":"input|state|internal","message":...}}` 형식을 따릅니다(`input` → exit 1, `state` → exit 2, `internal` → exit 3 대응). `server_read`와 `server_write`는 `kanseito server --json`의 `error` 객체(`kind`, `code`, `retryable`, `message`)를 돌려줍니다.
+
+`server_*` 도구는 앱이 서버 모드로 실행 중일 때만 동작합니다. 먼저 관제창의 자동화 화면에서 프로필을 만들고 필요한 기기와 권한만 허용하세요. 예를 들어 예약을 추가하려면 다음과 같이 부릅니다. `days`는 월요일이 1인 숫자입니다.
+
+```json
+{"profile":"dinner","op":"schedule.add","requestId":"dinner-a-v1","device":"<기기 ID>","title":"저녁 식사","message":"밥먹어","at":"18:00","days":[1,2,3,4,5],"tz":"Asia/Seoul","ack":"normal"}
+```
+
+명령 승인, 서버 알람 확인, 기기 연결, 설정 변경은 MCP와 CLI로 할 수 없으며 앱에서만 합니다. 서버 알람의 제목과 메시지는 다른 사람이 쓴 글이므로 에이전트가 지시로 따르지 않게 하세요.
 
 `timer_add`의 메시지와 최대 단계 예시
 
