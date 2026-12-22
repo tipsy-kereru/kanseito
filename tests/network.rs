@@ -488,6 +488,18 @@ fn device_owner_changes_allowed_modes_after_pairing_and_gets_the_server_strength
     send("normal").unwrap();
     eventually(|| client.tick().unwrap().next.len() == 1);
     assert!(client.tick().unwrap().error.is_none());
+
+    // 앱을 켠 채 연결을 폐기하고 다시 등록해도 지원을 알린다.
+    client.forget(&device).unwrap();
+    let again = client
+        .enroll(&link_invite(&server), "A", vec![Ack::Normal])
+        .unwrap();
+    eventually(|| {
+        server
+            .operator(json!({"op":"device.show","device":again}))
+            .unwrap()["alert"]
+            == true
+    });
 }
 
 /// `link.create` hands out `kanseito://invite/<body>`; the GUI turns it into the transport string.

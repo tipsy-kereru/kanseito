@@ -432,6 +432,8 @@ impl Client {
         tx.commit().db()
     }
     fn spawn(self: &Arc<Self>, id: &str) {
+        // 앱을 켠 채 다시 등록하면 새 연결에도 알린다.
+        self.announced.store(false, SeqCst);
         for poll in [false, true] {
             let weak = Arc::downgrade(self);
             let id = id.to_owned();
