@@ -462,6 +462,7 @@ pub(super) fn execute(
                 a = Assignment {
                     id: a.id,
                     paused: a.paused,
+                    alert: if r.tone.is_some() { new.alert } else { a.alert },
                     ..new
                 };
                 if !a.paused {

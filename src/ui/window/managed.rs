@@ -429,6 +429,21 @@ fn refresh(hub: &Rc<RefCell<Hub>>, s: Status, cx: &mut App) {
         }
     }
 }
+/// 서버가 정한 강도는 기기 설정보다 앞서지만 소리를 켜고 끄는 것은 기기 설정이 정한다.
+fn notice(slot: Slot) -> Notice {
+    Notice {
+        timer_id: format!("net:{}", slot.id),
+        title: slot.title,
+        body: slot.message.clone(),
+        kind: NoticeKind::Fired,
+        schedule_kind: Some(ScheduleKind::Alarm),
+        notify_override: settings::NotifyOverride {
+            message: Some(slot.message),
+            alert: slot.alert,
+            ..Default::default()
+        },
+    }
+}
 enum Search {
     Idle,
     Searching,
@@ -593,7 +608,28 @@ impl Panel {
                             "Wait before retrying",
                         )
                         .into(),
+                        "OFFLINE" | "UNREACHABLE" if !p.alarm => text(
+                            "서버에 연결된 뒤 다시 시도하세요",
+                            "サーバーに接続してからやり直してください",
+                            "请在连接服务器后重试",
+                            "Try again once the server is connected",
+                        )
+                        .into(),
                         "OFFLINE" => reconnect().into(),
+                        "MODE_IN_USE" => text(
+                            "이 방식을 쓰는 예약이 남아 있습니다. 서버에서 먼저 바꾸거나 삭제하세요",
+                            "この方式の予約が残っています。先にサーバーで変更または削除してください",
+                            "仍有预约使用此方式，请先在服务器上更改或删除",
+                            "Schedules still use this mode. Change or delete them on the server first",
+                        )
+                        .into(),
+                        "HTTP 404" => text(
+                            "서버 앱을 먼저 업데이트하세요",
+                            "先にサーバーのアプリを更新してください",
+                            "请先更新服务器应用",
+                            "Update the server app first",
+                        )
+                        .into(),
                         "AUTHENTICATION_REQUIRED" => text(
                             "소유자 인증 필요",
                             "所有者認証が必要です",
@@ -936,20 +972,44 @@ impl Panel {
                 )
                 .child(div().hud_type(HudType::CodeSm).child(status.source.clone()))
                 .child(format!(
-                    "SYNC   {}   /   REV {}    ·    {}",
+                    "SYNC   {}   /   REV {}",
                     status
                         .last
                         .map(|s| tr::local(s, &Zoned::now()))
                         .unwrap_or_else(|| "—".into()),
                     status.version,
-                    status
-                        .modes
-                        .iter()
-                        .copied()
-                        .map(label)
-                        .collect::<Vec<_>>()
-                        .join(" / ")
                 ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(text(
+                            "일반 확인 외에 허용할 방식",
+                            "許可する追加方式",
+                            "允许的其他方式",
+                            "Additional allowed modes",
+                        ))
+                        .children(
+                            [(0, "allow-pin", Ack::Pin), (1, "allow-server", Ack::Server)].map(
+                                |(n, id, mode)| {
+                                    let on = status.modes.contains(&mode);
+                                    HudToggle::new(id, label(mode))
+                                        .checked(on)
+                                        .track_focus(&self.handles[n])
+                                        .disabled(self.busy || !status.online)
+                                        .on_click(cx.listener(move |p, _, _, cx| {
+                                            let mut modes = p.status.modes.clone();
+                                            modes.retain(|m| *m != mode);
+                                            if !on {
+                                                modes.push(mode);
+                                            }
+                                            p.perform(cx, move |c| c.allow(modes));
+                                        }))
+                                },
+                            ),
+                        ),
+                )
                 .child(text(
                     "서버 관리 · 미확인 / 다음 알림",
                     "未確認 / 次の通知",
@@ -1062,17 +1122,7 @@ impl Panel {
                 let h = h.borrow();
                 let id = a.slot.id.clone();
                 if !a.muted {
-                    let notice = Notice {
-                        timer_id: format!("net:{id}"),
-                        title: a.slot.title,
-                        body: a.slot.message.clone(),
-                        kind: NoticeKind::Fired,
-                        schedule_kind: Some(ScheduleKind::Alarm),
-                        notify_override: settings::NotifyOverride {
-                            message: Some(a.slot.message),
-                            ..Default::default()
-                        },
-                    };
+                    let notice = notice(a.slot);
                     let mut dispatch = resolve_notify_dispatch(&notice, &h.settings.borrow());
                     dispatch.app_popup = true;
                     let mut group = h.alerts.borrow_mut();
@@ -1265,6 +1315,7 @@ impl Render for Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kanseito::settings::{AlertStyle, AlertTone, Settings};
 
     fn paired(error: Option<&str>, last: Option<Timestamp>, online: bool) -> Status {
         Status {
@@ -1320,5 +1371,41 @@ mod tests {
             assert_ne!(label(Ack::Pin), label(Ack::Server));
         }
         tr::activate(tr::UiLang::Ko);
+    }
+
+    #[test]
+    fn server_strength_sets_the_screen_but_never_unmutes_the_device() {
+        let at = jiff::Timestamp::UNIX_EPOCH;
+        let slot = |alert| Slot {
+            id: "s".into(),
+            assignment_id: "a".into(),
+            device_id: "d".into(),
+            version: 1,
+            original: at,
+            at,
+            title: "T".into(),
+            message: "M".into(),
+            ack: Ack::Normal,
+            immediate: false,
+            reminded: false,
+            alert,
+        };
+        let siren = Some(AlertStyle {
+            tone: AlertTone::Code102,
+            ..Default::default()
+        });
+        let mut cfg = Settings::default();
+        let plays = |alert, cfg: &Settings| {
+            let d = resolve_notify_dispatch(&notice(slot(alert)), cfg);
+            (d.red, d.loop_sound().is_some())
+        };
+        assert_eq!(plays(None, &cfg), (false, false));
+        assert_eq!(plays(siren, &cfg), (true, true));
+        cfg.notify.alarm.sound = false;
+        assert_eq!(plays(siren, &cfg), (true, false));
+        // 서버가 정하지 않으면 기기에서 고른 강도를 쓴다.
+        cfg.notify.alarm.sound = true;
+        cfg.notify.alarm.alert.tone = AlertTone::Code102;
+        assert_eq!(plays(None, &cfg), (true, true));
     }
 }

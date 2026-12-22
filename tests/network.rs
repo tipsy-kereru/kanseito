@@ -439,6 +439,52 @@ fn client_cache_and_operator_complete_all_three_modes_over_tls() {
     assert!(client.tick().unwrap().device.is_empty());
 }
 
+#[test]
+fn device_owner_changes_allowed_modes_after_pairing_and_gets_the_server_strength() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::open(&root.path().join("server")).unwrap();
+    server
+        .operator(json!({"op":"bind","name":"127.0.0.1:0"}))
+        .unwrap();
+    let client = Client::open(&root.path().join("client")).unwrap();
+    let device = client
+        .enroll(&link_invite(&server), "A", vec![Ack::Normal])
+        .unwrap();
+    let shown = || server.operator(json!({"op":"console"})).unwrap()["devices"][0].clone();
+    let send = |ack: &str| {
+        server.operator(
+            json!({"op":"schedule.add","title":"T","device":device,"ack":ack,
+            "inSeconds":600,"tone":"code102","screen":"popup"}),
+        )
+    };
+    eventually(|| shown()["alert"] == true && client.tick().unwrap().online);
+    assert!(send("pin").is_err());
+
+    client.allow(vec![Ack::Normal, Ack::Pin]).unwrap();
+    assert_eq!(shown()["modes"], json!(["normal", "pin"]));
+    let made = send("pin").unwrap();
+    eventually(|| client.tick().unwrap().next.len() == 1);
+    let slot = json!(client.tick().unwrap().next[0]);
+    assert_eq!(
+        slot["alert"],
+        json!({"tone":"code102","screen":"popup","volume":"normal"})
+    );
+
+    // 남은 PIN 예약이 있으면 끄지 못하고, 양쪽 모두 그대로다.
+    assert_eq!(client.allow(vec![Ack::Normal]).unwrap_err(), "MODE_IN_USE");
+    assert_eq!(client.tick().unwrap().modes, [Ack::Normal, Ack::Pin]);
+    assert_eq!(shown()["modes"], json!(["normal", "pin"]));
+    server
+        .operator(json!({"op":"schedule.rm","id":made["assignmentId"],"ifVersion":1}))
+        .unwrap();
+    client.allow(vec![Ack::Normal]).unwrap();
+    assert_eq!(client.tick().unwrap().modes, [Ack::Normal]);
+    assert!(send("pin").is_err());
+    send("normal").unwrap();
+    eventually(|| client.tick().unwrap().next.len() == 1);
+    assert!(client.tick().unwrap().error.is_none());
+}
+
 /// `link.create` hands out `kanseito://invite/<body>`; the GUI turns it into the transport string.
 fn link_invite(server: &std::sync::Arc<Server>) -> String {
     let made = server.operator(json!({"op":"link.create"})).unwrap();

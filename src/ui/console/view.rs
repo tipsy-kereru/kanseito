@@ -20,6 +20,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, Zoned};
+use kanseito::settings::{AlertScreen, AlertStyle, AlertTone, Volume};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -147,6 +148,7 @@ pub struct ConsoleView {
     kind: Kind,
     days: Vec<u8>,
     ack: Ack,
+    alert: Option<AlertStyle>,
     preview: Option<Result<Vec<d::PreviewTime>, String>>,
     preview_seq: u64,
     form_err: Option<String>,
@@ -443,6 +445,7 @@ impl ConsoleView {
             kind: Kind::Alarm,
             days: (1..=7).collect(),
             ack: Ack::Normal,
+            alert: None,
             preview: None,
             preview_seq: 0,
             form_err: None,
@@ -890,6 +893,7 @@ impl ConsoleView {
                     days: (1..=7).collect(),
                     dur: String::new(),
                     ack: Ack::Normal,
+                    alert: None,
                 }
             }
         };
@@ -898,6 +902,7 @@ impl ConsoleView {
         self.kind = draft.kind;
         self.days = draft.days.clone();
         self.ack = draft.ack;
+        self.alert = draft.alert;
         self.preview = None;
         self.form_err = None;
         set(&self.i_title, draft.title, window, cx);
@@ -922,6 +927,7 @@ impl ConsoleView {
             days: self.days.clone(),
             dur: val(&self.i_dur, cx),
             ack: self.ack,
+            alert: self.alert,
         }
     }
 
@@ -2503,8 +2509,10 @@ impl ConsoleView {
             ));
         }
         let mut acks = Vec::new();
+        let mut ack_blocked = false;
         for a in Ack::ALL {
             let blockers = d::ack_blockers(a, &self.targets, &devs);
+            ack_blocked |= !blockers.is_empty();
             let sub = if blockers.is_empty() || self.targets.is_empty() {
                 Some(SharedString::from(tr::ack_en(a)))
             } else {
@@ -2615,7 +2623,7 @@ impl ConsoleView {
             .flex()
             .flex_col()
             .flex_1()
-            .min_w_0()
+            .min_h_0()
             .gap(px(S3))
             .pr(px(S6))
             .child(field_row(
@@ -2646,7 +2654,18 @@ impl ConsoleView {
             .child(field_row(
                 tr::dismissal(),
                 "DISMISSAL",
-                div().flex().gap(px(S2)).children(acks),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(S1))
+                    .child(div().flex().gap(px(S2)).children(acks))
+                    .children(ack_blocked.then(|| txt(tr::ack_blocked(), Ty::Micro, t.soft))),
+                &t,
+            ))
+            .child(field_row(
+                tr::strength(),
+                "STRENGTH",
+                self.strength(&devs, window, cx),
                 &t,
             ))
             .child(note(ack_note, t.amber, &t))
@@ -2670,6 +2689,16 @@ impl ConsoleView {
                     )
                     .children(preview_rows),
             )
+            .overflow_y_scrollbar();
+        // 입력란이 길어도 저장과 오류는 늘 보인다.
+        let form = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .gap(px(S3))
+            .child(form)
             .children(
                 self.form_err
                     .clone()
@@ -2681,10 +2710,10 @@ impl ConsoleView {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .pr(px(S6))
                     .child(txt(tr::no_command(), Ty::Caption, t.soft))
                     .child(save),
-            )
-            .overflow_y_scrollbar();
+            );
         div()
             .flex()
             .flex_1()
@@ -2693,6 +2722,82 @@ impl ConsoleView {
             .p(px(S6))
             .child(form)
             .child(self.receiver_preview(&t, cx))
+    }
+
+    /// 알림음을 고르면 화면과 음량을 함께 정한다. 고르지 않으면 받는 기기의 설정을 따른다.
+    fn strength(&mut self, devs: &[Device], window: &Window, cx: &mut Context<Self>) -> Div {
+        let t = draw::theme();
+        let blocked = d::alert_blockers(&self.targets, devs);
+        let now = self.alert;
+        let mut chip = |key: &str, label: String, to: Option<AlertStyle>| {
+            let ok = to.is_none() || blocked.is_empty();
+            self.choice(
+                &format!("strength-{key}"),
+                label,
+                (None, now == to, true, ok),
+                window,
+                cx,
+                move |v, _, cx| {
+                    v.alert = to;
+                    v.schedule_preview(cx);
+                    cx.notify();
+                },
+            )
+        };
+        let style = now.unwrap_or_default();
+        // 알림음을 바꾸면 화면은 다시 자동으로 맞춘다. 같은 알림음은 고른 화면을 지킨다.
+        let tone = |tone| {
+            now.filter(|s| s.tone == tone).or(Some(AlertStyle {
+                tone,
+                screen: AlertScreen::Auto,
+                ..style
+            }))
+        };
+        let tones = vec![
+            chip("device", tr::by_device(), None),
+            chip("ding", tr::ding(), tone(AlertTone::Ding)),
+            chip("standard", tr::standard_tone(), tone(AlertTone::Standard)),
+            chip("code102", tr::siren(), tone(AlertTone::Code102)),
+        ];
+        let detail = now.is_some().then(|| {
+            let screen = |screen| Some(AlertStyle { screen, ..style });
+            let volume = |volume| Some(AlertStyle { volume, ..style });
+            let screens = vec![
+                chip("auto", tr::screen_auto(), screen(AlertScreen::Auto)),
+                chip("popup", tr::popup_only(), screen(AlertScreen::Popup)),
+                chip("red", tr::red_alert(), screen(AlertScreen::Red)),
+            ];
+            let volumes = vec![
+                chip("low", tr::volume_low(), volume(Volume::Low)),
+                chip("normal", tr::volume_normal(), volume(Volume::Normal)),
+                chip("high", tr::volume_high(), volume(Volume::High)),
+            ];
+            [(tr::screen_label(), screens), (tr::volume_label(), volumes)].map(|(label, chips)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(S2))
+                    .child(txt(label, Ty::Caption, t.soft))
+                    .children(chips)
+            })
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(S2))
+            .child(div().flex().flex_wrap().gap(px(S2)).children(tones))
+            .children(detail.map(|rows| {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_x(px(S6))
+                    .gap_y(px(S2))
+                    .children(rows)
+            }))
+            .children(
+                (!blocked.is_empty())
+                    .then(|| txt(tr::strength_blocked(blocked.join(", ")), Ty::Micro, t.soft)),
+            )
     }
 
     /// 수신 화면 모양만 그린다. 소리·실제 예약 없음.
@@ -2799,7 +2904,15 @@ impl ConsoleView {
                     .child(txt(foot, Ty::Caption, t.soft)),
             )
             .child(txt(tr::rx_silent(), Ty::Caption, t.soft))
-            .child(txt(tr::rx_settings(), Ty::Micro, t.soft))
+            .child(txt(
+                if self.alert.is_some() {
+                    tr::rx_server_set()
+                } else {
+                    tr::rx_settings()
+                },
+                Ty::Micro,
+                t.soft,
+            ))
     }
 
     // ───── 05 기기 연결 ─────

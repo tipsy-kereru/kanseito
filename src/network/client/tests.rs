@@ -30,6 +30,7 @@ fn slot(id: &str, assignment: &str, t: Timestamp, ack: Ack) -> Slot {
         ack,
         immediate: false,
         reminded: false,
+        alert: None,
     }
 }
 fn packet(cursor: u64, slots: Vec<Slot>) -> Snapshot {

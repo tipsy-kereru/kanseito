@@ -219,7 +219,7 @@ impl Server {
 
     fn arrive(&self, db: &Connection, d: &str, op: &str, arrived: Contact) -> Result<u64> {
         let mut dev = device(db, d)?;
-        require(matches!(op, "sync" | "events" | "pin"), DENIED)?;
+        require(matches!(op, "sync" | "events" | "pin" | "device"), DENIED)?;
         if dev.suspended {
             return Ok(dev.version);
         }
@@ -517,11 +517,7 @@ fn new_device(id: &str, name: &Value, tz: &Value, modes: &Value) -> Result<Devic
     let name = name.as_str().ok_or(INVALID)?;
     let tz = tz.as_str().ok_or(INVALID)?;
     require(
-        valid(name)
-            && identifier(id)
-            && !modes.is_empty()
-            && !modes.contains(&Ack::LocalPin)
-            && jiff::tz::TimeZone::get(tz).is_ok(),
+        valid(name) && identifier(id) && modes_ok(&modes) && jiff::tz::TimeZone::get(tz).is_ok(),
         INVALID,
     )?;
     Ok(Device {
@@ -535,7 +531,13 @@ fn new_device(id: &str, name: &Value, tz: &Value, modes: &Value) -> Result<Devic
         suspended: false,
         skew: 0,
         cached_until: None,
+        alert: false,
     })
+}
+fn modes_ok(modes: &[Ack]) -> bool {
+    !modes.is_empty()
+        && !modes.contains(&Ack::LocalPin)
+        && (1..modes.len()).all(|i| !modes[..i].contains(&modes[i]))
 }
 fn audit(
     db: &Connection,

@@ -60,6 +60,13 @@ const CODES: &[(&str, i32, &str, bool, &str)] = &[
         false,
         "이미 표시되었거나 종료된 회차",
     ),
+    (
+        "ALERT_UNSUPPORTED",
+        2,
+        "state",
+        false,
+        "기기 앱이 서버가 정한 알림 강도를 지원하지 않음(기기 앱 업데이트 필요)",
+    ),
     ("NOT_FOUND", 2, "state", false, "대상을 찾을 수 없음"),
     ("CONFLICT", 2, "state", false, "같은 요청 ID에 다른 입력"),
     (

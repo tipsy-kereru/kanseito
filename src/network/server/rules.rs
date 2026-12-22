@@ -1,5 +1,6 @@
 use super::*;
 use crate::schedule::{Schedule, alarm_after};
+use crate::settings::{AlertScreen, AlertStyle, Volume};
 use jiff::{SignedDuration, civil::Time, tz::TimeZone};
 use std::collections::HashSet;
 
@@ -80,6 +81,13 @@ pub(super) struct Request {
     pub in_seconds: Option<u64>,
     pub every: Option<u64>,
     pub ack: Option<Ack>,
+    /// `device`(기기 설정을 따름) 또는 알림음. 아래 셋은 없으면 직렬화하지 않아 이전 재시도 해시가 그대로다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen: Option<AlertScreen>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume: Option<Volume>,
     pub when: Option<Timestamp>,
     pub reason: String,
     pub name: String,
@@ -104,6 +112,19 @@ impl Request {
             INVALID,
         )?;
         Ok(targets)
+    }
+    fn alert(&self) -> Result<Option<AlertStyle>> {
+        let Some(tone) = self.tone.as_deref().filter(|t| *t != "device") else {
+            require(self.screen.is_none() && self.volume.is_none(), INVALID)?;
+            return Ok(None);
+        };
+        // `channels`는 기기에서 고른 알림 방식이라 서버가 정할 수 없다.
+        require(self.screen != Some(AlertScreen::Channels), INVALID)?;
+        Ok(Some(AlertStyle {
+            tone: parse(json!(tone))?,
+            screen: self.screen.unwrap_or_default(),
+            volume: self.volume.unwrap_or_default(),
+        }))
     }
     pub fn policy(&self) -> Result<(&'static str, bool)> {
         Ok(match self.op.as_str() {
@@ -147,6 +168,8 @@ pub(super) struct Assignment {
     pub immediate: bool,
     pub created: Timestamp,
     pub next: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert: Option<AlertStyle>,
 }
 impl Assignment {
     pub fn new(req: &Request, dev: &Device, owner: &str, now: Timestamp) -> Result<Self> {
@@ -181,10 +204,12 @@ impl Assignment {
             immediate,
             created: now,
             next: None,
+            alert: req.alert()?,
         };
         if a.message.is_empty() {
             a.message.clone_from(&a.title);
         }
+        require(a.alert.is_none() || dev.alert, "ALERT_UNSUPPORTED")?;
         let tz = TimeZone::get(&a.tz).map_err(|_| INVALID)?;
         require(
             a.days.len() <= 7 && (a.at.is_some() || a.days.is_empty()),
@@ -323,6 +348,7 @@ impl Assignment {
                     ack: self.ack,
                     immediate: self.immediate,
                     reminded: false,
+                    alert: self.alert,
                 };
                 save_slot(db, &Item::new(slot))?;
                 count += 1;

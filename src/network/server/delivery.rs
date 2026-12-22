@@ -15,6 +15,9 @@ pub(super) struct Device {
     pub suspended: bool,
     pub skew: i64,
     pub cached_until: Option<Timestamp>,
+    /// 기기 앱이 서버가 정한 알림 강도를 안다고 알렸다.
+    #[serde(default)]
+    pub alert: bool,
 }
 pub(super) fn device(db: &Connection, id: &str) -> Result<Device> {
     get(db, "device", id)?.ok_or_else(|| DENIED.into())
@@ -312,6 +315,41 @@ pub(super) fn deliver(
         "pin" => verify(db, home, d, parse(payload)?, now),
         "events" => {
             report(db, home, d, parse(payload)?, now)?;
+            Ok(json!({"ok":true}))
+        }
+        "device" => {
+            // 이후 앱이 보낼 항목을 더해도 거절하지 않게 모르는 키는 무시한다.
+            #[derive(Deserialize)]
+            struct Consent {
+                modes: Vec<Ack>,
+                #[serde(default)]
+                alert: bool,
+            }
+            let c: Consent = parse(payload)?;
+            require(modes_ok(&c.modes), INVALID)?;
+            // 남은 회차가 쓰는 방식을 끄면 기기가 그 회차가 든 동기화 전체를 거부한다.
+            for m in dev.modes.iter().filter(|m| !c.modes.contains(m)) {
+                let used: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM slots WHERE dev=? AND state='queued' AND due>? AND json_extract(v,'$.ack')=?)",
+                        params![d, now.as_second() - 60, json!(m).as_str()],
+                        |r| r.get(0),
+                    )
+                    .db()?;
+                require(!used, MODE_IN_USE)?;
+            }
+            if dev.modes != c.modes {
+                let req = Request {
+                    op: "device.modes".into(),
+                    ..Default::default()
+                };
+                audit(db, "device", &req, d, now, "ok")?;
+            }
+            if dev.modes != c.modes || dev.alert != c.alert {
+                dev.modes = c.modes;
+                dev.alert = c.alert;
+                put(db, "device", d, &dev)?;
+            }
             Ok(json!({"ok":true}))
         }
         "sync" => {

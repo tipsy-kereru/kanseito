@@ -193,6 +193,16 @@ pub struct ServerWriteParams {
     /// How the recipient ends the alert: "normal", "pin" or "server". Required for `schedule.add`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ack: Option<String>,
+    /// Alert sound for `schedule.add`, `schedule.update` and `notify.send`: "device" (default, follow the
+    /// recipient's own settings), "ding", "standard" or "code102" (siren). A muted device stays silent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+    /// Alert screen, only with a `tone` other than "device": "auto" (default), "popup" or "red".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen: Option<String>,
+    /// Sound volume, only with a `tone` other than "device": "low", "normal" (default) or "high".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume: Option<String>,
     /// New UTC time for `occurrence.reschedule`, e.g. "2026-12-15T09:20:00Z".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub when: Option<String>,

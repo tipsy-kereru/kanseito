@@ -25,6 +25,7 @@ fn test_server(home: &Path) -> Arc<Server> {
                 suspended: false,
                 skew: 0,
                 cached_until: None,
+                alert: false,
             },
         )
         .unwrap();
@@ -1275,5 +1276,90 @@ fn operator_links_admit_one_device_each_without_prompts_and_revoke_blocks_it() {
             .unwrap()
             .iter()
             .all(|d| d["id"] != next_id.as_str())
+    );
+}
+
+fn allow(s: &Server, modes: &[Ack], alert: bool) -> Result<Value> {
+    s.incoming("a", "device", json!({"modes":modes,"alert":alert}))
+}
+
+/// 이전 앱은 모르는 키가 든 동기화 전체를 거부하므로, 지원을 알린 기기에만 강도를 보낸다.
+#[test]
+fn server_strength_reaches_only_devices_that_support_it_and_can_return_to_device_settings() {
+    let dir = tempdir().unwrap();
+    let s = test_server(dir.path());
+    let run = |v: Value| s.command(None, v, now());
+    let mut plain = meal("normal");
+    plain["tone"] = json!("device");
+    let made = run(plain).unwrap();
+    assert!(json!(sync(&s, "a").slots[0]).get("alert").is_none());
+
+    let mut loud = json!({"op":"schedule.update","id":made["assignmentId"],"ifVersion":1,
+        "tone":"code102","volume":"high"});
+    assert_eq!(run(loud.clone()).unwrap_err(), "ALERT_UNSUPPORTED");
+    allow(&s, &[Ack::Normal, Ack::Pin, Ack::Server], true).unwrap();
+    for (key, bad) in [("screen", "channels"), ("tone", "loud")] {
+        let mut wrong = loud.clone();
+        wrong[key] = json!(bad);
+        assert_eq!(run(wrong).unwrap_err(), INVALID, "{key}");
+    }
+    run(loud.clone()).unwrap();
+    let want = json!({"tone":"code102","screen":"auto","volume":"high"});
+    assert!(
+        sync(&s, "a")
+            .slots
+            .iter()
+            .all(|x| json!(x)["alert"] == want)
+    );
+
+    // 강도를 말하지 않은 수정은 그대로 두고, `device`는 기기 설정으로 되돌린다.
+    let id = &made["assignmentId"];
+    run(json!({"op":"schedule.update","id":id,"ifVersion":2,"title":"점심"})).unwrap();
+    assert_eq!(json!(sync(&s, "a").slots[0])["alert"], want);
+    loud = json!({"op":"schedule.update","id":id,"ifVersion":3,"tone":"device"});
+    run(loud).unwrap();
+    assert!(json!(sync(&s, "a").slots[0]).get("alert").is_none());
+}
+
+#[test]
+fn device_changes_its_own_modes_but_not_one_a_queued_alert_needs() {
+    let dir = tempdir().unwrap();
+    let s = test_server(dir.path());
+    let made = s.command(None, meal("pin"), Timestamp::now()).unwrap();
+    assert_eq!(allow(&s, &[Ack::Normal], true).unwrap_err(), MODE_IN_USE);
+    allow(&s, &[Ack::Normal, Ack::Pin], true).unwrap();
+    assert_eq!(status(&s, "a")["modes"], json!(["normal", "pin"]));
+    assert_eq!(status(&s, "b")["modes"], json!(["normal", "pin", "server"]));
+    let rm = json!({"op":"schedule.rm","id":made["assignmentId"],"ifVersion":1});
+    s.command(None, rm, Timestamp::now()).unwrap();
+    allow(&s, &[Ack::Normal], true).unwrap();
+    assert_eq!(
+        s.command(None, meal("pin"), Timestamp::now()).unwrap_err(),
+        DENIED
+    );
+    for bad in [&[][..], &[Ack::LocalPin], &[Ack::Pin, Ack::Pin]] {
+        assert_eq!(allow(&s, bad, true).unwrap_err(), INVALID);
+    }
+    let log = s.operator(json!({"op":"console"})).unwrap()["audit"].clone();
+    let changes = log.as_array().unwrap().iter();
+    let changes: Vec<_> = changes.filter(|r| r["op"] == "device.modes").collect();
+    assert_eq!(changes.len(), 2);
+    assert!(
+        changes
+            .iter()
+            .all(|r| r["by"] == "device" && r["deviceId"] == "a")
+    );
+}
+
+/// 업데이트 전에 보낸 요청을 업데이트 뒤 다시 보내도 같은 요청으로 알아본다.
+#[test]
+fn absent_strength_keeps_the_retry_hash_of_earlier_versions() {
+    let r: Request = parse(meal("normal")).unwrap();
+    let text = serde_json::to_string(&r).unwrap();
+    assert!(
+        !["tone", "screen", "volume"]
+            .iter()
+            .any(|k| text.contains(k)),
+        "{text}"
     );
 }

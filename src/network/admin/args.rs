@@ -12,6 +12,10 @@ const MAX_TEXT: usize = 200;
 const MAX_NAME: usize = 64;
 const MAX_IDENT: usize = 128;
 const MAX_DEVICES: usize = 32;
+/// `device`는 받는 기기의 설정을 따른다. 나머지는 `settings::AlertStyle`의 값이다.
+const TONES: [&str; 4] = ["device", "ding", "standard", "code102"];
+const SCREENS: [&str; 3] = ["auto", "popup", "red"];
+const VOLUMES: [&str; 3] = ["low", "normal", "high"];
 
 #[derive(Parser)]
 #[command(
@@ -185,6 +189,8 @@ pub enum NotifyCmd {
         #[arg(long)]
         ack: Option<Ack>,
         #[command(flatten)]
+        strength: Strength,
+        #[command(flatten)]
         w: Write,
     },
 }
@@ -263,6 +269,22 @@ pub struct Body {
     every: Option<String>,
     #[arg(long)]
     ack: Option<Ack>,
+    #[command(flatten)]
+    strength: Strength,
+}
+
+/// 서버가 정하는 알림 강도. 기기가 소리를 꺼 두었으면 소리는 나지 않는다.
+#[derive(Args)]
+pub struct Strength {
+    /// 알림음. `device`(기본)는 받는 기기의 설정을 따르고 code102는 사이렌이다.
+    #[arg(long, value_parser = TONES)]
+    tone: Option<String>,
+    /// 화면(`--tone`과 함께). auto는 알림음에 맞춘다.
+    #[arg(long, value_parser = SCREENS)]
+    screen: Option<String>,
+    /// 음량(`--tone`과 함께).
+    #[arg(long, value_parser = VOLUMES)]
+    volume: Option<String>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -329,7 +351,13 @@ impl Req {
                 b.in_.as_deref().map(parse_duration).transpose()?,
             )
             .opt("every", b.every.as_deref().map(parse_duration).transpose()?)
-            .opt("ack", b.ack.map(Ack::as_str)))
+            .opt("ack", b.ack.map(Ack::as_str))
+            .strength(b.strength))
+    }
+    fn strength(self, s: Strength) -> Self {
+        self.opt("tone", s.tone)
+            .opt("screen", s.screen)
+            .opt("volume", s.volume)
     }
 }
 
@@ -390,12 +418,14 @@ pub fn build(cmd: Cmd) -> Result<Plan, String> {
             title,
             message,
             ack,
+            strength,
             w,
         }) => Req::new("notify.send")
             .devices(devices)
             .opt("title", title)
             .opt("message", message)
             .opt("ack", ack.map(Ack::as_str))
+            .strength(strength)
             .write(w),
         Cmd::Events(E::List { device, after }) => Req::new("events.list")
             .opt("device", device)
@@ -442,6 +472,9 @@ const BODY: &[&str] = &[
     "inSeconds",
     "every",
     "ack",
+    "tone",
+    "screen",
+    "volume",
     "dryRun",
 ];
 const ADD: &[&str] = &[
@@ -453,6 +486,9 @@ const ADD: &[&str] = &[
     "tz",
     "inSeconds",
     "every",
+    "tone",
+    "screen",
+    "volume",
     "dryRun",
 ];
 const OCC: &[&str] = &["id", "device", "ifVersion", "requestId"];
@@ -513,7 +549,9 @@ const OPS: &[Op] = &[
     op(
         "notify.send",
         &["title", "requestId"],
-        &["device", "devices", "message", "ack", "dryRun"],
+        &[
+            "device", "devices", "message", "ack", "tone", "screen", "volume", "dryRun",
+        ],
     ),
     op("events.list", &[], &["device", "after"]),
     op("audit.list", &[], &["device", "after"]),
@@ -557,6 +595,10 @@ pub fn check(m: &Map<String, Value>) -> Result<(), String> {
     let has = |k: &str| m.contains_key(k);
     let count = |ks: &[&str]| ks.iter().filter(|k| has(k)).count();
     const WHEN: &[&str] = &["at", "inSeconds", "every"];
+    let toned = m.get("tone").is_some_and(|t| t != "device");
+    if (has("screen") || has("volume")) && !toned {
+        return Err("screen·volume은 device가 아닌 tone과 함께만 쓸 수 있음".into());
+    }
     match name {
         "schedule.add" | "notify.send" if count(&["device", "devices"]) != 1 => {
             Err("device 또는 devices 중 하나가 필요함".into())
@@ -635,6 +677,9 @@ fn value(k: &str, v: &Value) -> Result<(), String> {
             "normal" | "pin" | "server" => Ok(()),
             _ => Err("normal, pin, server 중 하나".into()),
         },
+        "tone" => one_of(s()?, &TONES),
+        "screen" => one_of(s()?, &SCREENS),
+        "volume" => one_of(s()?, &VOLUMES),
         "when" => {
             let t = s()?;
             match t.parse::<jiff::Timestamp>() {
@@ -649,6 +694,12 @@ fn value(k: &str, v: &Value) -> Result<(), String> {
             .ok_or_else(|| "true/false여야 함".into()),
         _ => Err("알 수 없는 키".into()),
     }
+}
+
+fn one_of(s: &str, all: &[&str]) -> Result<(), String> {
+    all.contains(&s)
+        .then_some(())
+        .ok_or_else(|| format!("{} 중 하나", all.join(", ")))
 }
 
 fn range(secs: u64, min: u64) -> Result<(), String> {
@@ -883,6 +934,44 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn strength_needs_a_tone_the_server_sets() {
+        let send = |extra: &[&str]| {
+            let base = ["notify", "send", "--device", "a", "--title", "t"];
+            parse(&[&base[..], &["--request-id", "r"], extra].concat())
+        };
+        for bad in [
+            &["--volume", "high"][..],
+            &["--screen", "red"],
+            &["--tone", "device", "--volume", "high"],
+            &["--tone", "loud"],
+            &["--tone", "ding", "--screen", "channels"],
+        ] {
+            assert!(send(bad).is_err(), "{bad:?}");
+        }
+        let m = call(&[
+            "schedule",
+            "update",
+            "as-1",
+            "--if-version",
+            "1",
+            "--request-id",
+            "r",
+            "--tone",
+            "code102",
+            "--screen",
+            "popup",
+            "--volume",
+            "low",
+        ]);
+        assert_eq!(
+            Value::Object(m),
+            json!({"op":"schedule.update","id":"as-1","ifVersion":1,"requestId":"r",
+                   "tone":"code102","screen":"popup","volume":"low"})
+        );
+        assert!(send(&["--tone", "device"]).is_ok());
     }
 
     #[test]

@@ -201,7 +201,7 @@ impl Peer {
         self.exchange("events", payload)?.report_result()
     }
 
-    /// `op`: "sync"(`{after:u64}`), "events", "pin"(`id` 포함). 성공 시 서버 처리기의 JSON, 실패 시 오류 코드.
+    /// `op`: "sync"(`{after:u64}`), "events", "pin"(`id` 포함), "device"(허용할 확인 방식과 앱 기능). 성공 시 서버 처리기의 JSON, 실패 시 오류 코드.
     pub fn call(&self, op: &str, payload: Value) -> Result<Value, String> {
         self.exchange(op, payload)?.json()
     }
@@ -216,6 +216,7 @@ impl Peer {
                 ("GET", format!("/v1/sync?after={after}"), None)
             }
             "events" => ("POST", "/v1/events".to_string(), Some(payload)),
+            "device" => ("POST", "/v1/device".to_string(), Some(payload)),
             "pin" => {
                 let id = payload
                     .get("id")

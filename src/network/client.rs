@@ -23,6 +23,14 @@ struct Sync {
     last: Option<Timestamp>,
     error: Option<String>,
 }
+impl Sync {
+    fn online(&self, now: Timestamp) -> bool {
+        self.error.is_none()
+            && self
+                .last
+                .is_some_and(|t| now.as_second() - t.as_second() < 60)
+    }
+}
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct Alert {
     pub slot: Slot,
@@ -46,6 +54,16 @@ pub struct Status {
 pub struct Client {
     home: PathBuf,
     db: Mutex<Connection>,
+    /// `device` 요청의 차례. 늦게 도착한 이전 방식이 새 방식을 되돌리지 않게 서버의 답까지 쥔다.
+    consent: Mutex<()>,
+}
+/// 서버에 알리는 이 기기의 허용 방식과 앱 기능.
+fn consent(modes: &[Ack]) -> Value {
+    json!({"modes": modes, "alert": true})
+}
+/// 서버가 `device` 요청을 받아들이지 않았다고 답했다(`HTTP 404`는 이 요청을 모르는 이전 서버).
+fn refused(code: &str) -> bool {
+    matches!(code, INVALID | DENIED | MODE_IN_USE | "HTTP 404")
 }
 fn enqueue(
     db: &Connection,
@@ -237,7 +255,7 @@ fn read(db: &Connection, e: Enrollment, now: Timestamp) -> Result<Status> {
         "SELECT json_extract(v,'$.rejected') FROM outbox WHERE json_extract(v,'$.rejected') IS NOT NULL ORDER BY n DESC LIMIT 1",
         [], |r| r.get(0),
     ).optional().db()?;
-    let online = s.error.is_none() && s.last.is_some_and(|t| now.as_second() - t.as_second() < 60);
+    let online = s.online(now);
     Ok(Status {
         device: e.id,
         name: e.name,
@@ -310,6 +328,7 @@ impl Client {
         let me = Arc::new(Self {
             home: home.join("peer"),
             db: Mutex::new(db),
+            consent: Mutex::new(()),
         });
         if let Some(e) = registration {
             me.spawn(&e.id);
@@ -343,6 +362,54 @@ impl Client {
         put(&*self.db.lock().db()?, "config", "enrollment", &binding)?;
         self.spawn(&id);
         Ok(id)
+    }
+    /// 이 기기가 허용할 확인 방식을 바꾼다. 서버가 보낼 수 있는 방식을 기기가 거부하면 동기화 전체가 멈추므로,
+    /// 켤 때는 기기에 먼저, 끌 때는 서버가 받아들인 뒤에 적용한다.
+    pub fn allow(&self, modes: Vec<Ack>) -> Result<()> {
+        require(
+            !modes.is_empty() && !modes.contains(&Ack::LocalPin),
+            INVALID,
+        )?;
+        let _turn = self.consent.lock().db()?;
+        let old = {
+            let db = self.db.lock().db()?;
+            require(synced(&db)?.online(Timestamp::now()), "OFFLINE")?;
+            enrolled(&db)?
+        };
+        let peer = link::Peer::load_for(&self.home, &old.id)?;
+        let set = |modes: Vec<Ack>| -> Result<()> {
+            let db = self.db.lock().db()?;
+            let mut e = enrolled(&db)?;
+            require(e.id == old.id, STALE)?;
+            e.modes = modes;
+            put(&db, "config", "enrollment", &e)
+        };
+        let mut both = old.modes.clone();
+        both.extend(modes.iter().filter(|m| !old.modes.contains(m)));
+        set(both)?;
+        match peer.call("device", consent(&modes)) {
+            Ok(_) => set(modes),
+            Err(code) => {
+                // 서버에 닿았는지 모르면 넓은 쪽으로 두고, 다시 연결할 때 `announce`가 서버를 맞춘다.
+                if refused(&code) || matches!(code.as_str(), RATE | "UNREACHABLE") {
+                    set(old.modes)?;
+                }
+                Err(code)
+            }
+        }
+    }
+    /// 연결할 때마다 허용 방식과 앱 기능을 알린다. 이 요청을 모르는 이전 서버와도 계속 동작한다.
+    fn announce(&self, peer: &link::Peer, id: &str) -> Result<()> {
+        let _turn = self.consent.lock().db()?;
+        let modes = {
+            let db = self.db.lock().db()?;
+            active_sync(&db, id)?;
+            enrolled(&db)?.modes
+        };
+        match peer.call("device", consent(&modes)) {
+            Err(code) if !refused(&code) => Err(code),
+            _ => Ok(()),
+        }
     }
     pub fn forget(&self, expected: &str) -> Result<()> {
         let mut db = self.db.lock().db()?;
@@ -427,12 +494,7 @@ impl Client {
                 INVALID,
             )?;
             let s = synced(&tx)?;
-            require(
-                s.error.is_none()
-                    && s.last
-                        .is_some_and(|t| Timestamp::now().as_second() - t.as_second() < 60),
-                "OFFLINE",
-            )?;
+            require(s.online(Timestamp::now()), "OFFLINE")?;
             (a.slot.version, enrolled(&tx)?.id, s.last)
         };
         let reply = link::Peer::load_for(&self.home, &device)
@@ -555,6 +617,7 @@ impl Client {
 }
 fn worker(weak: Weak<Client>, poll: bool, id: String) {
     let mut peer = None;
+    let mut announced = false;
     let mut delay = 1u64;
     while let Some(me) = weak.upgrade() {
         let Ok(start) = me.db.lock().db().and_then(|db| active_sync(&db, &id)) else {
@@ -563,12 +626,17 @@ fn worker(weak: Weak<Client>, poll: bool, id: String) {
         let result: Result<bool> = (|| {
             if peer.is_none() {
                 peer = Some(link::Peer::load_for(&me.home, &id)?);
+                announced = false;
             }
             let p = peer.as_ref().ok_or(STORAGE)?;
             if poll {
                 me.receive(p, &id)?;
                 Ok(false)
             } else {
+                if !announced {
+                    me.announce(p, &id)?;
+                    announced = true;
+                }
                 me.send(p, &id)
             }
         })();

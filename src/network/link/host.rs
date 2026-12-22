@@ -24,7 +24,7 @@ use super::{
 };
 use crate::network::{Contact, secret};
 
-/// 인증된 기기 요청 처리기: (기기 ID, 동작 "sync"|"events"|"pin", JSON 본문) → JSON 응답.
+/// 인증된 기기 요청 처리기: (기기 ID, 동작 "sync"|"events"|"pin"|"device", JSON 본문) → JSON 응답.
 pub type Handler = Arc<dyn Fn(&str, &str, Value) -> Result<Value, String> + Send + Sync>;
 
 /// 연결 링크 등록 처리기: (기기 ID, `{link,name,modes,tz}`, 승인 함수). 서버는 자기 DB 트랜잭션 안에서
@@ -456,6 +456,10 @@ async fn events(State(c): State<Conn>, Json(v): Json<Value>) -> Response {
     c.call("events", v).await
 }
 
+async fn device(State(c): State<Conn>, Json(v): Json<Value>) -> Response {
+    c.call("device", v).await
+}
+
 async fn verify_pin(
     State(c): State<Conn>,
     UrlPath(id): UrlPath<String>,
@@ -474,6 +478,7 @@ fn router() -> Router<Conn> {
         .route("/v1/enrollments/poll", post(poll))
         .route("/v1/sync", get(sync))
         .route("/v1/events", post(events))
+        .route("/v1/device", post(device))
         .route("/v1/occurrences/{id}/verify-pin", post(verify_pin))
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }

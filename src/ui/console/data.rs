@@ -4,6 +4,7 @@ use jiff::Timestamp;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 use kanseito::network::{PROFILE_LIMIT, RESERVED_PROFILES, link::allowed_ip, valid_profile_hours};
+use kanseito::settings::AlertStyle;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use std::net::SocketAddr;
@@ -110,6 +111,9 @@ pub struct Device {
     pub cached_until: Option<String>,
     #[serde(default)]
     pub last_rejection: Option<Rejection>,
+    /// 기기 앱이 서버가 정한 알림 강도를 지원한다.
+    #[serde(default)]
+    pub alert: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -185,6 +189,8 @@ pub struct Schedule {
     pub paused: bool,
     #[serde(default)]
     pub owner: Option<String>,
+    #[serde(default)]
+    pub alert: Option<AlertStyle>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -622,6 +628,7 @@ pub enum DraftError {
     Duration,
     TooFrequent,
     Ack,
+    Alert,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -635,14 +642,25 @@ pub struct Draft {
     pub days: Vec<u8>,
     pub dur: String,
     pub ack: Ack,
+    /// `None`은 기기 설정을 따른다.
+    pub alert: Option<AlertStyle>,
 }
 
 /// 선택한 확인 방식을 허용하지 않는 대상 기기 이름.
 pub fn ack_blockers(ack: Ack, targets: &[String], devices: &[Device]) -> Vec<String> {
+    blockers(targets, devices, |d| d.allows(ack))
+}
+
+/// 서버가 정한 알림 강도를 지원하지 않는 대상 기기 이름.
+pub fn alert_blockers(targets: &[String], devices: &[Device]) -> Vec<String> {
+    blockers(targets, devices, |d| d.alert)
+}
+
+fn blockers(targets: &[String], devices: &[Device], ok: impl Fn(&Device) -> bool) -> Vec<String> {
     targets
         .iter()
         .filter_map(|id| match devices.iter().find(|d| &d.id == id) {
-            Some(d) if d.allows(ack) => None,
+            Some(d) if ok(d) => None,
             Some(d) => Some(d.label().to_string()),
             None => Some(id.clone()),
         })
@@ -699,6 +717,20 @@ impl Draft {
             return Err(DraftError::Ack);
         }
         m.insert("ack".into(), json!(self.ack.key()));
+        match self.alert {
+            // 편집에서 기기 설정으로 되돌릴 수 있게 항상 적는다.
+            None => {
+                m.insert("tone".into(), json!("device"));
+            }
+            Some(_) if !alert_blockers(&self.targets, devices).is_empty() => {
+                return Err(DraftError::Alert);
+            }
+            Some(s) => {
+                m.insert("tone".into(), json!(s.tone));
+                m.insert("screen".into(), json!(s.screen));
+                m.insert("volume".into(), json!(s.volume));
+            }
+        }
         Ok(m)
     }
 
@@ -719,6 +751,7 @@ impl Draft {
             days: s.days.clone(),
             dur,
             ack: Ack::parse(&s.ack).unwrap_or(Ack::Normal),
+            alert: s.alert,
         }
     }
 }
@@ -1323,6 +1356,7 @@ mod tests {
             days: vec![7, 1, 2, 3, 4, 5, 6],
             dur: String::new(),
             ack: Ack::Pin,
+            alert: None,
         }
     }
 
@@ -1333,7 +1367,22 @@ mod tests {
         assert_eq!(
             p,
             json!({"device":"pc-a","title":"저녁 식사","message":"밥먹어","at":"18:00",
-                   "days":[1,2,3,4,5,6,7],"tz":"Asia/Seoul","ack":"pin"})
+                   "days":[1,2,3,4,5,6,7],"tz":"Asia/Seoul","ack":"pin","tone":"device"})
+        );
+        let siren = Draft {
+            alert: Some(AlertStyle {
+                tone: kanseito::settings::AlertTone::Code102,
+                ..Default::default()
+            }),
+            ..draft()
+        };
+        assert_eq!(siren.payload(&devs), Err(DraftError::Alert));
+        let mut newer = devs.clone();
+        newer[0].alert = true;
+        let p = siren.payload(&newer).unwrap();
+        assert_eq!(
+            (&p["tone"], &p["screen"], &p["volume"]),
+            (&json!("code102"), &json!("auto"), &json!("normal"))
         );
         let mut alarm = draft();
         alarm.days.clear();
@@ -1348,7 +1397,7 @@ mod tests {
         };
         assert_eq!(
             Value::Object(once.payload(&devs).unwrap()),
-            json!({"devices":["pc-a","pc-b"],"title":"저녁 식사","message":"밥먹어","inSeconds":1200,"ack":"normal"})
+            json!({"devices":["pc-a","pc-b"],"title":"저녁 식사","message":"밥먹어","inSeconds":1200,"ack":"normal","tone":"device"})
         );
         let multi = Draft {
             targets: vec!["pc-a".into(), "pc-b".into()],

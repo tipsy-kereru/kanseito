@@ -172,6 +172,22 @@ catalog! {
     rx_pin: ["서버 운영자에게 받은 PIN을 입력하세요.", "サーバー運用者から受け取ったPINを入力してください。", "请输入从服务器管理员处获得的 PIN。", "Enter the PIN from the server operator."];
     rx_server: ["서버가 해제할 때까지 창이 남습니다.", "サーバーが解除するまで画面が残ります。", "在服务器解除前窗口保持显示。", "Stays open until the server releases it."];
     rx_silent: ["미리보기에서는 소리가 나지 않습니다.", "プレビューでは音が鳴りません。", "预览不会发出声音。", "The preview makes no sound."];
+    ack_blocked: ["받는 기기의 서버 연결 창에서 허용하면 고를 수 있습니다.", "受信機器の「サーバー接続」で許可すると選べます。", "在接收设备的“连接服务器”窗口中允许后即可选择。", "Allow it in the recipient's Server link window to use it."];
+    strength: ["알림 강도", "通知の強さ", "提醒强度", "Strength"];
+    by_device: ["기기 설정 따름", "機器の設定", "按设备设置", "Device settings"];
+    ding: ["띵", "短いベル", "短铃", "Ding"];
+    standard_tone: ["기본음", "標準音", "标准音", "Default"];
+    siren: ["사이렌", "サイレン", "警笛", "Siren"];
+    screen_label: ["화면", "画面", "画面", "Screen"];
+    screen_auto: ["자동", "自動", "自动", "Auto"];
+    popup_only: ["팝업만", "通知窓のみ", "仅弹窗", "Popup only"];
+    red_alert: ["적색 경보", "赤色警報", "红色警报", "Red alert"];
+    volume_label: ["음량", "音量", "音量", "Volume"];
+    volume_low: ["작게", "小", "低", "Low"];
+    volume_normal: ["보통", "中", "中", "Normal"];
+    volume_high: ["크게", "大", "高", "High"];
+    strength_blocked(names): ["{names}: 앱을 업데이트해야 강도를 정할 수 있습니다.", "{names}: アプリの更新後に強さを指定できます。", "{names}：更新应用后才能指定强度。", "{names}: update the app to set the strength."];
+    rx_server_set: ["알림 강도는 서버가 정합니다. 기기가 무음이면 소리는 나지 않습니다.", "強さはサーバーが決めます。機器が消音なら音は鳴りません。", "强度由服务器指定。设备静音时不会发声。", "The server sets the strength. A muted device stays silent."];
     rx_settings: ["알림 강도와 무음은 수신 기기 설정을 따릅니다.", "通知の強さと消音は受信機器の設定に従います。", "提醒强度与静音遵循接收设备的设置。", "Alert strength and mute follow the device's settings."];
     server: ["서버", "サーバー", "服务器", "Server"];
     bind_now: ["현재 접속 주소", "現在の接続アドレス", "当前监听地址", "Current bind"];
@@ -227,7 +243,7 @@ catalog! {
     start_hour: ["시작 시", "開始時", "开始时", "Start hour"];
     end_hour: ["끝 시", "終了時", "结束时", "End hour"];
     rights: ["권한", "権限", "权限", "Rights"];
-    modes: ["알림 강도", "通知の強さ", "提醒强度", "Dismissal modes"];
+    modes: ["확인 방식", "確認方式", "确认方式", "Dismissal modes"];
     release_right: ["서버 강제 해제", "サーバー強制解除", "服务器强制解除", "Server release"];
     pin_right: ["PIN 열람", "PIN閲覧", "查看 PIN", "PIN access"];
     granted: ["허용", "許可", "允许", "Granted"];
@@ -516,6 +532,12 @@ pub fn op_name(op: &str) -> String {
         "device.reconnect" => ["재접속", "再接続", "已重连", "Reconnected"],
         "device.suspend" => ["배정 중지", "割当停止", "停止分配", "Device suspended"],
         "device.resume" => ["배정 재개", "割当再開", "恢复分配", "Device resumed"],
+        "device.modes" => [
+            "확인 방식 허용 변경",
+            "確認方式の許可変更",
+            "更改允许的确认方式",
+            "Allowed dismissal changed",
+        ],
         "approve" => ["기기 승인", "機器承認", "批准设备", "Device approved"],
         "decline" => ["등록 거절", "登録拒否", "拒绝登记", "Request declined"],
         "revoke" => ["연결 폐기", "接続破棄", "撤销连接", "Device revoked"],
@@ -762,6 +784,12 @@ pub fn draft_error(e: DraftError) -> String {
             "目标设备不允许此确认方式。",
             "A target device does not allow this dismissal.",
         ]),
+        DraftError::Alert => pick([
+            "대상 기기의 앱을 업데이트해야 알림 강도를 정할 수 있습니다.",
+            "対象機器のアプリを更新すると通知の強さを指定できます。",
+            "更新目标设备的应用后才能指定提醒强度。",
+            "Update the app on the target device to set the strength.",
+        ]),
     }
 }
 
@@ -821,9 +849,9 @@ pub fn profile_error(e: ProfileError) -> String {
             "Pick at least one right.",
         ]),
         ProfileError::NoMode => pick([
-            "알림 강도를 하나 이상 고르세요.",
-            "通知の強さを1つ以上選んでください。",
-            "请至少选择一种提醒强度。",
+            "확인 방식을 하나 이상 고르세요.",
+            "確認方式を1つ以上選んでください。",
+            "请至少选择一种确认方式。",
             "Pick at least one dismissal mode.",
         ]),
         ProfileError::Hours => pick([

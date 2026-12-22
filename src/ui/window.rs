@@ -4525,6 +4525,7 @@ mod tests {
             ack: Ack::Normal,
             immediate: false,
             reminded: false,
+            alert: None,
         }
     }
 

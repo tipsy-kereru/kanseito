@@ -46,6 +46,7 @@ const STALE: &str = "STALE_VERSION";
 const NOT_PENDING: &str = "NOT_PENDING";
 const RATE: &str = "RATE_LIMITED";
 const STORAGE: &str = "STORAGE_ERROR";
+const MODE_IN_USE: &str = "MODE_IN_USE";
 fn terminal_report_error(code: &str) -> bool {
     matches!(code, STALE | NOT_PENDING | INVALID | DENIED)
 }
@@ -198,6 +199,10 @@ pub struct Slot {
     pub ack: Ack,
     pub immediate: bool,
     pub reminded: bool,
+    /// 서버가 정한 알림 강도. 없으면 기기 설정을 따른다. 이전 앱은 모르는 키가 든 동기화 전체를 거부하므로
+    /// 있을 때만 보낸다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert: Option<crate::settings::AlertStyle>,
 }
 impl Slot {
     fn validate(&self, device: &str, modes: &[Ack]) -> Result<()> {
