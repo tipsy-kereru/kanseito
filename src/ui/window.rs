@@ -3235,8 +3235,9 @@ fn configure_approval_popup_window(window: &Window) {
 #[cfg(not(any(windows, target_os = "macos")))]
 fn configure_approval_popup_window(_window: &Window) {}
 
+/// 미니 바와 확인이 필요한 알림창을 다른 창 위에 둔다. 포커스는 가져오지 않는다.
 #[cfg(windows)]
-fn configure_minibar_window(window: &Window) {
+fn keep_on_top(window: &Window) {
     use windows::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongW, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOSIZE, SetWindowLongW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -3263,7 +3264,7 @@ fn configure_minibar_window(window: &Window) {
 }
 
 #[cfg(target_os = "macos")]
-fn configure_minibar_window(window: &Window) {
+fn keep_on_top(window: &Window) {
     use objc2_app_kit::{NSFloatingWindowLevel, NSWindowCollectionBehavior};
     with_ns_window(window, |ns_window| {
         ns_window.setLevel(NSFloatingWindowLevel);
@@ -3273,7 +3274,7 @@ fn configure_minibar_window(window: &Window) {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn configure_minibar_window(_window: &Window) {}
+fn keep_on_top(_window: &Window) {}
 
 fn close_minibar(slot: &SharedMiniBar, cx: &mut App) {
     if let Some(handle) = slot.borrow_mut().take() {
@@ -3322,7 +3323,7 @@ fn open_minibar(
             ..Default::default()
         },
         move |window, cx| {
-            configure_minibar_window(window);
+            keep_on_top(window);
             *slot_fill.borrow_mut() = Some(Window::window_handle(window));
             let on_expand: super::hud::overlays::ExpandFn = Rc::new(move |mb_win, cx| {
                 *slot_expand.borrow_mut() = None;
@@ -3864,8 +3865,7 @@ fn open_pin_window(
             ..Default::default()
         },
         move |window, cx| {
-            #[cfg(windows)]
-            strip_resize_and_maximize(window);
+            keep_on_top(window);
             let view = cx.new(|cx| PinAlertView::new(store, items, on_mute, on_done, window, cx));
             guide::yield_to(&view, cx);
             let for_close = view.clone();
@@ -3948,8 +3948,8 @@ fn open_popup(
             let message = notice.message().map(str::to_owned);
             let v = cx.new(|cx| PopupView::new(theme_dir, have_gif, notice, dispatch, window, cx));
             guide::yield_to(&v, cx);
+            keep_on_top(window);
             if dispatch.red {
-                configure_minibar_window(window);
                 {
                     let mut group = alerts.borrow_mut();
                     group.active.push(ActiveAlert {
@@ -3965,9 +3965,6 @@ fn open_popup(
                     group.refresh(cx);
                 })
                 .detach();
-            } else {
-                #[cfg(windows)]
-                strip_resize_and_maximize(window);
             }
             cx.new(|cx| Root::new(v, window, cx))
         },

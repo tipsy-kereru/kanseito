@@ -382,6 +382,7 @@ fn refresh(hub: &Rc<RefCell<Hub>>, s: Status, cx: &mut App) {
                 },
                 move |window, cx| {
                     if alarm {
+                        keep_on_top(window);
                         window.on_window_should_close(cx, |_, _| false);
                     }
                     let view = cx.new(|cx| Panel::new(c, initial, alarm, window, cx));
