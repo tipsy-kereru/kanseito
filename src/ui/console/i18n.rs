@@ -461,6 +461,7 @@ pub fn sched_state(s: SchedState) -> String {
         SchedState::Delivering => delivering(),
         SchedState::Applied => pick(["적용됨", "適用済み", "已应用", "Applied"]),
         SchedState::Ended(state) => occ_status(state, None, None).0,
+        SchedState::NoRecord => pick(["기록 없음", "記録なし", "无记录", "No record"]),
     }
 }
 

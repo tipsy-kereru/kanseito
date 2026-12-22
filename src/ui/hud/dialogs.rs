@@ -2254,6 +2254,16 @@ fn mode_reason(v: Verdict, s: &mode::State) -> Option<String> {
     }
 }
 
+fn mode_save_hint(verdict: Verdict, pick: Mode, saved: Mode) -> Option<(bool, String)> {
+    // 전환이 거부되면 비활성화된 적용 버튼 대신 mode_reason의 해결 방법을 유지한다.
+    (!matches!(verdict, Verdict::Rejected(_))).then(|| {
+        (
+            false,
+            tr::mode_unapplied(tr::mode_name(pick), tr::mode_name(saved)),
+        )
+    })
+}
+
 fn notify_methods() -> [(NotifyMethod, &'static str, &'static str); 4] {
     [
         (NotifyMethod::Banner, tr::banner(), "banner"),
@@ -2663,10 +2673,9 @@ impl SettingsDialogView {
         let shown = self.mode_state.as_ref().ok().map(|s| s.0);
         if let Some(saved) = unapplied_mode(self.mode_pick, shown, disk_mode) {
             self.mode_confirm = false;
-            self.mode_msg = Some((
-                false,
-                tr::mode_unapplied(tr::mode_name(self.mode_pick), tr::mode_name(saved)),
-            ));
+            self.mode_msg = self
+                .mode_verdict()
+                .and_then(|verdict| mode_save_hint(verdict, self.mode_pick, saved));
             self.refresh_mode(cx);
             cx.notify();
             return None;
@@ -4738,7 +4747,10 @@ mod tests {
         for (language, _, _) in tr::LANGUAGES {
             tr::activate(language);
             let busy = client(3);
-            let reason = mode_reason(mode::verdict(&busy, Mode::Local), &busy).unwrap();
+            let rejected = mode::verdict(&busy, Mode::Local);
+            assert_eq!(mode_save_hint(rejected, Mode::Local, Mode::Client), None);
+            assert!(mode_save_hint(Verdict::Allowed, Mode::Local, Mode::Client).is_some());
+            let reason = mode_reason(rejected, &busy).unwrap();
             assert!(reason.contains('3'), "{reason}");
             let escape =
                 ["관리 연결 폐기", "接続を解除", "移除管理", "Decommission"][language as usize];

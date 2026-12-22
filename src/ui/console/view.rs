@@ -362,7 +362,7 @@ fn sched_color(s: d::SchedState, t: &Theme) -> Hsla {
         d::SchedState::Applied => t.done,
         d::SchedState::Ended(d::State::Failed) => t.danger,
         d::SchedState::Ended(d::State::Missed) => t.amber,
-        d::SchedState::Paused | d::SchedState::Ended(_) => t.soft,
+        d::SchedState::Paused | d::SchedState::Ended(_) | d::SchedState::NoRecord => t.soft,
         _ => t.amber,
     }
 }
@@ -2167,7 +2167,9 @@ impl ConsoleView {
                 )
             })
             .collect();
-        rows_data.sort_by_key(|(_, state)| matches!(state, d::SchedState::Ended(_)));
+        rows_data.sort_by_key(|(_, state)| {
+            matches!(state, d::SchedState::Ended(_) | d::SchedState::NoRecord)
+        });
         let count = txt(format!("{:02}", rows_data.len()), Ty::Code, t.ink).into_any_element();
         let col = |s: SharedString, w: f32, c: Hsla| txt(s, Ty::Micro, c).w(px(w)).flex_none();
         let head = div()
@@ -2183,7 +2185,7 @@ impl ConsoleView {
         let mut rows = Vec::new();
         for (s, state) in rows_data {
             let sel = self.sel_sched.as_deref() == Some(s.id.as_str());
-            let ink = if matches!(state, d::SchedState::Ended(_)) {
+            let ink = if matches!(state, d::SchedState::Ended(_) | d::SchedState::NoRecord) {
                 t.soft
             } else {
                 t.ink
@@ -2208,6 +2210,7 @@ impl ConsoleView {
                 None
             };
             let when = actual.unwrap_or_else(|| match (&s.at, s.in_seconds, s.every) {
+                _ if state == d::SchedState::NoRecord => "—".into(),
                 (Some(at), _, _) => at.clone(),
                 (None, Some(sec), _) => format!("+{}", d::dur_text(sec)),
                 (None, None, Some(sec)) => format!("/{}", d::dur_text(sec)),

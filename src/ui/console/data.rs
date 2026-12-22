@@ -483,6 +483,7 @@ pub enum SchedState {
     Delivering,
     Applied,
     Ended(State),
+    NoRecord,
 }
 
 pub fn sched_state(s: &Schedule, dev: Option<&Device>, occ: &[Occurrence]) -> SchedState {
@@ -516,11 +517,9 @@ pub fn sched_state(s: &Schedule, dev: Option<&Device>, occ: &[Occurrence]) -> Sc
             _ => {}
         }
     }
-    if s.one_shot()
-        && !queued
-        && let Some(state) = ended
-    {
-        return SchedState::Ended(state);
+    // 관제 스냅샷의 종료 이력은 기기당 64건이다. 기기 동기화만으로 과거 결과를 추정하지 않는다.
+    if s.one_shot() && !queued {
+        return ended.map_or(SchedState::NoRecord, SchedState::Ended);
     }
     if applied.unwrap_or_else(|| dev.is_some_and(|d| !d.pending_apply())) {
         SchedState::Applied
@@ -1203,6 +1202,15 @@ mod tests {
             ..Default::default()
         };
         let mut d = dev("a", &["normal"]);
+        let once = Schedule {
+            in_seconds: Some(60),
+            ..s.clone()
+        };
+        assert_eq!(sched_state(&once, Some(&d), &[]), SchedState::NoRecord);
+        let s = Schedule {
+            every: Some(3600),
+            ..s
+        };
         assert_eq!(sched_state(&s, Some(&d), &[]), SchedState::Applied);
         d.version = Some(2);
         assert_eq!(sched_state(&s, Some(&d), &[]), SchedState::Delivering);
