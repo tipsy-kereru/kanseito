@@ -5,7 +5,10 @@ use serde_json::json;
 mod tests;
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
     thread,
     time::Duration,
 };
@@ -56,6 +59,8 @@ pub struct Client {
     db: Mutex<Connection>,
     /// `device` 요청의 차례. 늦게 도착한 이전 방식이 새 방식을 되돌리지 않게 서버의 답까지 쥔다.
     consent: Mutex<()>,
+    /// 지금 연결된 서버에 허용 방식을 알렸다. 어느 쪽이든 통신에 실패하면 다시 알린다(서버 재시작·업데이트).
+    announced: AtomicBool,
 }
 /// 서버에 알리는 이 기기의 허용 방식과 앱 기능.
 fn consent(modes: &[Ack]) -> Value {
@@ -329,6 +334,7 @@ impl Client {
             home: home.join("peer"),
             db: Mutex::new(db),
             consent: Mutex::new(()),
+            announced: AtomicBool::new(false),
         });
         if let Some(e) = registration {
             me.spawn(&e.id);
@@ -363,13 +369,10 @@ impl Client {
         self.spawn(&id);
         Ok(id)
     }
-    /// 이 기기가 허용할 확인 방식을 바꾼다. 서버가 보낼 수 있는 방식을 기기가 거부하면 동기화 전체가 멈추므로,
+    /// 이 기기가 `mode`를 허용할지 바꾼다(일반 확인은 늘 허용). 서버가 보낼 수 있는 방식을 기기가 거부하면 동기화 전체가 멈추므로,
     /// 켤 때는 기기에 먼저, 끌 때는 서버가 받아들인 뒤에 적용한다.
-    pub fn allow(&self, modes: Vec<Ack>) -> Result<()> {
-        require(
-            !modes.is_empty() && !modes.contains(&Ack::LocalPin),
-            INVALID,
-        )?;
+    pub fn allow(&self, mode: Ack, on: bool) -> Result<()> {
+        require(matches!(mode, Ack::Pin | Ack::Server), INVALID)?;
         let _turn = self.consent.lock().db()?;
         let old = {
             let db = self.db.lock().db()?;
@@ -384,21 +387,27 @@ impl Client {
             e.modes = modes;
             put(&db, "config", "enrollment", &e)
         };
-        let mut both = old.modes.clone();
-        both.extend(modes.iter().filter(|m| !old.modes.contains(m)));
-        set(both)?;
+        // 화면이 아니라 저장된 값에서 한 방식만 바꿔, 잇따른 변경이 서로를 되돌리지 않는다.
+        let mut modes = old.modes.clone();
+        modes.retain(|m| *m != mode);
+        if on {
+            modes.push(mode);
+            set(modes.clone())?;
+        }
         match peer.call("device", consent(&modes)) {
             Ok(_) => set(modes),
             Err(code) => {
-                // 서버에 닿았는지 모르면 넓은 쪽으로 두고, 다시 연결할 때 `announce`가 서버를 맞춘다.
                 if refused(&code) || matches!(code.as_str(), RATE | "UNREACHABLE") {
-                    set(old.modes)?;
+                    set(old.modes.clone())?;
+                } else {
+                    // 서버가 받아들였는지 모르면 넓은 쪽으로 두고 다시 알려 서버를 맞춘다.
+                    self.announced.store(false, SeqCst);
                 }
                 Err(code)
             }
         }
     }
-    /// 연결할 때마다 허용 방식과 앱 기능을 알린다. 이 요청을 모르는 이전 서버와도 계속 동작한다.
+    /// 허용 방식과 앱 기능을 알린다. 이 요청을 모르는 이전 서버와도 계속 동작한다.
     fn announce(&self, peer: &link::Peer, id: &str) -> Result<()> {
         let _turn = self.consent.lock().db()?;
         let modes = {
@@ -617,7 +626,6 @@ impl Client {
 }
 fn worker(weak: Weak<Client>, poll: bool, id: String) {
     let mut peer = None;
-    let mut announced = false;
     let mut delay = 1u64;
     while let Some(me) = weak.upgrade() {
         let Ok(start) = me.db.lock().db().and_then(|db| active_sync(&db, &id)) else {
@@ -626,16 +634,15 @@ fn worker(weak: Weak<Client>, poll: bool, id: String) {
         let result: Result<bool> = (|| {
             if peer.is_none() {
                 peer = Some(link::Peer::load_for(&me.home, &id)?);
-                announced = false;
             }
             let p = peer.as_ref().ok_or(STORAGE)?;
             if poll {
                 me.receive(p, &id)?;
                 Ok(false)
             } else {
-                if !announced {
+                // 먼저 표시해, 알리는 동안 난 다른 실패가 지워지지 않는다.
+                if !me.announced.swap(true, SeqCst) {
                     me.announce(p, &id)?;
-                    announced = true;
                 }
                 me.send(p, &id)
             }
@@ -648,6 +655,7 @@ fn worker(weak: Weak<Client>, poll: bool, id: String) {
             }
             Err(err) => {
                 peer = None;
+                me.announced.store(false, SeqCst);
                 if !matches!(me.record_failure(&id, start.last, &err), Ok(true)) {
                     break;
                 }

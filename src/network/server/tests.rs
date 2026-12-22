@@ -1351,6 +1351,40 @@ fn device_changes_its_own_modes_but_not_one_a_queued_alert_needs() {
     );
 }
 
+/// 대기 회차가 없어도 앞으로 회차를 만들 예약이 있으면 끄지 못하고, 끈 방식의 회차는 만들지 않는다.
+#[test]
+fn a_repeating_schedule_without_a_queued_alert_still_holds_its_mode() {
+    let dir = tempdir().unwrap();
+    let s = test_server(dir.path());
+    let run = |v: Value| s.command(None, v, now());
+    let mut weekly = meal("pin");
+    weekly["days"] = json!([3]);
+    let made = run(weekly).unwrap();
+    let slots = sync(&s, "a").slots;
+    assert_eq!(slots.len(), 1);
+    run(occurrence("occurrence.skip", &slots[0])).unwrap();
+    // 다음 동기화가 새 회차를 채우기 전, 또는 배정 중지라 채우지 않는 동안.
+    assert_eq!(allow(&s, &[Ack::Normal], true).unwrap_err(), MODE_IN_USE);
+    let suspend = |op: &str| run(json!({"op":op,"device":"a"})).unwrap();
+    suspend("device.suspend");
+    assert_eq!(allow(&s, &[Ack::Normal], true).unwrap_err(), MODE_IN_USE);
+    suspend("device.resume");
+
+    // 일시정지한 예약은 막지 않지만, 끈 뒤에는 재개할 수 없다.
+    let change = |op: &str, v: u64| json!({"op":op,"id":made["assignmentId"],"ifVersion":v});
+    run(change("schedule.pause", 1)).unwrap();
+    allow(&s, &[Ack::Normal], true).unwrap();
+    assert_eq!(run(change("schedule.resume", 2)).unwrap_err(), DENIED);
+    {
+        let db = s.db.lock().unwrap();
+        let id = made["assignmentId"].as_str().unwrap();
+        let mut a = get::<Assignment>(&db, "assignment", id).unwrap().unwrap();
+        a.paused = false;
+        put(&db, "assignment", id, &a).unwrap();
+    }
+    assert!(sync(&s, "a").slots.is_empty());
+}
+
 /// 업데이트 전에 보낸 요청을 업데이트 뒤 다시 보내도 같은 요청으로 알아본다.
 #[test]
 fn absent_strength_keeps_the_retry_hash_of_earlier_versions() {

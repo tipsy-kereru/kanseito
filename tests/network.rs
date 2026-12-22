@@ -460,7 +460,12 @@ fn device_owner_changes_allowed_modes_after_pairing_and_gets_the_server_strength
     eventually(|| shown()["alert"] == true && client.tick().unwrap().online);
     assert!(send("pin").is_err());
 
-    client.allow(vec![Ack::Normal, Ack::Pin]).unwrap();
+    // 잇따라 바꿔도 앞의 변경이 되돌아가지 않는다.
+    client.allow(Ack::Server, true).unwrap();
+    client.allow(Ack::Pin, true).unwrap();
+    assert_eq!(shown()["modes"], json!(["normal", "server", "pin"]));
+    client.allow(Ack::Server, false).unwrap();
+    assert!(client.allow(Ack::Normal, false).is_err());
     assert_eq!(shown()["modes"], json!(["normal", "pin"]));
     let made = send("pin").unwrap();
     eventually(|| client.tick().unwrap().next.len() == 1);
@@ -471,13 +476,13 @@ fn device_owner_changes_allowed_modes_after_pairing_and_gets_the_server_strength
     );
 
     // 남은 PIN 예약이 있으면 끄지 못하고, 양쪽 모두 그대로다.
-    assert_eq!(client.allow(vec![Ack::Normal]).unwrap_err(), "MODE_IN_USE");
+    assert_eq!(client.allow(Ack::Pin, false).unwrap_err(), "MODE_IN_USE");
     assert_eq!(client.tick().unwrap().modes, [Ack::Normal, Ack::Pin]);
     assert_eq!(shown()["modes"], json!(["normal", "pin"]));
     server
         .operator(json!({"op":"schedule.rm","id":made["assignmentId"],"ifVersion":1}))
         .unwrap();
-    client.allow(vec![Ack::Normal]).unwrap();
+    client.allow(Ack::Pin, false).unwrap();
     assert_eq!(client.tick().unwrap().modes, [Ack::Normal]);
     assert!(send("pin").is_err());
     send("normal").unwrap();

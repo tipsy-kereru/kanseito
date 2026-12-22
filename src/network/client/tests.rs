@@ -742,3 +742,40 @@ fn cached_view_matches_the_app_and_never_moves_or_confirms_alarms() {
     assert_eq!(live.pending.len(), 1);
     assert!(cached(dir.path()).unwrap().unwrap() == live);
 }
+
+/// 보낼 보고가 없어도 서버와 끊겼다 이어지면 허용 방식을 다시 알린다(서버 업데이트·응답 유실).
+#[test]
+fn a_lost_sync_makes_an_idle_client_announce_its_modes_again() {
+    use std::sync::atomic::AtomicUsize;
+    let dir = tempfile::tempdir().unwrap();
+    let c = cache(dir.path());
+    let (told, polls) = (Arc::new(AtomicUsize::new(0)), AtomicUsize::new(0));
+    let seen = told.clone();
+    let host = link::Host::start(
+        dir.path(),
+        "127.0.0.1:0",
+        Arc::new(move |_, op, v| match op {
+            "device" => {
+                assert_eq!(v, consent(&[Ack::Normal, Ack::Pin, Ack::Server]));
+                seen.fetch_add(1, SeqCst);
+                Ok(json!({"ok":true}))
+            }
+            // 처음 알린 뒤의 동기화 한 번만 실패한다.
+            "sync" if seen.load(SeqCst) == 1 && polls.fetch_add(1, SeqCst) == 0 => {
+                Err(STORAGE.into())
+            }
+            _ => Ok(Value::Null),
+        }),
+    )
+    .unwrap();
+    let id = register(&c, &host);
+    host.approve(&id, true).unwrap();
+    c.spawn(&id);
+    let until = std::time::Instant::now() + Duration::from_secs(15);
+    while told.load(SeqCst) < 2 {
+        assert!(std::time::Instant::now() < until, "not announced again");
+        thread::sleep(Duration::from_millis(40));
+    }
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(told.load(SeqCst), 2, "a healthy link announces once");
+}

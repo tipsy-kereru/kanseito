@@ -327,7 +327,9 @@ pub(super) fn deliver(
             }
             let c: Consent = parse(payload)?;
             require(modes_ok(&c.modes), INVALID)?;
-            // 남은 회차가 쓰는 방식을 끄면 기기가 그 회차가 든 동기화 전체를 거부한다.
+            // 남은 회차나 앞으로 회차를 만들 반복 예약이 쓰는 방식을 끄면 기기가 동기화 전체를 거부한다.
+            // 다음 회차를 건너뛴 주간 예약처럼 대기 회차가 없는 예약도 있다.
+            let schedules = list::<Assignment>(db, "assignment")?;
             for m in dev.modes.iter().filter(|m| !c.modes.contains(m)) {
                 let used: bool = db
                     .query_row(
@@ -336,7 +338,10 @@ pub(super) fn deliver(
                         |r| r.get(0),
                     )
                     .db()?;
-                require(!used, MODE_IN_USE)?;
+                let coming = schedules
+                    .iter()
+                    .any(|a| a.device_id == d && a.ack == *m && !a.paused && a.next.is_some());
+                require(!used && !coming, MODE_IN_USE)?;
             }
             if dev.modes != c.modes {
                 let req = Request {
@@ -363,7 +368,8 @@ pub(super) fn deliver(
             if !dev.suspended {
                 for mut a in list::<Assignment>(db, "assignment")?
                     .into_iter()
-                    .filter(|a| a.device_id == d)
+                    // 기기가 끈 방식의 회차는 만들지 않는다.
+                    .filter(|a| a.device_id == d && dev.modes.contains(&a.ack))
                 {
                     changed |= a.extend(db, now)?;
                 }

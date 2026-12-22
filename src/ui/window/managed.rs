@@ -999,12 +999,7 @@ impl Panel {
                                         .track_focus(&self.handles[n])
                                         .disabled(self.busy || !status.online)
                                         .on_click(cx.listener(move |p, _, _, cx| {
-                                            let mut modes = p.status.modes.clone();
-                                            modes.retain(|m| *m != mode);
-                                            if !on {
-                                                modes.push(mode);
-                                            }
-                                            p.perform(cx, move |c| c.allow(modes));
+                                            p.perform(cx, move |c| c.allow(mode, !on));
                                         }))
                                 },
                             ),
