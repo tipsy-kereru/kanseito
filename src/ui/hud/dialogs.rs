@@ -2,6 +2,7 @@
 //! 앱 안 알림(UC-06 `HudNotice`), 발화·실패·결과 유실 팝업(UC-10/11/11b).
 
 use crate::ui::hud::i18n as tr;
+use crate::ui::press::Press;
 use crate::ui::runtime::{self, Runtime};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -1332,9 +1333,13 @@ impl HudFormView {
                     .cursor_pointer()
                     .hover(move |s| s.border_color(ink))
                     .active(move |s| s.bg(press))
-                    .on_click(cx.listener(move |f, _, w, cx| {
-                        cb(f, delta, w, cx);
-                    }))
+                    .relative()
+                    .on_press(
+                        false,
+                        cx.listener(move |f, _, w, cx| {
+                            cb(f, delta, w, cx);
+                        }),
+                    )
                     .child(hud_icon(icon, 14.0, t.ink))
             };
 

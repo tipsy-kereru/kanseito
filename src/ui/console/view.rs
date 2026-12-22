@@ -8,6 +8,7 @@ use super::draw::{self, DISABLED, RADIUS, S1, S2, S3, S4, S6, Theme};
 use super::fonts::{self, HudText, Ty};
 use super::i18n::{self as tr, Lang};
 use crate::ui::guide::{self, Page, Place, Target};
+use crate::ui::press::Press;
 use crate::ui::runtime::{self, Runtime};
 use gpui::prelude::*;
 use gpui::{
@@ -1088,6 +1089,7 @@ impl ConsoleView {
             el = el.track_focus(&fh.tab_stop(true)).tab_stop(true);
         }
         let allowed_key = activation_key(&h.key);
+        let pointer_only = allowed_key.is_none();
         let el = el
             .id(h.key.clone())
             .role(h.role)
@@ -1096,16 +1098,17 @@ impl ConsoleView {
         if !live {
             return el;
         }
-        el.cursor_pointer()
-            .hover(move |s| s.bg(t.press))
-            .on_click(cx.listener(move |v, e: &ClickEvent, w, cx| {
+        el.cursor_pointer().hover(move |s| s.bg(t.press)).on_press(
+            pointer_only,
+            cx.listener(move |v, e: &ClickEvent, w, cx| {
                 if let ClickEvent::Keyboard(k) = e
                     && allowed_key.as_ref() != Some(&k.button)
                 {
                     return;
                 }
                 on(v, w, cx);
-            }))
+            }),
+        )
     }
 
     /// `look` = (영문 보조, 종류, 사용 가능).

@@ -3,6 +3,7 @@
 //! GPUI에는 outline이 없어 focus 테두리는 요소 밖으로 내민 절대 위치 테두리로 그린다.
 
 use crate::ui::hud::i18n as tr;
+use crate::ui::press::Press;
 use std::rc::Rc;
 
 use gpui::prelude::*;
@@ -163,7 +164,7 @@ impl Interact {
             }
             if let Some(f) = self.on_click {
                 let click_only = self.click_only;
-                s = s.on_click(move |e, w, cx| {
+                s = s.on_press(click_only, move |e, w, cx| {
                     // GPUI 0.3은 포커스된 on_click 요소에 Enter·Space로 ClickEvent::Keyboard를 합성한다.
                     // Enter는 승인·삭제·저장을 포함해 모든 HUD 버튼에서 실행하지 않는다(N5-R1-03/04, spec-states).
                     // `click_only` 버튼(승인·거부·삭제)은 Space로도 실행되지 않는다(포인터 클릭만 허용).
@@ -1338,7 +1339,7 @@ impl RenderOnce for HudToggle {
         if !self.ia.disabled {
             s = s.cursor_pointer();
             if let Some(f) = self.ia.on_click {
-                s = s.on_click(move |e, w, cx| {
+                s = s.on_press(false, move |e, w, cx| {
                     if let ClickEvent::Keyboard(k) = e
                         && k.button == KeyboardButton::Enter
                     {
@@ -2024,6 +2025,7 @@ impl RenderOnce for HudNotice {
             .role(Role::Button)
             .accessibility_id(self.close_id)
             .aria_label(tr::close_notice())
+            .relative()
             .flex_none()
             .px(px(4.))
             .py(px(2.))
@@ -2033,7 +2035,7 @@ impl RenderOnce for HudNotice {
             .hud_type(HudType::EnMicro)
             .child(mixed(tr::close(), HudType::EnMicro));
         if let Some(f) = self.on_close {
-            close_btn = close_btn.on_click(move |e, w, cx| f(e, w, cx));
+            close_btn = close_btn.on_press(false, move |e, w, cx| f(e, w, cx));
         }
 
         div()

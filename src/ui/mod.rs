@@ -7,6 +7,7 @@ mod gallery;
 mod guide;
 mod hud;
 mod model;
+mod press;
 mod runtime;
 mod sound;
 mod tray;

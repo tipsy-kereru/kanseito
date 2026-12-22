@@ -2,6 +2,7 @@
 //! 상세 HUD와 각 목록 행을 별도 Entity로 분리해 초 단위 갱신이 목록 전체를 다시 그리지 않게 한다(Spec·GPUI, Motion 보드).
 
 use crate::ui::hud::i18n as tr;
+use crate::ui::press::Press;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -1164,7 +1165,6 @@ impl Render for RowView {
             .relative()
             .w_full()
             .min_w_0()
-            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(dim::S2))
@@ -1177,7 +1177,9 @@ impl Render for RowView {
             .cursor_pointer()
             .hover(move |s| s.border_color(hover_line))
             .active(move |s| s.bg(press))
-            .on_click(move |_, w, cx| on_sel(MainAction::Select(id.clone()), w, cx))
+            .on_press(false, move |_, w, cx| {
+                on_sel(MainAction::Select(id.clone()), w, cx)
+            })
             // 연속 수직 척추선(left 13px, 2px, ink .55)
             .child(
                 div()
@@ -2803,7 +2805,9 @@ impl Render for FinishedView {
                     .w_full()
                     .bg(t.ground)
                     .cursor_pointer()
-                    .on_click(move |_, w, cx| cb_sel(MainAction::Select(id_sel.clone()), w, cx))
+                    .on_press(false, move |_, w, cx| {
+                        cb_sel(MainAction::Select(id_sel.clone()), w, cx)
+                    })
                     .child(
                         chamfer_single_frame(12.0, if is_sel { 3.0 } else { 2.0 }, t.amber)
                             .absolute()
@@ -3009,7 +3013,9 @@ impl Render for FinishedView {
                     .border_color(if sel { t.ink } else { Hsla { a: 0.0, ..t.ink } })
                     .rounded(px(dim::RADIUS))
                     .hover(move |s| s.border_color(t.ink_soft))
-                    .on_click(move |_, w, cx| cb(MainAction::Select(id2.clone()), w, cx))
+                    .on_press(false, move |_, w, cx| {
+                        cb(MainAction::Select(id2.clone()), w, cx)
+                    })
                     // 연속 수직 척추선(행 높이 범위 안에만 깔끔하게 정렬)
                     .child(
                         div()
