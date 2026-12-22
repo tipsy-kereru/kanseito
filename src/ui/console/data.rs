@@ -199,6 +199,10 @@ pub enum Repeat {
 }
 
 impl Schedule {
+    pub fn one_shot(&self) -> bool {
+        self.every.is_none() && self.days.is_empty()
+    }
+
     pub fn repeat(&self) -> Repeat {
         if let Some(s) = self.every {
             return Repeat::Every(s);
@@ -248,6 +252,13 @@ impl State {
     pub fn open(self) -> bool {
         matches!(self, State::Displayed | State::Decided)
     }
+
+    pub fn ended(self) -> bool {
+        matches!(
+            self,
+            Self::Closed | Self::Skipped | Self::Failed | Self::Missed
+        )
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -274,6 +285,8 @@ pub struct Occurrence {
     #[serde(default)]
     pub by: Option<String>,
     pub reminded: Option<bool>,
+    #[serde(default)]
+    pub immediate: bool,
     #[serde(default)]
     pub applied: bool,
 }
@@ -430,19 +443,35 @@ pub fn result_text(v: &Value) -> String {
     }
 }
 
-/// 기기의 대표 회차: 열린 회차 → 다가올 대기 회차 → 가장 최근 회차.
-pub fn current<'a>(occ: &'a [Occurrence], device: &str, now: Timestamp) -> Option<&'a Occurrence> {
-    let mine = || occ.iter().filter(move |o| o.device_id == device);
-    let key = |o: &&Occurrence| o.when().unwrap_or(Timestamp::MAX);
-    mine()
-        .filter(|o| o.state().open())
-        .min_by_key(key)
-        .or_else(|| {
-            mine()
-                .filter(|o| o.state() == State::Queued && o.when().is_some_and(|t| t >= now))
-                .min_by_key(key)
+/// 선택한 회차도 닫히거나 예정 시각이 지나면 현재 알림으로 표시하지 않는다.
+pub fn current<'a>(
+    occ: &'a [Occurrence],
+    device: &str,
+    now: Timestamp,
+    selected: Option<&str>,
+    schedule: Option<&str>,
+) -> Option<&'a Occurrence> {
+    occ.iter()
+        .filter(|o| o.device_id == device)
+        .filter_map(|o| {
+            let at = match o.state() {
+                State::Queued if schedule.is_none_or(|id| o.assignment_id == id) => {
+                    o.when().filter(|&t| t > now)?
+                }
+                state if state.open() => o.when().unwrap_or(Timestamp::MAX),
+                _ => return None,
+            };
+            Some((o, at))
         })
-        .or_else(|| mine().max_by_key(|o| o.when().unwrap_or(Timestamp::MIN)))
+        .min_by_key(|(o, at)| {
+            (
+                Some(o.id.as_str()) != selected,
+                schedule.is_some_and(|id| o.assignment_id != id),
+                !o.state().open(),
+                *at,
+            )
+        })
+        .map(|(o, _)| o)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -453,6 +482,7 @@ pub enum SchedState {
     Releasing,
     Delivering,
     Applied,
+    Ended(State),
 }
 
 pub fn sched_state(s: &Schedule, dev: Option<&Device>, occ: &[Occurrence]) -> SchedState {
@@ -460,14 +490,37 @@ pub fn sched_state(s: &Schedule, dev: Option<&Device>, occ: &[Occurrence]) -> Sc
         return SchedState::Paused;
     }
     let mut applied = None;
-    for o in occ.iter().filter(|o| o.assignment_id == s.id) {
+    let mut ended = None;
+    let mut queued = false;
+    for o in occ
+        .iter()
+        .filter(|o| o.assignment_id == s.id && o.device_id == s.device_id)
+    {
         match o.state() {
             State::Decided => return SchedState::Releasing,
             State::Displayed if o.ack() == Some(Ack::Server) => return SchedState::AwaitRelease,
             State::Displayed => return SchedState::AwaitAck,
-            State::Queued | State::Skipped => *applied.get_or_insert(true) &= o.applied,
+            State::Queued => {
+                queued = true;
+                *applied.get_or_insert(true) &= o.applied;
+            }
+            state if state.ended() => {
+                if state == State::Skipped {
+                    *applied.get_or_insert(true) &= o.applied;
+                }
+                // 편집으로 취소된 옛 회차보다 현재 예약의 실제 결과를 우선한다.
+                if o.version >= s.revision && (ended.is_none() || state != State::Skipped) {
+                    ended = Some(state);
+                }
+            }
             _ => {}
         }
+    }
+    if s.one_shot()
+        && !queued
+        && let Some(state) = ended
+    {
+        return SchedState::Ended(state);
     }
     if applied.unwrap_or_else(|| dev.is_some_and(|d| !d.pending_apply())) {
         SchedState::Applied
@@ -1081,7 +1134,7 @@ mod tests {
     }
 
     #[test]
-    fn current_prefers_open_then_next_queued_then_latest() {
+    fn current_excludes_history_even_after_selection() {
         let now = ts("2026-12-15T09:30:00Z");
         let list = vec![
             occ("past", "a", "2026-12-14T09:00:00Z", "closed"),
@@ -1089,22 +1142,64 @@ mod tests {
             occ("later", "a", "2026-12-17T09:00:00Z", "queued"),
             occ("other", "b", "2026-12-15T09:00:00Z", "displayed"),
         ];
-        assert_eq!(current(&list, "a", now).unwrap().id, "next");
+        assert_eq!(
+            current(&list, "a", now, Some("past"), None).unwrap().id,
+            "next"
+        );
+        assert_eq!(
+            current(&list, "a", now, Some("later"), None).unwrap().id,
+            "later"
+        );
+        assert!(current(&list, "a", now, None, Some("finished")).is_none());
         let mut open = list.clone();
         open.push(occ("open", "a", "2026-12-15T09:00:00Z", "decided"));
-        assert_eq!(current(&open, "a", now).unwrap().id, "open");
+        assert_eq!(current(&open, "a", now, None, None).unwrap().id, "open");
+        assert_eq!(
+            current(&open, "a", now, None, Some("finished")).unwrap().id,
+            "open"
+        );
         let stale = vec![
             occ("q", "a", "2026-12-15T08:00:00Z", "queued"),
             occ("p", "a", "2026-12-14T08:00:00Z", "missed"),
         ];
-        assert_eq!(current(&stale, "a", now).unwrap().id, "q");
-        assert!(current(&list, "zzz", now).is_none());
+        assert!(current(&stale, "a", now, Some("q"), None).is_none());
+        assert!(current(&list, "zzz", now, Some("other"), None).is_none());
+        for state in ["closed", "missed", "skipped", "failed", "unknown"] {
+            let rows = [occ("old", "a", "2026-12-16T09:00:00Z", state)];
+            assert!(current(&rows, "a", now, Some("old"), Some("as-1")).is_none());
+        }
+    }
+
+    #[test]
+    fn one_shot_result_does_not_override_a_new_queue_or_repeat() {
+        let mut s = Schedule {
+            id: "as-1".into(),
+            device_id: "a".into(),
+            in_seconds: Some(60),
+            ..Default::default()
+        };
+        let d = dev("a", &["normal"]);
+        let mut rows = vec![occ("old", "a", "2026-12-15T09:00:00Z", "closed")];
+        for state in ["closed", "failed", "missed", "skipped"] {
+            rows[0].state = state.into();
+            assert_eq!(
+                sched_state(&s, Some(&d), &rows),
+                SchedState::Ended(State::parse(state))
+            );
+        }
+        rows[0].state = "closed".into();
+        rows.push(occ("new", "a", "2026-12-16T09:00:00Z", "queued"));
+        assert_eq!(sched_state(&s, Some(&d), &rows), SchedState::Delivering);
+        s.in_seconds = None;
+        s.every = Some(3600);
+        assert_eq!(sched_state(&s, Some(&d), &rows[..1]), SchedState::Applied);
     }
 
     #[test]
     fn schedule_state_separates_delivery_from_confirmation() {
         let s = Schedule {
             id: "as-1".into(),
+            device_id: "a".into(),
             ..Default::default()
         };
         let mut d = dev("a", &["normal"]);

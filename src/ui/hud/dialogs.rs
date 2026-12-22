@@ -30,7 +30,7 @@ use super::super::sound::{self, SoundCue};
 use super::fonts::{HudText, HudType, mixed};
 use super::logic::{
     AlertSeverity, ApproveSnapshot, ClearDoneCounts, FormError, FormErrorField, NotifyDispatch,
-    alert_spec, kind_default_summary,
+    alert_spec, follow_saved_mode, kind_default_summary, unapplied_mode,
 };
 use super::parts::{
     HudButton, HudDay, HudDialogFrame, HudField, HudIcon, HudIconButton, HudOption, HudPresetChip,
@@ -2568,7 +2568,6 @@ impl SettingsDialogView {
                 div().flex().child(
                     HudButton::new("settings-mode-apply", tr::mode_apply(), "APPLY")
                         .small()
-                        .go()
                         .disabled(runtime.switching || !self.mode_apply_enabled())
                         .theme(t)
                         .track_focus(&self.mode_apply_focus)
@@ -2618,6 +2617,8 @@ impl SettingsDialogView {
         self.mode_refresh = Some(cx.spawn(async move |this, cx| {
             let state = job.await;
             let _ = this.update(cx, |v, cx| {
+                let saved = |s: &Result<(Mode, mode::State), String>| s.as_ref().ok().map(|s| s.0);
+                v.mode_pick = follow_saved_mode(v.mode_pick, saved(&v.mode_state), saved(&state));
                 v.mode_state = state;
                 v.mode_refresh = None;
                 cx.notify();
@@ -2654,6 +2655,21 @@ impl SettingsDialogView {
         let on_disk = settings::load(dir);
         if on_disk.error.is_none() {
             self.draft.mode = on_disk.settings.mode;
+        }
+        let disk_mode = on_disk
+            .error
+            .is_none()
+            .then(|| settings::effective_mode(dir, &on_disk).0);
+        let shown = self.mode_state.as_ref().ok().map(|s| s.0);
+        if let Some(saved) = unapplied_mode(self.mode_pick, shown, disk_mode) {
+            self.mode_confirm = false;
+            self.mode_msg = Some((
+                false,
+                tr::mode_unapplied(tr::mode_name(self.mode_pick), tr::mode_name(saved)),
+            ));
+            self.refresh_mode(cx);
+            cx.notify();
+            return None;
         }
         match settings::save(dir, &self.draft) {
             Ok(()) => {

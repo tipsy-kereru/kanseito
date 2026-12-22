@@ -24,7 +24,7 @@ use super::debug_notify;
 use super::fonts::{HudText, HudType, mixed, mixed_highlighted};
 use super::logic::{
     BLANK_5M_MS, CHEVRON_STEP_MS, ChipTone, HOT_FLASH_MS, MS_TICK_MS, RowVisualState, TimerDisplay,
-    chevron_stage, chevron_ticks, crossed_five_min, finished_board_plan, finished_hhmm,
+    chevron_stage, chevron_ticks, crossed_five_min, deck_lit, finished_board_plan, finished_hhmm,
     finished_outcome_pill, finished_when, fmt_rem_ms, history_chip, history_meta, kind_en,
     meter_count, meter_lit, missed_elapsed_ko, notify_only_detail_summary, period_pair,
     period_secs, retries_left, row_meta_summary, row_slab_labels, row_visual_state, scale_ticks,
@@ -954,27 +954,8 @@ impl Render for RowView {
         // 12필 소형 진행 미터(완료 전칸 민트, 임박 빨강, 정지 반투명, 재시도 소형 민트 칸 병행)
         const DECK_PILLS: usize = 12;
         let period = period_secs(&self.timer, &now);
-        let lit_pills = match state {
-            RowVisualState::Done => DECK_PILLS,
-            RowVisualState::Running => DECK_PILLS,
-            RowVisualState::Active | RowVisualState::Hot => self
-                .display
-                .secs_to_fire
-                .map_or(0, |s| meter_lit(DECK_PILLS, s, period)),
-            RowVisualState::Paused => {
-                // 정지 상태: 마지막 진행 위치(알 수 없으면 6칸) 반투명 표시
-                if let Some(s) = self.display.secs_to_fire {
-                    meter_lit(DECK_PILLS, s, period)
-                } else {
-                    DECK_PILLS / 2
-                }
-            }
-            RowVisualState::Retrying(_)
-            | RowVisualState::Failed
-            | RowVisualState::Awaiting
-            | RowVisualState::Suspect
-            | RowVisualState::Missed => 0,
-        };
+        // 정지 상태는 마지막 진행 위치를 반투명으로 보인다. 남은 시간을 모르면 상세처럼 비운다(가짜 진행 없음).
+        let lit_pills = deck_lit(state, DECK_PILLS, self.display.secs_to_fire, period);
 
         let deck_meter = HudMeter::new(DECK_PILLS, lit_pills)
             .height(14.0)

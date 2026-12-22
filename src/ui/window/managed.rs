@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::hud::parts::{alert_frame, mirrored_hazard_band};
+use crate::ui::hud::parts::{HudToggle, alert_frame, mirrored_hazard_band};
 use gpui_component::input::{Input, InputState};
 use kanseito::network::{
     Ack,
@@ -32,59 +32,109 @@ fn reconnect() -> &'static str {
 pub(super) fn title() -> &'static str {
     text("서버 연결", "サーバー接続", "连接服务器", "Server link")
 }
-fn connection(s: &Status) -> String {
-    let state = match s.error.as_deref() {
-        Some("EXPIRED") => text(
+/// HUD 서버 배정 칸과 연결 창이 같은 분류를 쓴다. 첫 동기화 전에도 기록된 오류를 그대로 드러낸다.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Health {
+    Unpaired,
+    Connecting,
+    Online,
+    Offline,
+    Pending,
+    Rejected,
+    Revoked,
+    Expired,
+    Mismatch,
+    Storage,
+    Forbidden,
+}
+pub(super) fn health(s: &Status) -> Health {
+    if s.device.is_empty() {
+        return Health::Unpaired;
+    }
+    match s.error.as_deref() {
+        Some("EXPIRED") => Health::Expired,
+        Some("REVOKED") => Health::Revoked,
+        Some("REJECTED") => Health::Rejected,
+        Some("SERVER_PIN_MISMATCH") => Health::Mismatch,
+        Some("STORAGE_ERROR") => Health::Storage,
+        Some("FORBIDDEN") => Health::Forbidden,
+        Some("PENDING") => Health::Pending,
+        _ if s.online => Health::Online,
+        Some("OFFLINE") => Health::Offline,
+        _ if s.last.is_none() => Health::Connecting,
+        _ => Health::Offline,
+    }
+}
+pub(super) fn describe(h: Health) -> &'static str {
+    match h {
+        Health::Unpaired => text(
+            "미연결 · 받은 초대 링크를 열어 서버에 연결하세요.",
+            "未接続 · 届いた招待リンクを開いて接続してください。",
+            "未连接 · 请打开收到的邀请链接以连接服务器。",
+            "Not paired. Open the invite link you received to connect.",
+        ),
+        Health::Expired => text(
             "기기 인증서 만료 · 새 초대로 재등록하세요",
             "機器証明書の期限切れ · 新しい招待で再登録してください",
             "设备证书已过期，请用新邀请重新注册",
             "Device certificate expired. Pair again with a new invite.",
         ),
-        Some("REVOKED") => text(
+        Health::Revoked => text(
             "서버에서 연결 폐기 · 운영자에게 재등록을 요청하세요",
             "サーバーで接続が無効化されました。管理者に再登録を依頼してください",
             "服务器已撤销连接，请联系管理员重新注册",
             "Access revoked by the server. Ask the operator to pair again.",
         ),
-        Some("REJECTED") => text(
+        Health::Rejected => text(
             "등록 거절 또는 대기 만료 · 운영자에게 문의하세요",
             "申請拒否または申請期限切れ · 管理者に確認してください",
             "申请被拒或已超时，请联系管理员",
             "Pairing declined or timed out. Contact the operator.",
         ),
-        Some("SERVER_PIN_MISMATCH") => text(
+        Health::Mismatch => text(
             "서버 지문 불일치 · 운영자에게 확인하세요",
             "サーバー指紋が一致しません。管理者に確認してください",
             "服务器指纹不符，请联系管理员",
             "Server fingerprint mismatch. Check with the operator.",
         ),
-        Some("STORAGE_ERROR") => text(
+        Health::Storage => text(
             "저장소 오류 · 재시도 중",
             "保存エラー · 再試行中",
             "存储错误，正在重试",
             "Storage error. Retrying.",
         ),
-        Some("FORBIDDEN") => text(
+        Health::Forbidden => text(
             "요청 거절 · 재시도 중",
             "要求拒否 · 再試行中",
             "请求被拒，正在重试",
             "Request denied. Retrying.",
         ),
-        Some("PENDING") => text(
+        Health::Pending => text(
             "서버 승인 대기",
             "承認待ち",
             "等待批准",
             "Awaiting approval",
         ),
-        None if s.last.is_none() => text("연결 중", "接続中", "正在连接", "Connecting"),
-        _ if s.online => text("연결됨", "接続済み", "已连接", "Online"),
-        _ => text(
+        Health::Connecting => text("연결 중", "接続中", "正在连接", "Connecting"),
+        Health::Online => text("연결됨", "接続済み", "已连接", "Online"),
+        Health::Offline => text(
             "서버 연결 끊김 · 자동 재시도 중",
             "サーバー未接続 · 自動再試行中",
             "服务器连接中断，正在自动重试",
             "Server unreachable. Retrying automatically.",
         ),
-    };
+    }
+}
+/// 목록이 비었을 때의 안내. 정상 연결일 때만 '배정 없음'이라고 말한다(오류·미연결은 상태 줄이 설명한다).
+pub(super) fn empty_note(h: Health) -> Option<&'static str> {
+    match h {
+        Health::Online => Some(tr::managed_empty()),
+        Health::Connecting => Some(tr::managed_waiting()),
+        _ => None,
+    }
+}
+fn connection(s: &Status) -> String {
+    let state = describe(health(s));
     let mut line = format!("{}   /   {state}", s.name);
     if let Some(
         report @ ("REPORT_REJECTED: FORBIDDEN"
@@ -526,6 +576,7 @@ impl Panel {
 
     fn discovery_row(&self, cx: &mut Context<Self>) -> Div {
         let status = match &self.search {
+            Search::Idle if self.invitation.is_some() => String::new(),
             Search::Idle => text(
                 "초대와 지문 확인 필요",
                 "招待と指紋確認が必要",
@@ -663,25 +714,24 @@ impl Panel {
                         .flex()
                         .gap_2()
                         .child(
-                            self.button(0, if self.pin { "PIN  ON" } else { "PIN  OFF" })
+                            HudToggle::new("consent-pin", label(Ack::Pin))
+                                .checked(self.pin)
+                                .track_focus(&self.handles[0])
+                                .disabled(self.busy)
                                 .on_click(cx.listener(|p, _, _, cx| {
                                     p.pin = !p.pin;
                                     cx.notify()
                                 })),
                         )
                         .child(
-                            self.button(
-                                1,
-                                if self.server {
-                                    "SERVER LOCK  ON"
-                                } else {
-                                    "SERVER LOCK  OFF"
-                                },
-                            )
-                            .on_click(cx.listener(|p, _, _, cx| {
-                                p.server = !p.server;
-                                cx.notify()
-                            })),
+                            HudToggle::new("consent-server", label(Ack::Server))
+                                .checked(self.server)
+                                .track_focus(&self.handles[1])
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|p, _, _, cx| {
+                                    p.server = !p.server;
+                                    cx.notify()
+                                })),
                         ),
                 )
                 .child(div().text_color(t.amber).child(text(
@@ -786,18 +836,28 @@ impl Panel {
         } else {
             let status = &self.status;
             let mut list = div().flex_1().min_h_0().flex().flex_col().gap_2();
-            for s in status
-                .pending
-                .iter()
-                .map(|a| &a.slot)
-                .chain(status.next.iter())
-            {
-                list = list.child(div().border_1().border_color(t.line).p_2().child(format!(
-                    "{}   /   {}   /   {}",
-                    tr::local(s.at, &Zoned::now()),
-                    s.title,
-                    label(s.ack)
-                )));
+            for (s, unacked) in managed_rows(status) {
+                let tag = if unacked {
+                    tr::managed_unacked()
+                } else {
+                    tr::managed_scheduled()
+                };
+                list = list.child(
+                    div()
+                        .border_1()
+                        .border_color(t.line)
+                        .p_2()
+                        .when(unacked, |d| d.text_color(t.amber))
+                        .child(format!(
+                            "{tag}   /   {}   /   {}   /   {}",
+                            tr::local(s.at, &Zoned::now()),
+                            s.title,
+                            label(s.ack)
+                        )),
+                );
+            }
+            if status.pending.is_empty() && status.next.is_empty() {
+                list = list.children(empty_note(health(status)));
             }
             body = body
                 .child(connection(status))
@@ -885,7 +945,14 @@ impl Panel {
                         p.confirm_forget = !p.confirm_forget;
                         cx.notify();
                     })),
-                );
+                )
+                .children(self.confirm_forget.then(|| {
+                    self.button(4, text("취소", "キャンセル", "取消", "Cancel"))
+                        .on_click(cx.listener(|p, _, _, cx| {
+                            p.confirm_forget = false;
+                            cx.notify();
+                        }))
+                }));
         }
         let body = body.child(div().text_color(t.danger).child(self.error.clone()));
         if self.status.device.is_empty() {
@@ -1075,15 +1142,17 @@ impl Panel {
                 )
                 .child(format!("{}/{}", idx + 1, n));
         }
-        if !a.muted {
-            controls = controls.child(
-                self.button(0, text("음소거", "消音", "静音", "Mute"))
-                    .on_click(cx.listener(|p, _, _, cx| {
-                        let id = p.current.clone();
-                        p.perform(cx, move |c| c.mute(&id));
-                    })),
-            );
-        }
+        controls = controls.child(if a.muted {
+            // 이미 음소거한 회차: 버튼이 사라지는 대신 상태를 남긴다(비활성이라 다시 누를 수 없다).
+            self.button(0, text("음소거됨", "消音中", "已静音", "Muted"))
+                .disabled(true)
+        } else {
+            self.button(0, text("음소거", "消音", "静音", "Mute"))
+                .on_click(cx.listener(|p, _, _, cx| {
+                    let id = p.current.clone();
+                    p.perform(cx, move |c| c.mute(&id));
+                }))
+        });
         if slot.ack != Ack::Server {
             controls = controls.child(
                 self.button(1, text("확인", "確認", "确认", "Confirm"))
@@ -1111,5 +1180,66 @@ impl Render for Panel {
         } else {
             self.control(cx)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paired(error: Option<&str>, last: Option<Timestamp>, online: bool) -> Status {
+        Status {
+            device: "d".into(),
+            error: error.map(Into::into),
+            last,
+            online,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn health_reports_unpaired_and_errors_before_first_sync() {
+        assert_eq!(health(&Status::default()), Health::Unpaired);
+        assert_eq!(empty_note(Health::Unpaired), None);
+        for (code, want) in [
+            ("PENDING", Health::Pending),
+            ("REJECTED", Health::Rejected),
+            ("REVOKED", Health::Revoked),
+            ("EXPIRED", Health::Expired),
+            ("SERVER_PIN_MISMATCH", Health::Mismatch),
+            ("STORAGE_ERROR", Health::Storage),
+            ("FORBIDDEN", Health::Forbidden),
+            ("OFFLINE", Health::Offline),
+        ] {
+            assert_eq!(health(&paired(Some(code), None, false)), want, "{code}");
+            assert_eq!(
+                empty_note(want),
+                None,
+                "{code} must not read as healthy empty"
+            );
+        }
+        assert_eq!(health(&paired(None, None, false)), Health::Connecting);
+        // A rejected report while still online is not a link failure.
+        let now = Some(Timestamp::now());
+        let report = Some("REPORT_REJECTED: FORBIDDEN");
+        assert_eq!(health(&paired(report, now, true)), Health::Online);
+        assert_eq!(health(&paired(None, now, false)), Health::Offline);
+        assert_eq!(empty_note(Health::Online), Some(tr::managed_empty()));
+    }
+
+    #[test]
+    fn health_text_is_distinct_in_every_language() {
+        use Health::*;
+        let all = [
+            Unpaired, Connecting, Online, Offline, Pending, Rejected, Revoked, Expired, Mismatch,
+            Storage, Forbidden,
+        ];
+        for (language, _, _) in tr::LANGUAGES {
+            tr::activate(language);
+            let texts: std::collections::HashSet<_> = all.map(describe).into();
+            assert_eq!(texts.len(), all.len(), "{language:?}");
+            assert_ne!(label(Ack::Pin), label(Ack::Server));
+        }
+        tr::activate(tr::UiLang::Ko);
     }
 }

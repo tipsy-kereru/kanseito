@@ -53,6 +53,8 @@ pub fn compute_tray_state(timers: &Timers, now: &Zoned) -> (TrayState, String) {
         match t.state.phase {
             Phase::Paused(PauseReason::Failed) => failed += 1,
             Phase::Pending => pending += 1,
+            // PIN을 다 써서 다음 회차가 없다(행·CLI의 "PIN 추가 필요"). 활성으로 세지 않는다.
+            Phase::Active if t.pin_held() => {}
             Phase::Active | Phase::Running | Phase::Retrying(_) => active += 1,
             Phase::Paused(PauseReason::User) => {}
         }
@@ -305,6 +307,22 @@ mod tests {
         assert_eq!(
             compute_tray_state(&map, &now),
             (TrayState::Failed, "kanseito · 실패 정지 1".into())
+        );
+    }
+
+    #[test]
+    fn tray_active_excludes_pin_held_timers() {
+        let now = Zoned::now();
+        let mut held = mk_timer(Phase::Active);
+        held.pin_left = Some(0);
+        let mut left = mk_timer(Phase::Active);
+        left.pin_left = Some(1);
+        let mut map = Timers::new();
+        map.insert("held".into(), held);
+        map.insert("left".into(), left);
+        assert_eq!(
+            compute_tray_state(&map, &now),
+            (TrayState::Normal, "kanseito · 활성 1".into())
         );
     }
 

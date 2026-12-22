@@ -558,6 +558,7 @@ catalog! {
     mode_reject_pending(n): ["클라이언트에서 나갈 수 없습니다. 서버에 아직 확인하지 못한 관리 알림이 {n}건 있습니다. 모두 확인되어 서버에 전달된 뒤에 바꿀 수 있습니다. 서버에 닿을 수 없을 때의 유일한 우회는 '서버 연결' 창의 '관리 연결 폐기…'이며, 미확인으로 기록되고 확인으로 집계되지 않습니다.", "クライアントから離れられません。サーバーへ未確認の管理通知が{n}件あります。すべて確認されサーバーに届いてから変更できます。サーバーに届かない場合の唯一の迂回は「サーバー接続」画面の「接続を解除…」で、未確認として記録され確認とは数えません。", "无法离开客户端模式。有 {n} 条管理通知尚未确认并送达服务器，全部送达后才能更改。服务器不可达时唯一的绕行办法是“连接服务器”窗口中的“移除管理…”，该操作记为未确认，不计为确认。", "Cannot leave Client: {n} managed notice(s) are not yet confirmed to the server. Change the mode after they are delivered. The only way around an unreachable server is 'Decommission…' in the Server link window, which is recorded as unconfirmed and never counted as confirmed."];
     mode_reject_other(code): ["적용할 수 없습니다: {code}", "適用できません：{code}", "无法应用：{code}", "Cannot apply: {code}"];
     mode_save_failed(e): ["작동 모드를 저장하지 못했습니다: {e}", "動作モードを保存できません：{e}", "无法保存工作模式：{e}", "Could not save the working mode: {e}"];
+    mode_unapplied(pick, saved): ["작동 모드 {pick} 선택이 아직 적용되지 않았습니다. 저장하기 전에 '적용(다시 시작 후)'을 누르거나 저장된 모드 {saved}로 되돌리세요.", "動作モード{pick}の選択はまだ適用されていません。保存する前に「適用（再起動後）」を押すか、保存済みモード{saved}に戻してください。", "工作模式{pick}的选择尚未应用。保存前请点击“应用（重启后）”，或改回已保存模式{saved}。", "The {pick} mode choice is not applied yet. Before saving, press Apply (after restart) or switch back to the saved mode, {saved}."];
     mode_load_failed(e): ["작동 모드 상태를 읽지 못했습니다: {e}", "動作モードの状態を読めません：{e}", "无法读取工作模式状态：{e}", "Could not read the working-mode state: {e}"];
     server_stop_q: ["서버 모드에서 나갈까요?", "サーバーモードから離れますか？", "离开服务器模式？", "Leave server mode?"];
     server_stop_warn(target): ["{target}로 저장하면 앱을 다시 시작할 때 이 PC의 서버가 꺼집니다. 꺼진 동안 기기는 새 예약·해제·PIN 확인을 받지 못하고 서버에 연결되지 않습니다. 기기에 이미 저장된 예약은 계속 울립니다. 지금 실행 중인 서버는 다시 시작하기 전까지 계속 동작합니다.", "{target}に保存すると、アプリの再起動時にこのPCのサーバーが止まります。止まっている間、機器は新しい予約・解除・PIN確認を受け取れず、サーバーにも接続できません。機器に保存済みの予約は引き続き鳴ります。今動いているサーバーは再起動まで動き続けます。", "保存为{target}后，重新启动应用时本机服务器将关闭。关闭期间设备无法接收新预约、解除或 PIN 验证，也无法连接服务器；设备上已保存的预约仍会响起。当前运行的服务器在重启前继续工作。", "Saving {target} stops this PC's server when the app restarts. While it is off, devices get no new schedules, releases or PIN checks and cannot connect; schedules already stored keep firing. The running server keeps working until the restart."];
@@ -582,7 +583,8 @@ catalog! {
     managed_waiting: ["아직 서버와 동기화하지 않음", "まだサーバーと同期していません", "尚未与服务器同步", "Not synced with the server yet"];
     managed_empty: ["예정된 서버 배정 없음", "予定されたサーバー割り当てなし", "暂无服务器分配", "No upcoming server assignments"];
     managed_unacked: ["미확인", "未確認", "待确认", "Unconfirmed"];
-    managed_offline: ["서버 연결 끊김 · 마지막 동기화 기준", "サーバー未接続 · 最終同期時点の内容", "服务器未连接 · 显示上次同步内容", "Server offline · showing last sync"];
+    managed_scheduled: ["예정", "予定", "预定", "Scheduled"];
+    managed_cached: ["목록은 마지막 동기화 기준", "一覧は最終同期時点の内容", "列表为上次同步的内容", "List shows the last sync"];
 }
 
 pub fn mode_name(m: Mode) -> &'static str {
@@ -921,7 +923,7 @@ pub const CAPTIONS: &[&str] = &[
     "SEG7",
     "SETTINGS",
     "SETTINGS SAVED",
-    "SETTINGS · CLOSE · REUSE · APPROVAL · NOTIFY",
+    "SETTINGS · CLOSE · REUSE · APPROVAL · NOTIFY · MODE",
     "SHA-256",
     "SHAPES · MOTION",
     "SLOT",

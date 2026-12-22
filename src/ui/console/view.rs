@@ -68,6 +68,8 @@ enum Tone {
 struct Notice {
     tone: Tone,
     text: String,
+    until: Option<Instant>,
+    invite: Option<String>,
 }
 
 /// 확인 창 내용: (제목, 본문 줄, 경고, 입력칸(상태, 접근성 ID, 이름), 확인 문구, 위험 여부).
@@ -358,7 +360,9 @@ fn device_status(dv: &Device) -> [String; 3] {
 fn sched_color(s: d::SchedState, t: &Theme) -> Hsla {
     match s {
         d::SchedState::Applied => t.done,
-        d::SchedState::Paused => t.soft,
+        d::SchedState::Ended(d::State::Failed) => t.danger,
+        d::SchedState::Ended(d::State::Missed) => t.amber,
+        d::SchedState::Paused | d::SchedState::Ended(_) => t.soft,
         _ => t.amber,
     }
 }
@@ -512,6 +516,14 @@ impl ConsoleView {
         if self.pin.as_ref().is_some_and(|p| p.until <= now) {
             self.pin = None;
         }
+        if self.notice.as_ref().is_some_and(|n| {
+            n.until.is_some_and(|until| until <= now)
+                || n.invite
+                    .as_ref()
+                    .is_some_and(|id| !self.links.contains_key(id))
+        }) {
+            self.notice = None;
+        }
     }
 
     fn fix_selection(&mut self) {
@@ -522,21 +534,25 @@ impl ConsoleView {
             .is_some_and(|s| devs.iter().any(|dv| &dv.id == s))
         {
             self.sel_dev = devs.first().map(|dv| dv.id.clone());
+            self.sel_sched = None;
+            self.sel_occ = None;
+            self.pin = None;
         }
         let scheds = &self.snap.schedules;
-        if !self
-            .sel_sched
-            .as_ref()
-            .is_some_and(|s| scheds.iter().any(|x| &x.id == s))
-        {
+        if !self.sel_sched.as_ref().is_some_and(|s| {
+            scheds
+                .iter()
+                .any(|x| &x.id == s && Some(&x.device_id) == self.sel_dev.as_ref())
+        }) {
             self.sel_sched = None;
         }
         // 회차가 닫히면 PIN도 숨긴다.
         let occ = &self.snap.occurrences;
-        if self.sel_occ.as_ref().is_some_and(|id| {
-            !occ.iter()
-                .any(|o| &o.id == id && (o.state().open() || o.state() == d::State::Queued))
-        }) {
+        if self
+            .sel_occ
+            .as_ref()
+            .is_some_and(|id| !occ.iter().any(|o| &o.id == id && o.state().open()))
+        {
             self.sel_occ = None;
         }
         if let Some(p) = &self.pin
@@ -598,6 +614,8 @@ impl ConsoleView {
         self.notice = Some(Notice {
             tone: Tone::Ok,
             text,
+            until: Some(Instant::now() + Duration::from_secs(6)),
+            invite: None,
         });
     }
 
@@ -605,6 +623,8 @@ impl ConsoleView {
         self.notice = Some(Notice {
             tone: Tone::Err,
             text,
+            until: None,
+            invite: None,
         });
     }
 
@@ -944,7 +964,7 @@ impl ConsoleView {
             req,
             |v, _, _, cx| {
                 v.go(Screen::Console, cx);
-                v.done(tr::saved_pending());
+                v.done(tr::schedule_saved());
             },
             window,
             cx,
@@ -1298,19 +1318,33 @@ impl ConsoleView {
             )
     }
 
-    fn notice_line(&self) -> Option<Stateful<Div>> {
+    fn notice_line(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         let t = draw::theme();
-        // 확인 창이 열려 있으면 오류는 창 안에만 보인다.
         let n = self.notice.as_ref().filter(|_| self.modal.is_none())?;
-        let color = if n.tone == Tone::Ok { t.done } else { t.danger };
+        let (color, role) = if n.tone == Tone::Ok {
+            (t.done, Role::Status)
+        } else {
+            (t.danger, Role::Alert)
+        };
+        let message = note(n.text.clone(), color, &t).id("notice").role(role);
+        let dismiss = self.button(
+            "dismiss-notice",
+            tr::dismiss_notice(),
+            (None, Btn::Plain, true),
+            window,
+            cx,
+            |v, _, cx| {
+                v.notice = None;
+                cx.notify();
+            },
+        );
         Some(
-            note(n.text.clone(), color, &t)
-                .id("notice")
-                .role(if n.tone == Tone::Ok {
-                    Role::Status
-                } else {
-                    Role::Alert
-                }),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(S2))
+                .child(div().flex_1().min_w_0().child(message))
+                .child(dismiss),
         )
     }
 
@@ -1332,7 +1366,7 @@ impl ConsoleView {
                     .flex_1()
                     .min_w_0()
                     .gap(px(S3))
-                    .children(self.notice_line())
+                    .children(self.notice_line(window, cx))
                     .children(
                         self.host_error
                             .clone()
@@ -1440,6 +1474,7 @@ impl ConsoleView {
                     cx,
                     move |v, _, cx| {
                         v.sel_dev = Some(id.clone());
+                        v.notice = None;
                         v.sel_sched = None;
                         v.sel_occ = None;
                         v.pin = None;
@@ -1468,7 +1503,9 @@ impl ConsoleView {
             .map(|a| {
                 let who = a
                     .device_id
-                    .clone()
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .map(|id| self.device_by(id).map_or(id, Device::label).to_owned())
                     .unwrap_or_else(|| tr::actor_name(&d::actor(a.by.as_deref())));
                 div()
                     .flex()
@@ -1627,8 +1664,7 @@ impl ConsoleView {
             .cached_until
             .as_deref()
             .and_then(|s| zoned(s, dv.tz.as_deref()))
-            .map(|z| z.strftime("%m.%d %H:%M %Z").to_string())
-            .unwrap_or_else(|| "—".into());
+            .map(|z| tr::cached_until(z.strftime("%m.%d %H:%M %Z").to_string()));
         let sched_actions = self.schedule_actions(&dv, window, cx);
         div()
             .id("detail")
@@ -1683,7 +1719,7 @@ impl ConsoleView {
                     .child(revoke),
             )
             .children(warns)
-            .child(self.receipt(&dv, window, cx))
+            .children(self.receipt(&dv, window, cx))
             .child(self.schedule_table(&dv, window, cx))
             .child(
                 div()
@@ -1691,33 +1727,88 @@ impl ConsoleView {
                     .items_center()
                     .justify_between()
                     .gap(px(S3))
-                    .child(txt(tr::cached_until(&cached), Ty::Caption, t.soft))
-                    .child(div().flex().gap(px(S2)).children(sched_actions)),
+                    .child(
+                        div()
+                            .flex_1()
+                            .children(cached.map(|s| txt(s, Ty::Caption, t.soft))),
+                    )
+                    .child(div().flex().flex_wrap().gap(px(S2)).children(sched_actions)),
             )
+            .children(self.alert_history(&dv))
             .overflow_y_scrollbar()
             .into_any_element()
     }
 
+    fn alert_history(&self, dv: &Device) -> Option<Div> {
+        let t = draw::theme();
+        let mut records: Vec<_> = self
+            .snap
+            .occurrences
+            .iter()
+            .filter(|o| o.device_id == dv.id && o.state().ended())
+            .collect();
+        if records.is_empty() {
+            return None;
+        }
+        records.sort_by_cached_key(|o| std::cmp::Reverse(o.when()));
+        let rows = records.into_iter().take(3).map(|o| {
+            let time =
+                o.at.as_deref()
+                    .and_then(|s| zoned(s, dv.tz.as_deref()))
+                    .map(|z| z.strftime("%m.%d %H:%M").to_string())
+                    .unwrap_or_else(|| "—".into());
+            let (status, shade) = tr::occ_status(o.state(), o.ack(), o.by.as_deref());
+            let color = match shade {
+                tr::Shade::Wait => t.amber,
+                tr::Shade::Bad => t.danger,
+                _ => t.soft,
+            };
+            let removed =
+                !o.immediate && !self.snap.schedules.iter().any(|s| s.id == o.assignment_id);
+            div()
+                .flex()
+                .items_center()
+                .gap(px(S3))
+                .py(px(S1))
+                .child(txt(time, Ty::CodeSm, t.soft).flex_none())
+                .child(
+                    txt(o.title.clone(), Ty::Caption, t.soft)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
+                .children(removed.then(|| txt(tr::archived(), Ty::Micro, t.soft)))
+                .child(txt(status, Ty::Caption, color))
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .pt(px(S3))
+                .border_t_1()
+                .border_color(t.line)
+                .child(txt(tr::alert_history(), Ty::Label, t.soft))
+                .children(rows),
+        )
+    }
+
     /// 현 회차 영수증: 서버 저장·기기 적용·화면 표시·확인을 따로 보인다.
-    fn receipt(&mut self, dv: &Device, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn receipt(
+        &mut self,
+        dv: &Device,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let t = draw::theme();
         let occurrences = &self.snap.occurrences;
-        let selected = self.sel_occ.as_ref().and_then(|id| {
-            occurrences
-                .iter()
-                .find(|o| &o.id == id && o.device_id == dv.id)
-        });
-        let Some(o) = selected
-            .or_else(|| d::current(occurrences, &dv.id, Timestamp::now()))
-            .cloned()
-        else {
-            return div()
-                .p(px(S4))
-                .border_2()
-                .border_color(t.line)
-                .child(txt(tr::no_occurrence(), Ty::Caption, t.soft))
-                .into_any_element();
-        };
+        let o = d::current(
+            occurrences,
+            &dv.id,
+            Timestamp::now(),
+            self.sel_occ.as_deref(),
+            self.sel_sched.as_deref(),
+        )?
+        .clone();
         let st = o.state();
         let ack = o.ack();
         let z = o.at.as_deref().and_then(|s| zoned(s, dv.tz.as_deref()));
@@ -1744,15 +1835,12 @@ impl ConsoleView {
             tr::Shade::Quiet => t.soft,
         };
         let applied = o.applied;
-        let shown = matches!(
-            st,
-            d::State::Displayed | d::State::Decided | d::State::Closed
-        );
+        let shown = st.open();
         let steps = [
-            (tr::step_saved(), Some(true), tr::done_mark()),
+            (tr::step_saved(), true, tr::done_mark()),
             (
                 tr::step_applied(),
-                Some(applied),
+                applied,
                 if applied {
                     tr::done_mark()
                 } else {
@@ -1761,46 +1849,29 @@ impl ConsoleView {
             ),
             (
                 tr::step_shown(),
-                match st {
-                    d::State::Failed | d::State::Missed => None,
-                    _ => Some(shown),
-                },
-                match st {
-                    d::State::Failed => tr::display_failed(),
-                    d::State::Missed => tr::undelivered(),
-                    d::State::Skipped => tr::skipped(),
-                    _ if shown => tr::done_mark(),
-                    _ => "—".into(),
-                },
+                shown,
+                if shown { tr::done_mark() } else { "—".into() },
             ),
             (
                 tr::step_decided(ack),
-                Some(st == d::State::Closed),
-                if st.open() || st == d::State::Closed {
-                    status.clone()
-                } else {
-                    "—".into()
-                },
+                false,
+                if shown { status.clone() } else { "—".into() },
             ),
         ];
         let step_cells: Vec<Div> = steps
             .into_iter()
             .map(|(name, okv, value)| {
-                let c = match okv {
-                    Some(true) => t.done,
-                    Some(false) => t.amber,
-                    None => t.danger,
-                };
+                let c = if okv { t.done } else { t.amber };
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .gap(px(S1))
-                    .child(div().h(px(3.0)).bg(if okv == Some(false) && value == "—" {
-                        t.off
-                    } else {
-                        c
-                    }))
+                    .child(
+                        div()
+                            .h(px(3.0))
+                            .bg(if !okv && value == "—" { t.off } else { c }),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1824,7 +1895,11 @@ impl ConsoleView {
                 let id = next.id.clone();
                 actions.push(self.button(
                     "occ-next",
-                    format!("{}  {index}/{count}", tr::next_pending()),
+                    if index == 0 {
+                        tr::next_pending()
+                    } else {
+                        format!("{}  {index}/{count}", tr::next_pending())
+                    },
                     (None, Btn::Plain, !self.busy),
                     window,
                     cx,
@@ -1950,134 +2025,149 @@ impl ConsoleView {
             ));
         }
         let border = if st.open() { t.amber } else { t.ink };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(S3))
-            .p(px(S4))
-            .border_2()
-            .border_color(border)
-            .id("receipt")
-            .role(Role::Group)
-            .aria_label(match &reason {
-                Some(r) => format!("{}, {}", tr::current_occurrence(), tr::remind_blocked(r)),
-                None => tr::current_occurrence(),
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(S3))
-                    .child(badge(tr::ack(ack.unwrap_or(Ack::Normal)), t.ink))
-                    .child(
-                        txt(o.title.clone(), Ty::Sub, t.ink)
-                            .flex_none()
-                            .max_w(px(260.0))
-                            .truncate(),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .h(px(14.0))
-                            .child(draw::hazard(4.0, 8.0, t.ink).size_full()),
-                    )
-                    .child(
-                        badge(status.clone(), status_color)
-                            .id("occ-state")
-                            .role(Role::Status),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(S6))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(S2))
-                            .child(txt(tr::message_label(), Ty::Micro, t.soft))
-                            .child(
-                                div()
-                                    .id("occ-msg")
-                                    .max_h(px(72.0))
-                                    .child(txt(o.message.clone(), Ty::Title, t.ink))
-                                    .overflow_y_scrollbar(),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(S2))
-                                    .child(txt(tr::occ_version(o.version), Ty::Micro, t.soft))
-                                    .children(
-                                        (o.reminded == Some(true) && st != d::State::Displayed)
-                                            .then(|| badge(tr::reminded(), t.soft)),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .gap(px(S1))
-                            .pl(px(S6))
-                            .border_l_1()
-                            .border_color(t.line)
-                            .child(txt(tr::scheduled_label(), Ty::Micro, t.soft))
-                            .child(
-                                div()
-                                    .relative()
-                                    .id("occ-time")
-                                    .aria_label(hm.clone())
-                                    .child(draw::seg7("88:88", 56.0, t.off))
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .top_0()
-                                            .left_0()
-                                            .child(draw::seg7(&hm, 56.0, t.ink)),
-                                    ),
-                            )
-                            .child(txt(date, Ty::Caption, t.soft)),
-                    ),
-            )
-            .child(div().flex().gap(px(S2)).children(step_cells))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(S3))
-                    .flex_wrap()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .gap(px(S1))
-                            .children(pin_line)
-                            .children(
-                                reason.map(|r| txt(tr::remind_blocked(r), Ty::Caption, t.amber)),
-                            ),
-                    )
-                    .child(div().flex().flex_wrap().gap(px(S2)).children(actions)),
-            )
-            .into_any_element()
+        let heading = if st.open() {
+            tr::current_occurrence()
+        } else {
+            tr::upcoming()
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(S3))
+                .p(px(S4))
+                .border_2()
+                .border_color(border)
+                .id("receipt")
+                .role(Role::Group)
+                .aria_label(match &reason {
+                    Some(r) => format!("{heading}, {}", tr::remind_blocked(r)),
+                    None => heading.clone(),
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(S3))
+                        .child(txt(heading, Ty::Label, border))
+                        .child(badge(tr::ack(ack.unwrap_or(Ack::Normal)), t.ink))
+                        .child(
+                            txt(o.title.clone(), Ty::Sub, t.ink)
+                                .flex_none()
+                                .max_w(px(260.0))
+                                .truncate(),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(14.0))
+                                .child(draw::hazard(4.0, 8.0, t.ink).size_full()),
+                        )
+                        .child(
+                            badge(status.clone(), status_color)
+                                .id("occ-state")
+                                .role(Role::Status),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(S6))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(S2))
+                                .child(txt(tr::message_label(), Ty::Micro, t.soft))
+                                .child(
+                                    div()
+                                        .id("occ-msg")
+                                        .max_h(px(72.0))
+                                        .child(txt(o.message.clone(), Ty::Title, t.ink))
+                                        .overflow_y_scrollbar(),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(S2))
+                                        .child(txt(tr::occ_version(o.version), Ty::Micro, t.soft))
+                                        .children(
+                                            (o.reminded == Some(true) && st != d::State::Displayed)
+                                                .then(|| badge(tr::reminded(), t.soft)),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_end()
+                                .gap(px(S1))
+                                .pl(px(S6))
+                                .border_l_1()
+                                .border_color(t.line)
+                                .child(txt(tr::scheduled_label(), Ty::Micro, t.soft))
+                                .child(
+                                    div()
+                                        .relative()
+                                        .id("occ-time")
+                                        .aria_label(hm.clone())
+                                        .child(draw::seg7("88:88", 56.0, t.off))
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .left_0()
+                                                .child(draw::seg7(&hm, 56.0, t.ink)),
+                                        ),
+                                )
+                                .child(txt(date, Ty::Caption, t.soft)),
+                        ),
+                )
+                .child(div().flex().gap(px(S2)).children(step_cells))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(S3))
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .gap(px(S1))
+                                .children(pin_line)
+                                .children(
+                                    reason
+                                        .map(|r| txt(tr::remind_blocked(r), Ty::Caption, t.amber)),
+                                ),
+                        )
+                        .child(div().flex().flex_wrap().gap(px(S2)).children(actions)),
+                )
+                .into_any_element(),
+        )
     }
 
     fn schedule_table(&mut self, dv: &Device, window: &Window, cx: &mut Context<Self>) -> Div {
         let t = draw::theme();
-        let rows_data: Vec<Schedule> = self
+        let mut rows_data: Vec<_> = self
             .snap
             .schedules
             .iter()
             .filter(|s| s.device_id == dv.id)
-            .cloned()
+            .map(|s| {
+                (
+                    s.clone(),
+                    d::sched_state(s, Some(dv), &self.snap.occurrences),
+                )
+            })
             .collect();
+        rows_data.sort_by_key(|(_, state)| matches!(state, d::SchedState::Ended(_)));
         let count = txt(format!("{:02}", rows_data.len()), Ty::Code, t.ink).into_any_element();
         let col = |s: SharedString, w: f32, c: Hsla| txt(s, Ty::Micro, c).w(px(w)).flex_none();
         let head = div()
@@ -2091,15 +2181,38 @@ impl ConsoleView {
             .child(col(tr::col_ack().into(), 100.0, t.soft))
             .child(col(tr::col_state().into(), 110.0, t.soft).text_right());
         let mut rows = Vec::new();
-        for s in &rows_data {
+        for (s, state) in rows_data {
             let sel = self.sel_sched.as_deref() == Some(s.id.as_str());
-            let state = d::sched_state(s, Some(dv), &self.snap.occurrences);
-            let when = match (&s.at, s.in_seconds, s.every) {
+            let ink = if matches!(state, d::SchedState::Ended(_)) {
+                t.soft
+            } else {
+                t.ink
+            };
+            let actual = if s.one_shot() {
+                self.snap
+                    .occurrences
+                    .iter()
+                    .filter(|o| {
+                        o.device_id == dv.id && o.assignment_id == s.id && o.version >= s.revision
+                    })
+                    .max_by_key(|o| {
+                        (
+                            !o.state().ended(),
+                            o.state() != d::State::Skipped,
+                            o.version,
+                        )
+                    })
+                    .and_then(|o| zoned(o.at.as_deref()?, dv.tz.as_deref()))
+                    .map(|z| z.strftime("%H:%M").to_string())
+            } else {
+                None
+            };
+            let when = actual.unwrap_or_else(|| match (&s.at, s.in_seconds, s.every) {
                 (Some(at), _, _) => at.clone(),
                 (None, Some(sec), _) => format!("+{}", d::dur_text(sec)),
                 (None, None, Some(sec)) => format!("/{}", d::dur_text(sec)),
                 _ => "—".into(),
-            };
+            });
             let owner = s
                 .owner
                 .as_deref()
@@ -2114,23 +2227,23 @@ impl ConsoleView {
                 .border_b_1()
                 .border_color(t.line)
                 .when(sel, |d| d.bg(t.press).border_l_2().border_color(t.ink))
-                .child(txt(when, Ty::Code, t.ink).w(px(90.0)).flex_none())
+                .child(txt(when.clone(), Ty::Code, ink).w(px(90.0)).flex_none())
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .flex_1()
                         .min_w_0()
-                        .child(txt(s.title.clone(), Ty::Label, t.ink).truncate())
+                        .child(txt(s.title.clone(), Ty::Label, ink).truncate())
                         .children(owner.map(|o| txt(o, Ty::Micro, t.soft))),
                 )
                 .child(
-                    txt(tr::repeat(&s.repeat()), Ty::Caption, t.ink)
+                    txt(tr::repeat(&s.repeat()), Ty::Caption, ink)
                         .w(px(110.0))
                         .flex_none(),
                 )
                 .child(
-                    txt(ack_name(&s.ack), Ty::Caption, t.ink)
+                    txt(ack_name(&s.ack), Ty::Caption, ink)
                         .w(px(100.0))
                         .flex_none(),
                 )
@@ -2141,12 +2254,7 @@ impl ConsoleView {
                         .text_right(),
                 );
             let id = s.id.clone();
-            let label = format!(
-                "{} {}, {}",
-                s.at.clone().unwrap_or_default(),
-                s.title,
-                tr::sched_state(state)
-            );
+            let label = format!("{} {}, {}", when, s.title, tr::sched_state(state));
             rows.push(
                 self.hit(
                     hit(format!("sch-{}", s.id), Role::ListItem, label),
@@ -2156,12 +2264,7 @@ impl ConsoleView {
                     move |v, _, cx| {
                         v.sel_sched = Some(id.clone());
                         v.pin = None;
-                        let candidates =
-                            || v.snap.occurrences.iter().filter(|o| o.assignment_id == id);
-                        v.sel_occ = candidates()
-                            .find(|o| o.state().open())
-                            .or_else(|| candidates().find(|o| o.state() == d::State::Queued))
-                            .map(|o| o.id.clone());
+                        v.sel_occ = None;
                         cx.notify();
                     },
                 )
@@ -2174,7 +2277,7 @@ impl ConsoleView {
             .flex_col()
             .gap(px(S1))
             .child(heading(tr::schedules(), "SCHEDULES", Some(count), &t))
-            .child(head)
+            .when(!rows.is_empty(), |d| d.child(head))
             .child(
                 div()
                     .flex()
@@ -2217,9 +2320,10 @@ impl ConsoleView {
         else {
             return vec![add];
         };
-        let toggle = if s.paused {
+        let mut actions = vec![add];
+        if s.paused {
             let x = s.clone();
-            self.button(
+            actions.push(self.button(
                 "sch-resume",
                 tr::resume(),
                 (None, Btn::Go, true),
@@ -2228,15 +2332,15 @@ impl ConsoleView {
                 move |v, w, cx| {
                     v.send(
                         d::sched_req("schedule.resume", &x),
-                        |v, _, _, _| v.done(tr::saved_pending()),
+                        |v, _, _, _| v.done(tr::schedule_saved()),
                         w,
                         cx,
                     )
                 },
-            )
-        } else {
+            ));
+        } else if !s.one_shot() {
             let x = s.clone();
-            self.button(
+            actions.push(self.button(
                 "sch-pause",
                 tr::pause_repeat(),
                 (None, Btn::Plain, true),
@@ -2250,8 +2354,8 @@ impl ConsoleView {
                         cx,
                     )
                 },
-            )
-        };
+            ));
+        }
         let x = s.clone();
         let del = self.button(
             "sch-delete",
@@ -2270,7 +2374,8 @@ impl ConsoleView {
             cx,
             move |v, w, cx| v.open_editor(Some(x.clone()), w, cx),
         );
-        vec![add, toggle, del, edit]
+        actions.extend([del, edit]);
+        actions
     }
 
     // ───── 02 예약 작성 ─────
@@ -2534,7 +2639,7 @@ impl ConsoleView {
                     .clone()
                     .map(|e| note(e, t.danger, &t).id("form-err").role(Role::Alert)),
             )
-            .children(self.notice_line())
+            .children(self.notice_line(window, cx))
             .child(
                 div()
                     .flex()
@@ -2807,7 +2912,8 @@ impl ConsoleView {
                 move |v, w, cx| v.open_modal(Modal::CancelLink(cancel_id.clone()), w, cx),
             );
             let mut actions = div().flex().items_center().gap(px(S2));
-            if self.links.contains_key(&id) {
+            let can_copy = self.links.contains_key(&id);
+            if can_copy {
                 let key = id.clone();
                 actions = actions.child(self.button(
                     &format!("copy-link-{i}"),
@@ -2819,6 +2925,9 @@ impl ConsoleView {
                         if let Some(url) = v.links.get(&key) {
                             cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
                             v.done(tr::copied());
+                            if let Some(n) = &mut v.notice {
+                                n.invite = Some(key.clone());
+                            }
                             cx.notify();
                         }
                     },
@@ -2850,8 +2959,16 @@ impl ConsoleView {
                             .child(txt(id, Ty::CodeSm, t.soft).flex_1().min_w_0().truncate())
                             .child(actions.child(cancel)),
                     )
+                    .children((!can_copy).then(|| txt(tr::copy_origin(), Ty::Caption, t.soft)))
                     .into_any_element(),
             );
+        }
+        let count = cards.len() + self.snap.devices.len() + self.snap.pending.len();
+        if !cards.is_empty() {
+            cards.insert(0, txt(tr::waiting(), Ty::Sub, t.ink).into_any_element());
+        }
+        if !self.snap.devices.is_empty() {
+            cards.push(txt(tr::linked_devices(), Ty::Sub, t.ink).into_any_element());
         }
         for i in 0..self.snap.devices.len() {
             let dv = &self.snap.devices[i];
@@ -2862,7 +2979,7 @@ impl ConsoleView {
             let target = dv.clone();
             let delete = self.button(
                 &format!("remove-link-{i}"),
-                tr::remove_link(),
+                tr::revoke(),
                 (None, Btn::Danger, true),
                 window,
                 cx,
@@ -2898,9 +3015,9 @@ impl ConsoleView {
                     .into_any_element(),
             );
         }
-        let count = cards.len();
         let pending = self.snap.pending.clone();
         if !pending.is_empty() {
+            cards.push(txt(tr::approval_requests(), Ty::Sub, t.ink).into_any_element());
             cards.push(note(tr::compare_both(), t.amber, &t).into_any_element());
         }
         for (i, p) in pending.iter().enumerate() {
@@ -3032,7 +3149,7 @@ impl ConsoleView {
             .min_h_0()
             .gap(px(S3))
             .p(px(S6))
-            .children(self.notice_line())
+            .children(self.notice_line(window, cx))
             .child(
                 div()
                     .flex()
@@ -3212,7 +3329,7 @@ impl ConsoleView {
             .min_h_0()
             .gap(px(S3))
             .p(px(S6))
-            .children(self.notice_line())
+            .children(self.notice_line(window, cx))
             .child(
                 div()
                     .flex()

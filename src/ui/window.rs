@@ -2006,7 +2006,7 @@ impl Main {
                 HudDialogFrame::new(
                     ("settings-dialog", idx),
                     tr::settings(),
-                    "SETTINGS · CLOSE · REUSE · APPROVAL · NOTIFY",
+                    "SETTINGS · CLOSE · REUSE · APPROVAL · NOTIFY · MODE",
                     760.0,
                     dlg.clone(),
                 )
@@ -2565,6 +2565,7 @@ impl Main {
         }
         let status = managed::summary(cx);
         let status = status.as_deref();
+        let health = status.map(managed::health);
         let now = Zoned::now();
         let note = |text: &'static str| {
             div()
@@ -2577,7 +2578,11 @@ impl Main {
         };
         let rows: Vec<AnyElement> = match status {
             None => vec![note(tr::managed_waiting())],
-            Some(s) if s.pending.is_empty() && s.next.is_empty() => vec![note(tr::managed_empty())],
+            Some(s) if s.pending.is_empty() && s.next.is_empty() => health
+                .and_then(managed::empty_note)
+                .map(note)
+                .into_iter()
+                .collect(),
             Some(s) => managed_rows(s)
                 .enumerate()
                 .map(|(i, (slot, unacked))| {
@@ -2630,6 +2635,10 @@ impl Main {
                 })
                 .collect(),
         };
+        // 빈 목록·미연결에서는 제목 띠를 채우지 않고 테두리만 둬 '정상 배정 있음'처럼 보이지 않게 한다.
+        let quiet = status.is_none_or(|s| s.pending.is_empty() && s.next.is_empty());
+        let problem =
+            health.filter(|h| !matches!(h, managed::Health::Online | managed::Health::Connecting));
         let detail = |text: String, color: gpui::Hsla| {
             div()
                 .w_full()
@@ -2659,8 +2668,10 @@ impl Main {
                         .gap(px(dim::S2))
                         .child(
                             div()
-                                .bg(t.ink)
-                                .text_color(t.ground)
+                                .when(quiet, |d| {
+                                    d.border_1().border_color(t.ink_soft).text_color(t.ink_soft)
+                                })
+                                .when(!quiet, |d| d.bg(t.ink).text_color(t.ground))
                                 .px(px(6.))
                                 .hud_type(HudType::Sub)
                                 .child(tr::managed_title()),
@@ -2676,10 +2687,21 @@ impl Main {
                     let address = s.source.split("   /").next().unwrap_or_default();
                     detail(tr::managed_source(address), t.ink_soft)
                 }))
+                .children(problem.map(|h| {
+                    let color = match h {
+                        managed::Health::Unpaired => t.ink_soft,
+                        managed::Health::Rejected
+                        | managed::Health::Revoked
+                        | managed::Health::Expired
+                        | managed::Health::Mismatch => t.danger,
+                        _ => t.amber,
+                    };
+                    detail(managed::describe(h).into(), color)
+                }))
                 .children(
-                    status
-                        .filter(|s| !s.online && s.last.is_some())
-                        .map(|_| detail(tr::managed_offline().into(), t.amber)),
+                    problem
+                        .filter(|_| !quiet)
+                        .map(|_| detail(tr::managed_cached().into(), t.ink_soft)),
                 )
                 .child(
                     div()

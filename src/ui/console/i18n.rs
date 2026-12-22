@@ -95,8 +95,11 @@ catalog! {
     resume_assign: ["배정 재개", "割当再開", "恢复分配", "Resume"];
     resumed_assign: ["배정을 재개했습니다.", "割当を再開しました。", "已恢复分配。", "Assignments resumed."];
     revoke: ["연결 폐기", "接続破棄", "撤销连接", "Revoke"];
-    no_occurrence: ["표시할 회차가 없습니다.", "表示する回がありません。", "没有可显示的场次。", "No occurrence to show."];
-    current_occurrence: ["현 회차", "現在の回", "当前场次", "Current occurrence"];
+    alert_history: ["알림 이력 · 예약 시각순", "通知履歴 · 予定時刻順", "提醒记录 · 按预定时间", "Alert history · by scheduled time"];
+    current_occurrence: ["진행 중인 알림", "進行中の通知", "进行中的提醒", "Active alert"];
+    upcoming: ["예정된 알림", "予定された通知", "即将到来的提醒", "Upcoming alert"];
+    archived: ["삭제된 예약", "削除済みの予定", "已删除的计划", "Deleted schedule"];
+    dismiss_notice: ["닫기", "閉じる", "关闭", "Dismiss"];
     next_pending: ["다음 미결", "次の未確認", "下一待办", "Next pending"];
     message_label: ["MESSAGE / 알림 문구", "MESSAGE / 通知文", "MESSAGE / 提醒文字", "MESSAGE"];
     scheduled_label: ["예약 시각 / SCHEDULED", "予約時刻 / SCHEDULED", "预约时间 / SCHEDULED", "SCHEDULED"];
@@ -134,7 +137,7 @@ catalog! {
     delete: ["삭제", "削除", "删除", "Delete"];
     edit: ["예약 편집 →", "予約編集 →", "编辑预约 →", "Edit →"];
     saved: ["저장했습니다.", "保存しました。", "已保存。", "Saved."];
-    saved_pending: ["서버에 저장했습니다. 기기 적용 전까지 전달 대기입니다.", "サーバーに保存しました。機器適用まで配信待ちです。", "已保存到服务器。设备应用前为等待送达。", "Saved on the server. Delivering until the device applies it."];
+    schedule_saved: ["서버에 예약을 저장했습니다.", "サーバーに予定を保存しました。", "计划已保存到服务器。", "Schedule saved on the server."];
     targets: ["대상", "対象", "对象", "Targets"];
     title: ["제목", "タイトル", "标题", "Title"];
     message: ["메시지", "メッセージ", "消息", "Message"];
@@ -187,15 +190,17 @@ catalog! {
     cancel_link: ["초대를 취소할까요?", "招待を取り消しますか？", "撤销邀请？", "Cancel invitation?"];
     link_deleted: ["초대 링크를 삭제했습니다.", "招待リンクを削除しました。", "邀请链接已删除。", "Invite link deleted."];
     copy: ["링크 복사", "リンクをコピー", "复制链接", "Copy link"];
-    copied: ["링크를 복사했습니다. 신뢰하는 기기로 보내세요.", "リンクをコピーしました。信頼できる端末に送ってください。", "已复制链接，请发送给受信任的设备。", "Link copied. Send it to the intended device."];
+    copied: ["초대 링크를 복사했습니다.", "招待リンクをコピーしました。", "已复制邀请链接。", "Invite link copied."];
+    copy_origin: ["링크를 만든 창에서만 복사할 수 있습니다.", "作成したウィンドウでのみコピーできます。", "只能在创建链接的窗口中复制。", "Copy this link in the window that created it."];
     scope_label: ["등록 대상", "登録対象", "登记范围", "Scope"];
     scope_value: ["알림 전용", "通知専用", "仅通知", "Alerts only"];
     private_label: ["개인 일정 · 명령 조회", "個人予定 · コマンド参照", "个人日程 · 命令查看", "Personal timers · commands"];
     not_allowed: ["허용 안 함", "許可しない", "不允许", "Not allowed"];
     requests: ["초대 링크 관리", "招待リンク管理", "邀请链接管理", "Invite links"];
     compare_both: ["양쪽에서 같은 요청인지 확인하세요. 일치하지 않으면 거절하세요.", "双方で同じ要求か確認してください。一致しなければ拒否してください。", "请在双方确认是同一请求。不一致请拒绝。", "Confirm both sides show the same request. Decline if they differ."];
-    remove_link: ["링크 삭제", "リンクを削除", "删除链接", "Delete link"];
-    links_hint: ["사용한 링크를 삭제하면 해당 기기의 연결도 해지됩니다.", "使用済みリンクを削除すると端末の接続も解除されます。", "删除已用链接会同时断开对应设备。", "Deleting a used link disconnects its device."];
+    linked_devices: ["연결된 기기", "登録済みの機器", "已关联的设备", "Linked devices"];
+    approval_requests: ["승인 대기", "承認待ち", "等待批准", "Awaiting approval"];
+    links_hint: ["초대 삭제는 미사용 링크를 취소합니다. 연결 폐기는 해당 기기의 재접속도 차단합니다.", "招待の削除は未使用リンクを無効にします。接続を破棄すると再接続もできません。", "删除邀请将取消未使用的链接。撤销连接也会阻止设备重新连接。", "Delete cancels an unused invite. Revoke also blocks the device from reconnecting."];
     request_of(name): ["{name}의 등록 요청", "{name} の登録要求", "{name} 的登记请求", "Request from {name}"];
     request_id: ["요청 식별값", "要求識別値", "请求标识", "Request ID"];
     responding: ["응답 중", "応答あり", "正在响应", "Responding"];
@@ -259,7 +264,7 @@ catalog! {
     reschedule_tz(tz): ["기기 시간대 {tz} 기준 YYYY-MM-DD HH:MM", "機器タイムゾーン {tz} 基準 YYYY-MM-DD HH:MM", "按设备时区 {tz}：YYYY-MM-DD HH:MM", "In the device time zone {tz}: YYYY-MM-DD HH:MM"];
     reschedule_warn: ["반복 규칙은 바뀌지 않습니다. 이미 표시됐거나 다른 버전이면 서버가 거부합니다.", "繰り返し規則は変わりません。既に表示済みか別バージョンならサーバーが拒否します。", "重复规则不变。若已显示或版本不同，服务器会拒绝。", "The repeat rule is unchanged. The server refuses if it was already shown or the version differs."];
     new_time: ["새 시각", "新しい時刻", "新时间", "New time"];
-    reschedule_saved: ["이번 회차 변경을 저장했습니다. 기기가 받기 전까지 전달 대기입니다.", "今回の変更を保存しました。機器が受け取るまで配信待ちです。", "已保存本次改时。设备收到前为等待送达。", "Saved. Delivering until the device receives it."];
+    reschedule_saved: ["이번 알림의 변경 시각을 서버에 저장했습니다.", "変更した通知時刻をサーバーに保存しました。", "已将本次提醒的新时间保存到服务器。", "New alert time saved on the server."];
     when_error: ["시각을 YYYY-MM-DD HH:MM 형식으로 입력하세요.", "時刻を YYYY-MM-DD HH:MM 形式で入力してください。", "请按 YYYY-MM-DD HH:MM 格式输入时间。", "Enter the time as YYYY-MM-DD HH:MM."];
     skip_q: ["이 회차를 건너뛸까요?", "この回をスキップしますか？", "跳过本场次？", "Skip this occurrence?"];
     skip_warn: ["이 회차만 건너뜁니다. 다음 회차는 그대로 울립니다.", "この回のみスキップします。次の回はそのまま鳴ります。", "仅跳过本场次。下一场次照常响起。", "Only this one is skipped. The next one still fires."];
@@ -455,6 +460,7 @@ pub fn sched_state(s: SchedState) -> String {
         ]),
         SchedState::Delivering => delivering(),
         SchedState::Applied => pick(["적용됨", "適用済み", "已应用", "Applied"]),
+        SchedState::Ended(state) => occ_status(state, None, None).0,
     }
 }
 

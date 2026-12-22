@@ -955,6 +955,37 @@ pub fn row_visual_state(timer: &Timer, disp: &TimerDisplay, now: &Zoned) -> RowV
     }
 }
 
+/// 덱 행 12필 미터의 켜진 칸. 남은 시간을 모르면(정지 포함) 상세처럼 0칸이다.
+pub fn deck_lit(state: RowVisualState, n: usize, secs_to_fire: Option<u64>, period: u64) -> usize {
+    match state {
+        RowVisualState::Done | RowVisualState::Running => n,
+        RowVisualState::Active | RowVisualState::Hot | RowVisualState::Paused => {
+            secs_to_fire.map_or(0, |s| meter_lit(n, s, period))
+        }
+        RowVisualState::Retrying(_)
+        | RowVisualState::Failed
+        | RowVisualState::Awaiting
+        | RowVisualState::Suspect
+        | RowVisualState::Missed => 0,
+    }
+}
+
+/// 설정 저장 직전 검사: 화면에서 고른 작동 모드가 화면이 보여 준 저장값과도 디스크의 저장값과도 다르면
+/// (적용하지 않은 선택) 디스크의 저장 모드를 돌려준다. 어느 쪽이든 알 수 없으면 막지 않는다.
+pub fn unapplied_mode(pick: Mode, shown: Option<Mode>, on_disk: Option<Mode>) -> Option<Mode> {
+    let disk = on_disk?;
+    (shown? != pick && disk != pick).then_some(disk)
+}
+
+/// 작동 모드 상태를 다시 읽었을 때의 선택. 사용자가 다른 카드를 고르지 않았으면 새 저장값을 따른다.
+pub fn follow_saved_mode(pick: Mode, old: Option<Mode>, new: Option<Mode>) -> Mode {
+    match (old, new) {
+        (Some(o), Some(_)) if o != pick => pick,
+        (_, Some(n)) => n,
+        (_, None) => pick,
+    }
+}
+
 /// N13 상태 슬랩 문구 `(한글, 영문 코드)`.
 pub fn row_slab_labels(state: RowVisualState) -> (String, String) {
     match state {
@@ -1842,6 +1873,56 @@ mod tests {
         assert_eq!(meter_count(318.0), 45);
         assert_eq!(meter_count(4.0), 1);
         assert_eq!(meter_count(0.0), 0);
+    }
+
+    #[test]
+    fn deck_lit_paused_without_remaining_is_empty() {
+        use RowVisualState as S;
+        assert_eq!(deck_lit(S::Paused, 12, None, 600), 0);
+        assert_eq!(deck_lit(S::Paused, 12, Some(300), 600), 6);
+        assert_eq!(deck_lit(S::Active, 12, None, 600), 0);
+        assert_eq!(deck_lit(S::Running, 12, None, 600), 12);
+        assert_eq!(deck_lit(S::Done, 12, None, 600), 12);
+        assert_eq!(deck_lit(S::Failed, 12, Some(300), 600), 0);
+    }
+
+    #[test]
+    fn unapplied_mode_blocks_only_a_real_unapplied_pick() {
+        use Mode::*;
+        // 고르지 않음, 또는 적용(디스크 반영)까지 끝남.
+        assert_eq!(unapplied_mode(Local, Some(Local), Some(Local)), None);
+        assert_eq!(unapplied_mode(Client, Some(Local), Some(Client)), None);
+        // 적용하지 않은 선택은 막고 되돌릴 저장값을 알려 준다.
+        assert_eq!(
+            unapplied_mode(Client, Some(Local), Some(Local)),
+            Some(Local)
+        );
+        // 외부에서 저장값이 바뀌었는데 사용자는 고르지 않았다: 막지 않는다(디스크 값을 따른다).
+        assert_eq!(unapplied_mode(Local, Some(Local), Some(Server)), None);
+        // 외부 변경 + 다른 선택: 새 저장값으로 안내한다.
+        assert_eq!(
+            unapplied_mode(Client, Some(Local), Some(Server)),
+            Some(Server)
+        );
+        // 상태를 읽지 못했으면(카드가 없음) 가두지 않는다.
+        assert_eq!(unapplied_mode(Client, None, Some(Local)), None);
+        assert_eq!(unapplied_mode(Client, Some(Local), None), None);
+    }
+
+    #[test]
+    fn follow_saved_mode_keeps_only_a_user_pick() {
+        use Mode::*;
+        assert_eq!(follow_saved_mode(Local, Some(Local), Some(Server)), Server);
+        assert_eq!(follow_saved_mode(Client, Some(Local), Some(Server)), Client);
+        // 적용 직후: 선택이 새 저장값과 같다.
+        assert_eq!(follow_saved_mode(Client, Some(Local), Some(Client)), Client);
+        // 처음에 읽지 못했던 상태가 생기면 저장값을 따른다.
+        assert_eq!(follow_saved_mode(Local, None, Some(Server)), Server);
+        assert_eq!(follow_saved_mode(Client, Some(Client), None), Client);
+        // 연쇄: 외부 변경 후 다시 외부 변경되어도 고르지 않은 선택은 따라간다.
+        let p = follow_saved_mode(Local, Some(Local), Some(Server));
+        assert_eq!(follow_saved_mode(p, Some(Server), Some(Client)), Client);
+        assert_eq!(unapplied_mode(p, Some(Server), Some(Server)), None);
     }
 
     #[test]
