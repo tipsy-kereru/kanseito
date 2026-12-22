@@ -1719,10 +1719,20 @@ impl Main {
     }
 
     /// 이 창에서 보이는 상태로 첫 사용 가이드를 맞춘다. 대상 요소를 그리기 전에 부른다.
-    fn sync_guide(&self, mode: Mode, cx: &mut Context<Self>) {
-        if !guide::active() {
-            return;
+    fn sync_guide(&self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        if guide::active() {
+            self.update_guide(mode, cx);
         }
+        if guide::orphaned_focus(Place::Hud, window) {
+            let back = match self.modals.last() {
+                Some(m) => m.safe_focus(cx),
+                None => self.root_focus.clone(),
+            };
+            window.defer(cx, move |w, cx| back.focus(w, cx));
+        }
+    }
+
+    fn update_guide(&self, mode: Mode, cx: &mut Context<Self>) {
         let top = self.modals.last();
         let mut blocked = top.is_some();
         let facts = match mode {
@@ -1739,22 +1749,30 @@ impl Main {
                 if form.is_none() && matches!(top, Some(Modal::Pin(_))) {
                     return guide::hide(Place::Hud);
                 }
+                // 일시정지 버튼은 상세 화면에만 있다. 축소 창에서는 그 단계를 건너뛴다.
+                let paused = self
+                    .selected
+                    .as_ref()
+                    .and_then(|id| self.timers.get(id))
+                    .filter(|t| {
+                        !self.compact
+                            && t.state.phase != Phase::Pending
+                            && model::done(t, &Zoned::now()) == Done::No
+                    })
+                    .map(|t| matches!(t.state.phase, Phase::Paused(_)));
+                // 이력을 보는 동안에는 상세 화면이 없으니 돌아올 때까지 기다린다.
+                blocked |= form.is_none() && paused.is_some() && self.view_mode != ViewMode::Hud;
                 guide::Facts::Local {
                     timers: self.timers.len(),
-                    paused: self
-                        .selected
-                        .as_ref()
-                        .and_then(|id| self.timers.get(id))
-                        .filter(|t| {
-                            t.state.phase != Phase::Pending
-                                && model::done(t, &Zoned::now()) == Done::No
-                        })
-                        .map(|t| matches!(t.state.phase, Phase::Paused(_))),
+                    paused,
                     form,
                     settings: matches!(top, Some(Modal::Settings(_))),
                 }
             }
-            Mode::Client => managed::guide_facts(cx),
+            Mode::Client => match managed::guide_facts(cx) {
+                Some(facts) => facts,
+                None => return guide::hide(Place::Hud),
+            },
             Mode::Server => {
                 blocked |= !cx.global::<Runtime>().has_server();
                 guide::Facts::ServerHud {
@@ -2840,7 +2858,7 @@ impl Render for Main {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = HudTheme::normal();
         let mode = cx.global::<Runtime>().active();
-        self.sync_guide(mode, cx);
+        self.sync_guide(mode, window, cx);
         let managed = self.render_managed(&t, mode, cx);
         let body: AnyElement = if self.timers.is_empty() {
             let empty = self.render_empty(&t, cx);

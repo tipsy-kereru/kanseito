@@ -598,6 +598,8 @@ catalog! {
     guide_console_body(b): ["[{b}] 버튼을 누르세요. 기기 연결과 알림 예약은 관제 창에서 합니다.", "「{b}」を押してください。機器の接続と通知の予約は管制ウィンドウで行います。", "请按“{b}”。设备连接和提醒预约在监控窗口中进行。", "Press [{b}]. You link devices and schedule alerts in the console window."];
     guide_link: ["기기부터 연결하기", "まず機器を接続", "先连接设备", "Link a device first"];
     guide_link_body(b): ["이 창에서 다른 기기에 알림을 보냅니다. 먼저 [{b}] 버튼을 누르세요.", "このウィンドウから他の機器に通知を送ります。まず「{b}」を押してください。", "在此窗口向其他设备发送提醒。请先按“{b}”。", "This window sends alerts to other devices. Press [{b}] first."];
+    guide_return: ["관제 화면으로 돌아가기", "管制画面に戻る", "返回监控画面", "Back to the console"];
+    guide_return_body(b): ["[{b}] 버튼을 누르면 안내가 이어집니다.", "「{b}」を押すとガイドが続きます。", "按“{b}”后继续显示指南。", "Press [{b}] to continue the guide."];
     guide_bind: ["접속 주소 정하기", "接続アドレスを決める", "设置连接地址", "Set the server address"];
     guide_bind_body(b): ["이 PC의 LAN 또는 Tailscale 주소를 192.168.0.10:8543처럼 입력하고 [{b}] 버튼을 누르세요.", "このPCのLANまたはTailscaleのアドレスを192.168.0.10:8543の形で入力し、「{b}」を押してください。", "请按 192.168.0.10:8543 的格式输入本机的局域网或 Tailscale 地址，然后按“{b}”。", "Enter this PC's LAN or Tailscale address, like 192.168.0.10:8543, then press [{b}]."];
     guide_invite: ["초대 링크 만들기", "招待リンクを作る", "创建邀请链接", "Create an invite link"];

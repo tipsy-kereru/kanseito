@@ -217,16 +217,16 @@ pub(super) fn init(
 pub(super) fn summary(cx: &App) -> Option<Rc<Status>> {
     cx.try_global::<Shared>()?.0.borrow().summary.clone()
 }
-/// 메인 창이 읽는 클라이언트 가이드 상태.
-pub(super) fn guide_facts(cx: &App) -> Facts {
-    let (paired, view) = cx.try_global::<Shared>().map_or((false, None), |s| {
-        let hub = s.0.borrow();
+/// 메인 창이 읽는 클라이언트 가이드 상태. 등록 여부를 아직 모르면 없다(연결된 기기에 재등록을 권하지 않게).
+pub(super) fn guide_facts(cx: &App) -> Option<Facts> {
+    let (paired, view) = {
+        let hub = cx.try_global::<Shared>()?.0.borrow();
         (
-            hub.summary.as_ref().is_some_and(|s| !s.device.is_empty()),
+            !hub.summary.as_ref()?.device.is_empty(),
             hub.view.as_ref().and_then(|v| v.upgrade()),
         )
-    });
-    match view {
+    };
+    Some(match view {
         Some(v) => v.read(cx).guide_facts(),
         None => Facts::Client {
             panel: false,
@@ -234,7 +234,7 @@ pub(super) fn guide_facts(cx: &App) -> Facts {
             allow: false,
             paired,
         },
-    }
+    })
 }
 
 /// Opening a URL only presents the verified target; it never submits an enrollment.
@@ -819,29 +819,32 @@ impl Panel {
                 } else {
                     allow_links()
                 };
-                body = body.child(guide::mark(
-                    Target::Allow,
-                    self.button(4, label)
-                        .disabled(self.busy || self.links_enabled)
-                        .on_click(cx.listener(|p, _, _, cx| {
-                            match crate::ui::deep_link::register() {
-                                Ok(()) => {
-                                    p.links_enabled = true;
-                                    p.error.clear();
-                                }
-                                Err(_) => {
-                                    p.error = text(
+                // 줄 전체로 늘어나지 않게 감싸 안내가 들어갈 자리를 남긴다.
+                body = body.child(
+                    div().flex().child(guide::mark(
+                        Target::Allow,
+                        self.button(4, label)
+                            .disabled(self.busy || self.links_enabled)
+                            .on_click(cx.listener(|p, _, _, cx| {
+                                match crate::ui::deep_link::register() {
+                                    Ok(()) => {
+                                        p.links_enabled = true;
+                                        p.error.clear();
+                                    }
+                                    Err(_) => {
+                                        p.error = text(
                                         "링크 등록 실패 · 설치 위치를 확인하세요.",
                                         "リンクの登録に失敗しました。",
                                         "链接注册失败。",
                                         "Could not register invite links. Check the installation.",
                                     )
                                     .into();
+                                    }
                                 }
-                            }
-                            cx.notify();
-                        })),
-                ));
+                                cx.notify();
+                            })),
+                    )),
+                );
             }
             if self.invitation.is_some() {
                 body = body.child(
@@ -1238,7 +1241,11 @@ impl Render for Panel {
             return self.alert(w, cx);
         }
         if guide::active() {
-            guide::sync(Place::Panel, &self.guide_facts(), false, cx);
+            // 폐기 확인의 경고와 버튼을 가리지 않는다.
+            guide::sync(Place::Panel, &self.guide_facts(), self.confirm_forget, cx);
+        }
+        if guide::orphaned_focus(Place::Panel, w) {
+            w.defer(cx, |w, cx| w.blur(cx));
         }
         div()
             .relative()

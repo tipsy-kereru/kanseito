@@ -373,6 +373,12 @@ fn card(step: Step, facts: &Facts) -> Option<Card> {
                 tr::guide_applied(),
                 tr::guide_applied_body(console_tr::applied()),
             ),
+            // 다른 화면에 있으면 이어 갈 화면으로 돌아오는 길만 알려 준다.
+            (Step::Link | Step::Add | Step::Applied, _) => (
+                Some(Target::Back),
+                tr::guide_return(),
+                tr::guide_return_body(console_tr::back()),
+            ),
             _ => return None,
         },
         Facts::Client { allow, .. } => match step {
@@ -415,7 +421,8 @@ fn card(step: Step, facts: &Facts) -> Option<Card> {
         title: title.into(),
         body,
         forward: forward(step, facts),
-        dim: !matches!(step, Step::Wait | Step::Agree | Step::Compose),
+        dim: !matches!(step, Step::Wait | Step::Agree | Step::Compose)
+            && (target != Some(Target::Back) || step == Step::Linked),
         put: match (step, target) {
             // 가운데 폼의 오른쪽 여백.
             (Step::Fields | Step::Save, _) => Put::Beside {
@@ -592,7 +599,12 @@ pub fn sync(place: Place, facts: &Facts, blocked: bool, cx: &mut App) {
         // 한 화면 상태로 여러 칸이 이미 끝났을 수 있다. 상한은 단계 수보다 크면 된다.
         for _ in 0..8 {
             match advance(run.step, facts, &mut run.base) {
-                None => return (false, true),
+                None => {
+                    // 끝낸 프레임에 지난 안내를 한 번 더 그리지 않는다.
+                    s.run = None;
+                    s.slots = Default::default();
+                    return (false, true);
+                }
                 Some(next) if next == run.step => break,
                 Some(next) => run.step = next,
             }
@@ -639,6 +651,18 @@ pub fn focus_order(place: Place) -> Vec<FocusHandle> {
             Some(Some(Forward::Done)) => s.focus[1..].to_vec(),
             None => Vec::new(),
         }
+    })
+}
+
+/// 사라진 가이드 버튼에 키보드 포커스가 남았는지. 그대로 두면 창의 단축키와 모달의 Tab·Esc가 듣지 않는다.
+pub fn orphaned_focus(place: Place, window: &Window) -> bool {
+    let shown = focus_order(place);
+    GUIDE.with_borrow(|g| {
+        g.as_ref().is_some_and(|s| {
+            s.focus
+                .iter()
+                .any(|f| f.is_focused(window) && !shown.contains(f))
+        })
     })
 }
 
@@ -1011,6 +1035,11 @@ mod tests {
         };
         assert_eq!(go(Step::Wait, away), Some(Step::Wait));
         assert_eq!(card(Step::Wait, &Facts::Console(away)), None);
+        // 다른 화면에서 다시 보기를 눌러도 안내가 사라지지 않는다.
+        for page in [Page::Editor, Page::Agent] {
+            let c = card(Step::Link, &Facts::Console(ConsoleFacts { page, ..HOME })).unwrap();
+            assert_eq!(c.target, Some(Target::Back));
+        }
         // 초대가 만료되면 다시 만들게 한다.
         assert_eq!(go(Step::Wait, bound), Some(Step::Invite));
         let joined = ConsoleFacts {

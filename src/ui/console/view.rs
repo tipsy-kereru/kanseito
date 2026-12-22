@@ -3929,6 +3929,9 @@ impl ConsoleView {
 impl Render for ConsoleView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_guide(cx);
+        if guide::orphaned_focus(Place::Console, window) {
+            window.defer(cx, |w, cx| w.blur(cx));
+        }
         let t = draw::theme();
         let back = |v: &mut Self, window: &Window, cx: &mut Context<Self>| {
             let back = v.button(
