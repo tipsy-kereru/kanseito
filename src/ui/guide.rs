@@ -438,7 +438,8 @@ fn card(step: Step, facts: &Facts) -> Option<Card> {
                 gap: 24.,
                 width: 290.,
             },
-            (Step::Open, _) => Put::Bottom(24.),
+            // 강조 칸이 서버 알람 항목까지 이어지므로 바로 아래에 두지 않는다.
+            (Step::Open | Step::Managed | Step::Alert, _) => Put::Bottom(24.),
             (Step::Compose, _) => Put::Corner,
             _ => Put::Below,
         },

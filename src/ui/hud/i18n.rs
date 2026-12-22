@@ -631,6 +631,7 @@ catalog! {
     guide_alert: ["알림이 울리면", "通知が鳴ったら", "提醒响起时", "When an alert goes off"];
     guide_alert_body(b): ["알림 창에서 [{b}] 버튼을 누르면 서버에도 확인으로 표시됩니다. 음소거만으로는 확인되지 않습니다.", "通知ウィンドウで「{b}」を押すと、サーバーにも確認済みと表示されます。消音だけでは確認になりません。", "在提醒窗口按“{b}”后，服务器也会显示为已确认。仅静音不算确认。", "Press [{b}] in the alert window and the server sees it as confirmed. Muting alone does not confirm it."];
     managed_title: ["서버에서 받은 알람 · 읽기 전용", "サーバーからのアラーム · 読み取り専用", "来自服务器的闹钟 · 只读", "Alarms from the server · read-only"];
+    all_alarms: ["알람과 타이머", "アラームと計時器", "闹钟和计时器", "Alarms and timers"];
     origin_server: ["서버", "サーバー", "服务器", "Server"];
     origin_mine: ["직접 만듦", "自分で作成", "自己创建", "Created here"];
     managed_source(source): ["출처: {source}", "送信元：{source}", "来源：{source}", "Source: {source}"];

@@ -2485,7 +2485,8 @@ impl Main {
             }))
     }
 
-    fn render_empty(&self, t: &HudTheme, cx: &mut Context<Self>) -> Div {
+    /// `stacked`면 위에 서버 알람 목록이 있다. 계기판을 빼고 제 높이만 써서 남는 자리를 목록에 준다.
+    fn render_empty(&self, t: &HudTheme, stacked: bool, cx: &mut Context<Self>) -> Div {
         let choices = [
             (Kind::Countdown, tr::countdown(), "COUNTDOWN", "add-empty"),
             (Kind::Interval, tr::interval(), "INTERVAL", "add-interval"),
@@ -2515,8 +2516,13 @@ impl Main {
                     .child("STANDBY"),
             );
         div()
-            .flex_1()
-            .min_h_0()
+            .map(|d| {
+                if stacked {
+                    d.flex_none()
+                } else {
+                    d.flex_1().min_h_0()
+                }
+            })
             .w_full()
             .flex()
             .items_center()
@@ -2551,7 +2557,7 @@ impl Main {
                             .items_center()
                             .gap(px(44.))
                             .py(px(dim::S4))
-                            .when(!self.compact, |d| d.child(dial))
+                            .when(!self.compact && !stacked, |d| d.child(dial))
                             .child(
                                 div()
                                     .flex_1()
@@ -2623,7 +2629,7 @@ impl Main {
         &self,
         t: &HudTheme,
         mode: Mode,
-        managed: Option<Vec<AnyElement>>,
+        managed: Option<AnyElement>,
     ) -> impl IntoElement {
         let scope = personal_scope(mode);
         let caption = scope.map(|s| {
@@ -2640,11 +2646,15 @@ impl Main {
                 .cloned()
                 .map(IntoElement::into_any_element)
         });
+        let label = if managed.is_some() {
+            Some(tr::all_alarms())
+        } else {
+            scope
+        };
         let (above, rows): (_, Vec<AnyElement>) = match managed {
             Some(managed) => (
                 None,
-                managed
-                    .into_iter()
+                std::iter::once(managed)
                     .chain(caption.map(|c| {
                         c.p(px(dim::S2))
                             .border_b_1()
@@ -2664,12 +2674,12 @@ impl Main {
             .flex_col()
             .gap(px(dim::S2))
             .children(above)
-            .child(list_scroll(t, scope, rows))
+            .child(list_scroll(t, label, rows))
     }
 
     /// client 모드 전용: 연결 상태 머리와, 서버가 이 기기에 배정한 미확인·예정 알람 항목(읽기 전용).
     /// 렌더 중 DB를 읽지 않고 `managed::summary`의 캐시만 쓴다(바뀌면 managed가 창을 다시 그린다).
-    fn render_managed(&self, t: &HudTheme, mode: Mode, cx: &App) -> Option<Vec<AnyElement>> {
+    fn render_managed(&self, t: &HudTheme, mode: Mode, cx: &App) -> Option<AnyElement> {
         if mode != Mode::Client {
             return None;
         }
@@ -2695,8 +2705,6 @@ impl Main {
                 .child(text)
         };
         let head = div()
-            .relative()
-            .children(guide::probe(Target::Managed))
             .w_full()
             .min_w_0()
             .flex()
@@ -2756,15 +2764,22 @@ impl Main {
                     .child(text)
             }));
         Some(
-            std::iter::once(head.into_any_element())
-                .chain(
+            div()
+                .relative()
+                .children(guide::probe(Target::Managed))
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(head)
+                .children(
                     status
                         .into_iter()
                         .flat_map(managed_rows)
                         .enumerate()
                         .map(|(i, (slot, unacked))| managed_card(i, slot, unacked, t, &now)),
                 )
-                .collect(),
+                .into_any_element(),
         )
     }
 }
@@ -2777,6 +2792,7 @@ fn list_scroll(
 ) -> impl IntoElement {
     div()
         .id("list-scroll")
+        .role(Role::List)
         .when_some(label, |d, s| d.aria_label(s))
         .flex_1()
         .min_h_0()
@@ -2898,7 +2914,9 @@ impl Render for Main {
         self.sync_guide(mode, window, cx);
         let managed = self.render_managed(&t, mode, cx);
         let body: AnyElement = if self.timers.is_empty() {
-            let empty = self.render_empty(&t, cx);
+            let stacked = managed.is_some()
+                && managed::summary(cx).is_some_and(|s| managed_rows(&s).next().is_some());
+            let empty = self.render_empty(&t, stacked, cx);
             match managed {
                 Some(managed) => div()
                     .flex_1()
@@ -2908,14 +2926,19 @@ impl Render for Main {
                     .flex_col()
                     .child(
                         div()
-                            .flex_none()
+                            .map(|d| {
+                                if stacked {
+                                    d.flex_1().min_h(px(120.))
+                                } else {
+                                    d.flex_none()
+                                }
+                            })
                             .w_full()
-                            .max_h(px(280.))
                             .flex()
                             .flex_col()
                             .px(px(dim::S4))
                             .pt(px(dim::S4))
-                            .child(list_scroll(&t, Some(tr::managed_title()), managed)),
+                            .child(list_scroll(&t, Some(tr::managed_title()), vec![managed])),
                     )
                     .child(empty)
                     .into_any_element(),
