@@ -238,6 +238,11 @@ impl CliError {
             CliError::Internal(_) => 3,
         }
     }
+
+    fn message(&self) -> &str {
+        let (CliError::Input(m) | CliError::State(m) | CliError::Internal(m)) = self;
+        m
+    }
 }
 
 impl From<crate::autostart::Error> for CliError {
@@ -273,8 +278,7 @@ pub fn run(cmd: Cmd) -> i32 {
     match dispatch(cmd) {
         Ok(()) => 0,
         Err(e) => {
-            let (CliError::Input(m) | CliError::State(m) | CliError::Internal(m)) = &e;
-            eprintln!("{m}");
+            eprintln!("{}", e.message());
             e.code()
         }
     }
@@ -375,7 +379,12 @@ fn dispatch(cmd: Cmd) -> Res {
                 print_json(&v)?;
             } else {
                 // 앱의 클라이언트 목록처럼 서버에서 받은 알람을 먼저 보인다. JSON은 개인 타이머만 담는다.
-                let managed = svc_managed(store.dir())?.filter(|m| !m.alarms.is_empty());
+                let managed = svc_managed(store.dir())
+                    .unwrap_or_else(|e| {
+                        eprintln!("서버에서 받은 알람을 읽지 못함: {}", e.message());
+                        None
+                    })
+                    .filter(|m| !m.alarms.is_empty());
                 if let Some(m) = &managed {
                     print_managed(m);
                 }
@@ -529,8 +538,10 @@ pub struct AppStatus {
     pub mode: Mode,
     /// 앱을 시작하면 켜지는 모드. 확인하지 않은 서버 알람이 남아 있으면 저장된 모드와 달리 `client`다.
     pub start_mode: Mode,
-    /// 연결된 서버가 없으면 `null`.
+    /// 연결된 서버가 없거나 읽지 못했으면 `null`.
     pub managed: Option<ManagedSummary>,
+    /// 서버에서 받은 알람을 읽지 못한 이유(`managed.sqlite` 손상 등).
+    pub managed_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -573,12 +584,19 @@ pub fn svc_managed(home: &Path) -> Res<Option<Managed>> {
 
 pub fn svc_status(home: &Path) -> Res<AppStatus> {
     let start = crate::mode::startup(home);
+    // 읽지 못해도 나머지 상태는 보인다(앱 시작의 `ObligationsUnreadable`과 같다).
+    let (managed, managed_error) = match svc_managed(home) {
+        Ok(m) => (m, None),
+        Err(e) => (None, Some(e.message().to_string())),
+    };
     Ok(AppStatus {
         version: env!("CARGO_PKG_VERSION"),
-        app_running: crate::instance::is_running(),
+        // 소켓 이름을 구할 때 폴더를 만들므로 없는 폴더는 묻지 않는다.
+        app_running: home.is_dir() && crate::instance::connect_at(home).is_ok(),
         mode: start.configured,
         start_mode: start.active,
-        managed: svc_managed(home)?.map(|m| {
+        managed_error,
+        managed: managed.map(|m| {
             let unconfirmed = m.alarms.iter().filter(|a| a.state == "unconfirmed").count();
             ManagedSummary {
                 scheduled: m.alarms.len() - unconfirmed,
@@ -632,6 +650,9 @@ fn print_status(s: &AppStatus) {
         if let Some(e) = &m.error {
             println!("         오류 {e}");
         }
+    }
+    if let Some(e) = &s.managed_error {
+        println!("서버     받은 알람을 읽지 못함: {e}");
     }
 }
 

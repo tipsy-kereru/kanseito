@@ -345,6 +345,42 @@ fn rm_then_show_is_not_found() {
     assert_eq!(seal(&h, &["list"]).stdout.trim(), "타이머 없음");
 }
 
+/// 서버 캐시가 손상돼도 개인 타이머와 앱 상태는 보인다.
+#[test]
+fn unreadable_server_cache_hides_neither_timers_nor_status() {
+    let h = tempfile::tempdir().unwrap();
+    add(&h, &["--title", "개인", "--in", "1h"]);
+    for bad in ["", "손상된 파일"] {
+        std::fs::write(h.path().join("managed.sqlite"), bad).unwrap();
+        let list = seal(&h, &["list"]);
+        assert_eq!(list.code, 0, "{}", list.stderr);
+        assert!(list.stdout.contains("개인"));
+        assert!(list.stderr.contains("STORAGE_ERROR"), "{}", list.stderr);
+        let status = seal(&h, &["status", "--json"]);
+        assert_eq!(status.code, 0, "{}", status.stderr);
+        let status = status.json();
+        assert_eq!(status["managed"], Value::Null);
+        assert_eq!(status["managedError"], "STORAGE_ERROR");
+        assert!(status["mode"].is_string());
+        assert_eq!(seal(&h, &["managed"]).code, 3);
+    }
+}
+
+#[test]
+fn status_does_not_create_the_data_folder() {
+    let h = tempfile::tempdir().unwrap();
+    let missing = h.path().join("none");
+    let o = Command::new(env!("CARGO_BIN_EXE_kanseito"))
+        .args(["status", "--json"])
+        .env("KANSEITO_HOME", &missing)
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let status: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(status["appRunning"], false);
+    assert!(!missing.exists());
+}
+
 #[test]
 fn pause_and_resume() {
     let h = tempfile::tempdir().unwrap();

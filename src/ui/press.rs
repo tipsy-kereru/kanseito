@@ -1,16 +1,16 @@
 //! 마우스·키보드 클릭과 보조 기술(UI Automation, VoiceOver)의 누르기를 함께 받는다.
 //!
 //! GPUI의 기본 처리는 보조 기술의 누르기를 요소 가운데 좌표의 마우스 클릭으로 바꾼다. 스크롤에 가려진 버튼이면
-//! 그 자리에 보이는 다른 버튼이 눌린다. 여기서는 그 좌표가 정말 이 요소일 때만 클릭하고, 스크롤에 가려졌으면
-//! 요소의 동작을 직접 부른다. 대화상자 같은 것이 막고 있으면 아무것도 하지 않는다.
+//! 그 자리에 보이는 다른 버튼이, 버튼을 품은 행이면 가운데에 있는 안쪽 버튼이 눌린다. 여기서는 요소가 보이거나
+//! 스크롤에 가려졌을 뿐이면 그 요소의 동작만 직접 부른다. 대화상자 같은 것이 막고 있으면 아무것도 하지 않는다.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AccessibleAction, App, ClickEvent, Div, Hitbox, HitboxBehavior, Modifiers, MouseButton,
-    MouseClickEvent, MouseDownEvent, MouseUpEvent, PlatformInput, Stateful, Window, canvas,
+    AccessibleAction, App, ClickEvent, Div, Hitbox, HitboxBehavior, MouseClickEvent, Stateful,
+    Window, canvas,
 };
 
 pub trait Press: Sized {
@@ -39,27 +39,10 @@ impl Press for Stateful<Div> {
                     return;
                 };
                 let position = own.bounds.center();
-                if own.is_hovered_at(position, w) {
-                    let (button, modifiers) = (MouseButton::Left, Modifiers::default());
-                    let down = MouseDownEvent {
-                        button,
-                        position,
-                        modifiers,
-                        click_count: 1,
-                        first_mouse: false,
-                    };
-                    let up = MouseUpEvent {
-                        button,
-                        position,
-                        modifiers,
-                        click_count: 1,
-                    };
-                    w.dispatch_event(PlatformInput::MouseDown(down), cx);
-                    w.dispatch_event(PlatformInput::MouseUp(up), cx);
-                } else if !pointer_only
+                let scrolled_away = !pointer_only
                     && !view.bounds.contains(&position)
-                    && view.is_hovered_at(nearest(&view, position), w)
-                {
+                    && view.is_hovered_at(nearest(&view, position), w);
+                if own.is_hovered_at(position, w) || scrolled_away {
                     direct(&ClickEvent::Mouse(MouseClickEvent::default()), w, cx);
                 }
             })
