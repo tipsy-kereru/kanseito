@@ -3239,8 +3239,7 @@ fn configure_approval_popup_window(_window: &Window) {}
 #[cfg(windows)]
 fn keep_on_top(window: &Window) {
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongW, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SetWindowLongW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
     };
     strip_resize_and_maximize(window);
     let Some(hwnd) = hwnd_of(window) else {
@@ -3248,9 +3247,6 @@ fn keep_on_top(window: &Window) {
     };
     // SAFETY: 이 프로세스가 소유한 유효한 HWND.
     unsafe {
-        let cur = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        let next = (cur & !WS_EX_APPWINDOW.0) | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0;
-        SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -3258,7 +3254,7 @@ fn keep_on_top(window: &Window) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
     }
 }
@@ -3269,7 +3265,11 @@ fn keep_on_top(window: &Window) {
     with_ns_window(window, |ns_window| {
         ns_window.setLevel(NSFloatingWindowLevel);
         let behavior = ns_window.collectionBehavior();
-        ns_window.setCollectionBehavior(behavior | NSWindowCollectionBehavior::CanJoinAllSpaces);
+        ns_window.setCollectionBehavior(
+            behavior
+                | NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
     });
 }
 
@@ -3437,6 +3437,8 @@ fn configure_edge_glow_window(window: &Window) {
 #[cfg(target_os = "macos")]
 fn configure_edge_glow_window(window: &Window) {
     with_ns_window(window, |ns_window| {
+        // 보통 창보다는 위, `keep_on_top` 알림창보다는 아래.
+        ns_window.setLevel(objc2_app_kit::NSFloatingWindowLevel - 1);
         ns_window.setIgnoresMouseEvents(true);
         ns_window.setHasShadow(false);
     });
@@ -3938,6 +3940,8 @@ fn open_popup(
             } else {
                 WindowKind::Normal
             },
+            // 입력 중이던 Esc·Space가 알림을 닫지 않게 포커스를 가져오지 않는다.
+            focus: false,
             is_resizable: false,
             is_minimizable: false,
             titlebar,
