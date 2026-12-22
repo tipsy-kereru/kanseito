@@ -2485,8 +2485,10 @@ impl Main {
             }))
     }
 
-    /// `stacked`면 위에 서버 알람 목록이 있다. 계기판을 빼고 제 높이만 써서 남는 자리를 목록에 준다.
+    /// client 모드에서는 서버 알람 목록과 자리를 나누므로 계기판을 뺀다.
+    /// `stacked`면 그 목록이 위에 있다. 제 높이만 써서 남는 자리를 목록에 준다.
     fn render_empty(&self, t: &HudTheme, stacked: bool, cx: &mut Context<Self>) -> Div {
+        let client = cx.global::<Runtime>().active() == Mode::Client;
         let choices = [
             (Kind::Countdown, tr::countdown(), "COUNTDOWN", "add-empty"),
             (Kind::Interval, tr::interval(), "INTERVAL", "add-interval"),
@@ -2557,7 +2559,7 @@ impl Main {
                             .items_center()
                             .gap(px(44.))
                             .py(px(dim::S4))
-                            .when(!self.compact && !stacked, |d| d.child(dial))
+                            .when(!self.compact && !client, |d| d.child(dial))
                             .child(
                                 div()
                                     .flex_1()
@@ -2566,7 +2568,7 @@ impl Main {
                                     .flex_col()
                                     .gap(px(dim::S4))
                                     .child(div().text_color(t.ink).hud_type(HudType::Hero).child(
-                                        if cx.global::<Runtime>().active() == Mode::Client {
+                                        if client {
                                             tr::empty_mine()
                                         } else {
                                             tr::empty()
@@ -2913,7 +2915,8 @@ impl Render for Main {
         let mode = cx.global::<Runtime>().active();
         self.sync_guide(mode, window, cx);
         let managed = self.render_managed(&t, mode, cx);
-        let body: AnyElement = if self.timers.is_empty() {
+        // client 모드의 와이드 창은 내 타이머가 없어도 목록을 왼쪽에 둔다.
+        let body: AnyElement = if self.timers.is_empty() && (self.compact || managed.is_none()) {
             let stacked = managed.is_some()
                 && managed::summary(cx).is_some_and(|s| managed_rows(&s).next().is_some());
             let empty = self.render_empty(&t, stacked, cx);
@@ -2988,6 +2991,12 @@ impl Render for Main {
         } else {
             // 와이드(1100×720 기준): 목록 388 / 상세 664+ / 바깥·사이 여백 16.
             let right: AnyElement = match self.view_mode {
+                _ if self.timers.is_empty() => div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_empty(&t, false, cx))
+                    .into_any_element(),
                 ViewMode::History => {
                     let id = self.selected.clone().unwrap_or_default();
                     let title = self
