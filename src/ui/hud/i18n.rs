@@ -469,6 +469,7 @@ catalog! {
     off: ["꺼짐", "消灯", "灭", "OFF"];
     hot_test: ["hot 판정", "切迫判定", "临近判定", "HOT TEST"];
 
+    empty_mine: ["직접 만든 타이머 없음", "自分で作った計時器なし", "没有自己创建的计时器", "NO TIMERS OF YOUR OWN"];
     empty_hint: ["종류를 선택해 타이머를 추가하세요. 명령은 승인 후에만 실행됩니다.", "種類を選んで登録します。命令は承認後にのみ実行されます。", "选择类型以新增计时器。命令仅在批准后执行。", "Choose a timer type. Commands only run after approval."];
     approve_hint: ["승인하면 바로 활성이 되어 다음 회차부터 실행됩니다. 일시정지였던 타이머도 풀립니다. 이 창을 연 뒤 명령이 바뀌면 승인은 실패합니다.", "承認すると停止を解除し、次回から実行します。この画面を開いた後に命令が変わると承認は失敗します。", "批准后将恢复运行，从下次开始执行。打开窗口后若命令有变，批准将失败。", "Approval activates the timer, even if paused. It runs at the next slot. A command change after opening blocks approval."];
     approve_all: ["승인은 명령·위치·제한시간 전체에 적용됩니다. 승인하면 바로 활성이 되어 다음 회차부터 실행됩니다(일시정지 해제). 이 창을 연 뒤 명령이 바뀌면 승인은 실패합니다.", "承認の対象は命令・場所・制限時間です。停止を解除し、次回から実行します。この画面を開いた後に命令が変わると承認は失敗します。", "批准涵盖命令、目录和超时。批准后恢复运行，从下次开始执行。打开窗口后若命令有变，批准将失败。", "Approval covers command, folder and timeout. It activates the timer, even if paused, for the next slot. A command change after opening blocks approval."];
@@ -626,10 +627,12 @@ catalog! {
     guide_joined: ["등록 완료", "登録完了", "注册完成", "Registered"];
     guide_joined_body: ["나머지 안내는 타이머 창에서 이어집니다. 이 창은 닫아도 됩니다.", "続きは計時器のウィンドウで案内します。このウィンドウは閉じても構いません。", "其余说明在计时器窗口中继续。可以关闭此窗口。", "The guide continues in the timer window. You can close this one."];
     guide_managed: ["서버 알림과 내 타이머", "サーバーの通知と自分の計時器", "服务器提醒和我的计时器", "Server alerts and your timers"];
-    guide_managed_body: ["이 칸에는 서버가 보낸 알림만 나옵니다. 직접 만든 타이머는 따로 표시되며 서버에서 볼 수 없습니다.", "この欄にはサーバーからの通知だけが表示されます。自分で作った計時器は別に表示され、サーバーからは見えません。", "此栏只显示服务器发来的提醒。自己创建的计时器另外显示，服务器无法查看。", "Only alerts from the server appear here. Timers you create are listed separately and the server cannot see them."];
+    guide_managed_body: ["서버가 보낸 알람은 여기에 [서버] 표시와 함께 나옵니다. 직접 만든 타이머는 [직접 만듦]으로 표시되며 서버에서 볼 수 없습니다.", "サーバーからのアラームは「サーバー」の印付きでここに表示されます。自分で作った計時器には「自分で作成」と表示され、サーバーからは見えません。", "服务器发来的闹钟会带“服务器”标记显示在这里。自己创建的计时器标为“自己创建”，服务器无法查看。", "Alarms from the server appear here, tagged Server. Timers you create are tagged Created here, and the server cannot see them."];
     guide_alert: ["알림이 울리면", "通知が鳴ったら", "提醒响起时", "When an alert goes off"];
     guide_alert_body(b): ["알림 창에서 [{b}] 버튼을 누르면 서버에도 확인으로 표시됩니다. 음소거만으로는 확인되지 않습니다.", "通知ウィンドウで「{b}」を押すと、サーバーにも確認済みと表示されます。消音だけでは確認になりません。", "在提醒窗口按“{b}”后，服务器也会显示为已确认。仅静音不算确认。", "Press [{b}] in the alert window and the server sees it as confirmed. Muting alone does not confirm it."];
-    managed_title: ["서버 배정 · 읽기 전용", "サーバー割り当て · 読み取り専用", "服务器分配 · 只读", "Server assignments · read-only"];
+    managed_title: ["서버에서 받은 알람 · 읽기 전용", "サーバーからのアラーム · 読み取り専用", "来自服务器的闹钟 · 只读", "Alarms from the server · read-only"];
+    origin_server: ["서버", "サーバー", "服务器", "Server"];
+    origin_mine: ["직접 만듦", "自分で作成", "自己创建", "Created here"];
     managed_source(source): ["출처: {source}", "送信元：{source}", "来源：{source}", "Source: {source}"];
     managed_waiting: ["아직 서버와 동기화하지 않음", "まだサーバーと同期していません", "尚未与服务器同步", "Not synced with the server yet"];
     managed_empty: ["예정된 서버 배정 없음", "予定されたサーバー割り当てなし", "暂无服务器分配", "No upcoming server assignments"];

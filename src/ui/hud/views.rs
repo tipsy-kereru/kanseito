@@ -15,12 +15,14 @@ use gpui::{
 use gpui_component::scroll::ScrollableElement;
 use jiff::Zoned;
 use kanseito::gif::THEME_NAMES;
+use kanseito::mode::Mode;
 use kanseito::model::{MAX_RETRIES, PauseReason, Phase};
 use kanseito::settings::Settings;
 use kanseito::store::{CommandSpec, HistoryEntry, Timer};
 
 use super::super::guide::{self, Target};
 use super::super::model::{self, Done};
+use super::super::runtime::Runtime;
 use super::debug_notify;
 use super::fonts::{HudText, HudType, mixed, mixed_highlighted};
 use super::logic::{
@@ -58,6 +60,25 @@ pub type ActionFn = Rc<dyn Fn(MainAction, &mut Window, &mut App)>;
 pub type HotFn = Rc<dyn Fn(String, bool, &mut App)>;
 
 // ───── 공용 HUD 조각 ─────
+
+/// 알람을 누가 만들었는지 알리는 표시. client 모드의 목록에만 붙인다.
+pub fn origin_tag(server: bool, t: &HudTheme) -> Div {
+    let tag = div()
+        .flex_none()
+        .px(px(5.))
+        .hud_type(HudType::Micro)
+        .whitespace_nowrap();
+    if server {
+        tag.bg(t.ink)
+            .text_color(t.ground)
+            .child(tr::origin_server())
+    } else {
+        tag.border_1()
+            .border_color(t.ink_soft)
+            .text_color(t.ink_soft)
+            .child(tr::origin_mine())
+    }
+}
 
 pub fn cwd_text(c: &CommandSpec, home: &Path) -> String {
     c.cwd
@@ -1127,12 +1148,17 @@ impl Render for RowView {
         let press = t.press;
         let hover_line = t.ink_soft;
         let meta = row_meta_summary(&self.timer, state, has_media, &now);
+        let client = cx.global::<Runtime>().active() == Mode::Client;
 
         div()
             .id(SharedString::from(format!("row-el-{}", self.id)))
             .role(Role::ListItem)
             .accessibility_id(SharedString::from(format!("row-{}", self.id)))
-            .aria_label(self.timer.title.clone())
+            .aria_label(if client {
+                format!("{} · {}", tr::origin_mine(), self.timer.title)
+            } else {
+                self.timer.title.clone()
+            })
             .track_focus(&self.focus)
             .tab_stop(self.selected)
             .relative()
@@ -1255,10 +1281,20 @@ impl Render for RowView {
                             .child(
                                 div()
                                     .w_full()
-                                    .truncate()
-                                    .text_color(t.ink_soft)
-                                    .hud_type(HudType::Micro)
-                                    .child(meta),
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .when(client, |d| d.child(origin_tag(false, &t)))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(t.ink_soft)
+                                            .hud_type(HudType::Micro)
+                                            .child(meta),
+                                    ),
                             )
                             // Tier 2b: 12필 미터 (+ 재시도 여유 칸) + 7세그 카운트다운
                             .child(

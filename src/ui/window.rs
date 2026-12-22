@@ -64,7 +64,7 @@ use super::hud::pin::{
 };
 use super::hud::theme::{HudTheme, dim};
 use super::hud::views::{
-    ActionFn, DetailView, FinishedView, HotFn, MainAction, NavKey, RowView, key_nav,
+    ActionFn, DetailView, FinishedView, HotFn, MainAction, NavKey, RowView, key_nav, origin_tag,
     render_history, step_selection,
 };
 use super::model::{self, Done, Kind};
@@ -2137,7 +2137,9 @@ impl Main {
     // ───── 그리기 (N10b HUD) ─────
 
     fn render_header(&self, t: &HudTheme, _window: &Window, cx: &mut Context<Self>) -> Div {
-        let total = self.timers.len();
+        // client 모드에서는 목록에 함께 보이는 서버 알람도 센다.
+        let total =
+            self.timers.len() + managed::summary(cx).map_or(0, |s| managed_rows(&s).count());
         let pending = self.pending_count();
         let narrow_hdr = self.viewport_w < COMPACT_HEADER_WIDTH;
         let count_text = if self.compact {
@@ -2557,12 +2559,13 @@ impl Main {
                                     .flex()
                                     .flex_col()
                                     .gap(px(dim::S4))
-                                    .child(
-                                        div()
-                                            .text_color(t.ink)
-                                            .hud_type(HudType::Hero)
-                                            .child(tr::empty()),
-                                    )
+                                    .child(div().text_color(t.ink).hud_type(HudType::Hero).child(
+                                        if cx.global::<Runtime>().active() == Mode::Client {
+                                            tr::empty_mine()
+                                        } else {
+                                            tr::empty()
+                                        },
+                                    ))
                                     .child(
                                         div()
                                             .text_color(t.ink_soft)
@@ -2615,38 +2618,44 @@ impl Main {
             )
     }
 
-    /// 내 타이머 목록. server/client 모드에서는 이 PC 전용임을 위에 밝히고, client 모드의 서버 배정 칸은 아래에 따로 둔다.
-    fn render_list_box(&self, t: &HudTheme, mode: Mode, managed: Option<Div>) -> impl IntoElement {
+    /// 왼쪽 목록. client 모드에서는 서버에서 받은 알람을 맨 위에, 직접 만든 타이머를 그 아래에 한 목록으로 보인다.
+    fn render_list_box(
+        &self,
+        t: &HudTheme,
+        mode: Mode,
+        managed: Option<Vec<AnyElement>>,
+    ) -> impl IntoElement {
         let scope = personal_scope(mode);
-        let rows: Vec<AnyElement> = self
-            .timers
-            .keys()
-            .filter_map(|id| {
-                self.rows
-                    .get(id)
-                    .cloned()
-                    .map(IntoElement::into_any_element)
-            })
-            .collect();
-        let list = div()
-            .id("list-scroll")
-            .when_some(scope, |d, s| d.aria_label(s))
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .border_2()
-            .border_color(t.ink_soft)
-            .rounded(px(dim::RADIUS))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .pr(px(12.))
-                    .flex()
-                    .flex_col()
-                    .children(rows),
-            )
-            .overflow_y_scrollbar();
+        let caption = scope.map(|s| {
+            div()
+                .flex_none()
+                .w_full()
+                .text_color(t.ink_soft)
+                .hud_type(HudType::Caption)
+                .child(s)
+        });
+        let rows = self.timers.keys().filter_map(|id| {
+            self.rows
+                .get(id)
+                .cloned()
+                .map(IntoElement::into_any_element)
+        });
+        let (above, rows): (_, Vec<AnyElement>) = match managed {
+            Some(managed) => (
+                None,
+                managed
+                    .into_iter()
+                    .chain(caption.map(|c| {
+                        c.p(px(dim::S2))
+                            .border_b_1()
+                            .border_color(t.line)
+                            .into_any_element()
+                    }))
+                    .chain(rows)
+                    .collect(),
+            ),
+            None => (caption, rows.collect()),
+        };
         div()
             .h_full()
             .w_full()
@@ -2654,21 +2663,13 @@ impl Main {
             .flex()
             .flex_col()
             .gap(px(dim::S2))
-            .children(scope.map(|s| {
-                div()
-                    .flex_none()
-                    .w_full()
-                    .text_color(t.ink_soft)
-                    .hud_type(HudType::Caption)
-                    .child(s)
-            }))
-            .child(list)
-            .children(managed)
+            .children(above)
+            .child(list_scroll(t, scope, rows))
     }
 
-    /// client 모드 전용: 서버가 이 기기에 배정한 미확인·예정 알림(읽기 전용). 내 타이머와 섞지 않는다.
+    /// client 모드 전용: 연결 상태 머리와, 서버가 이 기기에 배정한 미확인·예정 알람 항목(읽기 전용).
     /// 렌더 중 DB를 읽지 않고 `managed::summary`의 캐시만 쓴다(바뀌면 managed가 창을 다시 그린다).
-    fn render_managed(&self, t: &HudTheme, mode: Mode, cx: &App) -> Option<Div> {
+    fn render_managed(&self, t: &HudTheme, mode: Mode, cx: &App) -> Option<Vec<AnyElement>> {
         if mode != Mode::Client {
             return None;
         }
@@ -2676,76 +2677,13 @@ impl Main {
         let status = status.as_deref();
         let health = status.map(managed::health);
         let now = Zoned::now();
-        let note = |text: &'static str| {
-            div()
-                .w_full()
-                .py(px(dim::S1))
-                .text_color(t.ink_soft)
-                .hud_type(HudType::Note)
-                .child(text)
-                .into_any_element()
-        };
-        let rows: Vec<AnyElement> = match status {
-            None => vec![note(tr::managed_waiting())],
-            Some(s) if s.pending.is_empty() && s.next.is_empty() => health
-                .and_then(managed::empty_note)
-                .map(note)
-                .into_iter()
-                .collect(),
-            Some(s) => managed_rows(s)
-                .enumerate()
-                .map(|(i, (slot, unacked))| {
-                    let time = tr::local(slot.at, &now);
-                    let tag = unacked.then(tr::managed_unacked);
-                    let aria = match tag {
-                        Some(tag) => format!("{time} {} · {tag}", slot.title),
-                        None => format!("{time} {}", slot.title),
-                    };
-                    div()
-                        .id(("managed-slot", i))
-                        .role(Role::ListItem)
-                        .aria_label(aria)
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .items_start()
-                        .gap(px(dim::S2))
-                        .py(px(dim::S1))
-                        .border_b_1()
-                        .border_color(t.line_sub)
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_color(if unacked { t.amber } else { t.ink_soft })
-                                .hud_type(HudType::CodeSm)
-                                .child(time),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .text_color(t.ink)
-                                        .hud_type(HudType::Ui)
-                                        .child(mixed(slot.title.clone(), HudType::Ui)),
-                                )
-                                .children(tag.map(|tag| {
-                                    div()
-                                        .text_color(t.amber)
-                                        .hud_type(HudType::Caption)
-                                        .child(tag)
-                                })),
-                        )
-                        .into_any_element()
-                })
-                .collect(),
-        };
         // 빈 목록·미연결에서는 제목 띠를 채우지 않고 테두리만 둬 '정상 배정 있음'처럼 보이지 않게 한다.
         let quiet = status.is_none_or(|s| s.pending.is_empty() && s.next.is_empty());
+        let note = match status {
+            None => Some(tr::managed_waiting()),
+            Some(_) if quiet => health.and_then(managed::empty_note),
+            Some(_) => None,
+        };
         let problem =
             health.filter(|h| !matches!(h, managed::Health::Online | managed::Health::Connecting));
         let detail = |text: String, color: gpui::Hsla| {
@@ -2756,85 +2694,184 @@ impl Main {
                 .hud_type(HudType::CodeSm)
                 .child(text)
         };
+        let head = div()
+            .relative()
+            .children(guide::probe(Target::Managed))
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(dim::S1))
+            .p(px(dim::S2))
+            .border_b_1()
+            .border_color(t.line)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(dim::S2))
+                    .child(
+                        div()
+                            .when(quiet, |d| {
+                                d.border_1().border_color(t.ink_soft).text_color(t.ink_soft)
+                            })
+                            .when(!quiet, |d| d.bg(t.ink).text_color(t.ground))
+                            .px(px(6.))
+                            .hud_type(HudType::Sub)
+                            .child(tr::managed_title()),
+                    )
+                    .children(tr::secondary(|| {
+                        div()
+                            .text_color(t.ink_soft)
+                            .hud_type(HudType::EnMicro)
+                            .child("MANAGED · READ-ONLY")
+                    })),
+            )
+            .children(status.filter(|s| !s.device.is_empty()).map(|s| {
+                let address = s.source.split("   /").next().unwrap_or_default();
+                detail(tr::managed_source(address), t.ink_soft)
+            }))
+            .children(problem.map(|h| {
+                let color = match h {
+                    managed::Health::Unpaired => t.ink_soft,
+                    managed::Health::Rejected
+                    | managed::Health::Revoked
+                    | managed::Health::Expired
+                    | managed::Health::Mismatch => t.danger,
+                    _ => t.amber,
+                };
+                detail(managed::describe(h).into(), color)
+            }))
+            .children(
+                problem
+                    .filter(|_| !quiet)
+                    .map(|_| detail(tr::managed_cached().into(), t.ink_soft)),
+            )
+            .children(note.map(|text| {
+                div()
+                    .w_full()
+                    .text_color(t.ink_soft)
+                    .hud_type(HudType::Note)
+                    .child(text)
+            }));
         Some(
-            div()
-                .relative()
-                .children(guide::probe(Target::Managed))
-                .flex_none()
-                .w_full()
-                .min_w_0()
-                .max_h(px(240.))
-                .flex()
-                .flex_col()
-                .gap(px(dim::S1))
-                .p(px(dim::S2))
-                .border_2()
-                .border_color(t.ink_soft)
-                .rounded(px(dim::RADIUS))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(dim::S2))
-                        .child(
-                            div()
-                                .when(quiet, |d| {
-                                    d.border_1().border_color(t.ink_soft).text_color(t.ink_soft)
-                                })
-                                .when(!quiet, |d| d.bg(t.ink).text_color(t.ground))
-                                .px(px(6.))
-                                .hud_type(HudType::Sub)
-                                .child(tr::managed_title()),
-                        )
-                        .children(tr::secondary(|| {
-                            div()
-                                .text_color(t.ink_soft)
-                                .hud_type(HudType::EnMicro)
-                                .child("MANAGED · READ-ONLY")
-                        })),
+            std::iter::once(head.into_any_element())
+                .chain(
+                    status
+                        .into_iter()
+                        .flat_map(managed_rows)
+                        .enumerate()
+                        .map(|(i, (slot, unacked))| managed_card(i, slot, unacked, t, &now)),
                 )
-                .children(status.filter(|s| !s.device.is_empty()).map(|s| {
-                    let address = s.source.split("   /").next().unwrap_or_default();
-                    detail(tr::managed_source(address), t.ink_soft)
-                }))
-                .children(problem.map(|h| {
-                    let color = match h {
-                        managed::Health::Unpaired => t.ink_soft,
-                        managed::Health::Rejected
-                        | managed::Health::Revoked
-                        | managed::Health::Expired
-                        | managed::Health::Mismatch => t.danger,
-                        _ => t.amber,
-                    };
-                    detail(managed::describe(h).into(), color)
-                }))
-                .children(
-                    problem
-                        .filter(|_| !quiet)
-                        .map(|_| detail(tr::managed_cached().into(), t.ink_soft)),
-                )
-                .child(
-                    div()
-                        .id("managed-scroll")
-                        .role(Role::List)
-                        .aria_label(tr::managed_title())
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .pr(px(12.))
-                                .flex()
-                                .flex_col()
-                                .children(rows),
-                        )
-                        .overflow_y_scrollbar(),
-                ),
+                .collect(),
         )
     }
+}
+
+/// 테두리 안에서 세로로 스크롤하는 목록 틀.
+fn list_scroll(
+    t: &HudTheme,
+    label: Option<&'static str>,
+    rows: Vec<AnyElement>,
+) -> impl IntoElement {
+    div()
+        .id("list-scroll")
+        .when_some(label, |d, s| d.aria_label(s))
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .border_2()
+        .border_color(t.ink_soft)
+        .rounded(px(dim::RADIUS))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .pr(px(12.))
+                .flex()
+                .flex_col()
+                .children(rows),
+        )
+        .overflow_y_scrollbar()
+}
+
+/// 서버에서 받은 알람 한 건. 이 PC에서 고칠 수 없으므로 고르거나 누를 수 없다.
+fn managed_card(i: usize, slot: &Slot, unacked: bool, t: &HudTheme, now: &Zoned) -> AnyElement {
+    let at = slot.at.to_zoned(now.time_zone().clone());
+    let (state, color) = if unacked {
+        (tr::managed_unacked(), t.amber)
+    } else {
+        (tr::managed_scheduled(), t.ink)
+    };
+    div()
+        .id(("managed-slot", i))
+        .role(Role::ListItem)
+        .aria_label(format!(
+            "{} · {} · {} · {} · {state}",
+            tr::origin_server(),
+            tr::local(slot.at, now),
+            slot.title,
+            slot.message,
+        ))
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(dim::S1))
+        .p(px(10.))
+        .border_b_1()
+        .border_color(t.line)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap(px(dim::S2))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(t.ink)
+                        .hud_type(HudType::Sub)
+                        .child(mixed(slot.title.clone(), HudType::Sub)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(6.))
+                        .border_1()
+                        .border_color(color)
+                        .text_color(color)
+                        .hud_type(HudType::Caption)
+                        .child(state),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_color(t.ink)
+                .hud_type(HudType::Note)
+                .child(mixed(slot.message.clone(), HudType::Note)),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(dim::S2))
+                .child(origin_tag(true, t))
+                .child(
+                    div()
+                        .ml_auto()
+                        .text_color(t.ink_soft)
+                        .hud_type(HudType::CodeSm)
+                        .child(at.strftime("%m-%d").to_string()),
+                )
+                .child(seg7(&at.strftime("%H:%M").to_string(), 18.0, color)),
+        )
+        .into_any_element()
 }
 
 /// 개인 목록 위에 붙일 범위 표기. local 모드에는 구분할 서버 쪽 목록이 없어 붙이지 않는다.
@@ -2869,14 +2906,18 @@ impl Render for Main {
                     .w_full()
                     .flex()
                     .flex_col()
-                    .child(empty)
                     .child(
                         div()
                             .flex_none()
+                            .w_full()
+                            .max_h(px(280.))
+                            .flex()
+                            .flex_col()
                             .px(px(dim::S4))
-                            .pb(px(dim::S4))
-                            .child(managed),
+                            .pt(px(dim::S4))
+                            .child(list_scroll(&t, Some(tr::managed_title()), managed)),
                     )
+                    .child(empty)
                     .into_any_element(),
                 None => empty.into_any_element(),
             }
