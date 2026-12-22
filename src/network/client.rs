@@ -220,6 +220,59 @@ fn has_abandoned(db: &Connection) -> Result<bool> {
     )
     .db()
 }
+/// 캐시에 있는 등록·미확인·예정 상태. 회차를 옮기거나 쓰지 않는다.
+fn read(db: &Connection, e: Enrollment, now: Timestamp) -> Result<Status> {
+    let s = synced(db)?;
+    let next = {
+        let mut q = db
+            .prepare_cached("SELECT v FROM future GROUP BY aid HAVING due=min(due) ORDER BY due")
+            .db()?;
+        q.query_map([], |r| r.get::<_, String>(0))
+            .db()?
+            .map(|r| serde_json::from_str(&r.db()?).db())
+            .collect::<Result<Vec<Slot>>>()?
+    };
+    let pending = list(db, "alert")?;
+    let rejected: Option<String> = db.query_row(
+        "SELECT json_extract(v,'$.rejected') FROM outbox WHERE json_extract(v,'$.rejected') IS NOT NULL ORDER BY n DESC LIMIT 1",
+        [], |r| r.get(0),
+    ).optional().db()?;
+    let online = s.error.is_none() && s.last.is_some_and(|t| now.as_second() - t.as_second() < 60);
+    Ok(Status {
+        device: e.id,
+        name: e.name,
+        source: e.source,
+        last: s.last,
+        online,
+        error: s
+            .error
+            .or_else(|| rejected.map(|code| format!("REPORT_REJECTED: {code}"))),
+        pending,
+        next,
+        modes: e.modes,
+        version: s.cursor,
+    })
+}
+fn read_only(file: &Path) -> Result<Connection> {
+    Connection::open_with_flags(
+        file,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .db()
+}
+/// CLI·MCP용: 앱이 저장한 캐시만 읽는다(서버에 연결하지 않고 확인·동기화도 하지 않는다). 등록 전이면 `None`.
+pub fn cached(home: &Path) -> Result<Option<Status>> {
+    let file = home.join("managed.sqlite");
+    if !file.is_file() {
+        return Ok(None);
+    }
+    let db = read_only(&file)?;
+    // 앱이 예정 회차를 미확인으로 옮기는 중에도 한 시점만 읽는다.
+    let tx = db.unchecked_transaction().db()?;
+    get::<Enrollment>(&tx, "config", "enrollment")?
+        .map(|e| read(&tx, e, Timestamp::now()))
+        .transpose()
+}
 /// 데이터 폴더의 클라이언트 캐시(`managed.sqlite`)에서 `mode::State`를 읽는다. 읽기 전용으로 열고
 /// 서버에 연결하지 않으며 클라이언트 스레드가 없어도 된다(`server`·`local` 모드의 GUI도 쓴다).
 /// 캐시가 없으면 의무 0이다. `mode`·`server_stop_ack`는 호출자(설정과 화면)가 안다.

@@ -238,6 +238,58 @@ fn fail(e: &CliError) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(v.to_string())])
 }
 
+/// 저장소를 열지 않는 작업.
+async fn detached<F>(f: F) -> CallToolResult
+where
+    F: FnOnce() -> CallToolResult + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|e| fail(&CliError::Internal(format!("작업 실패: {e}"))))
+}
+
+/// 앱 폴더만 읽는 조회.
+async fn lookup<T: Serialize + 'static>(f: fn(&Path) -> Res<T>) -> CallToolResult {
+    detached(move || {
+        let r = crate::home().map_err(CliError::Input).and_then(|h| f(&h));
+        match r.and_then(|v| serde_json::to_value(v).map_err(|e| CliError::Internal(e.to_string())))
+        {
+            Ok(v) => ok(&v),
+            Err(e) => fail(&e),
+        }
+    })
+    .await
+}
+
+/// `kanseito server`와 같은 관리 채널. 권한은 프로필이 정한다. `write`가 op의 종류와 다르면 보내지 않는다.
+async fn server(profile: String, req: impl Serialize, write: bool) -> CallToolResult {
+    let req = match serde_json::to_value(req) {
+        Ok(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    detached(move || {
+        if req
+            .get("op")
+            .and_then(Value::as_str)
+            .and_then(admin::writes)
+            != Some(write)
+        {
+            return fail(&CliError::Input("이 도구에서 쓸 수 없는 op".into()));
+        }
+        let home = match crate::home() {
+            Ok(h) => h,
+            Err(e) => return fail(&CliError::Input(e)),
+        };
+        match admin::request(&home.join("server"), &profile, req, cli::server_mode(&home)) {
+            Ok(v) => ok(&v),
+            Err(e) => {
+                CallToolResult::error(vec![ContentBlock::text(json!({"error": e}).to_string())])
+            }
+        }
+    })
+    .await
+}
+
 /// 저장소 작업(블로킹 락·명령 실행)은 비동기 런타임 밖에서 돌린다. `launch`면 성공 뒤 앱 자동 실행.
 async fn blocking<F>(launch: bool, f: F) -> CallToolResult
 where

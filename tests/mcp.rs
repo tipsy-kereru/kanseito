@@ -407,3 +407,49 @@ fn alert_control_shared_with_cli_cannot_change_commands() {
     assert_eq!(reset["message"], "준비 완료");
     assert_eq!(cli_list(&h)[0], reset);
 }
+
+/// 서버 모드가 아니면 서버 도구는 아무것도 만들지 않고 CLI와 같은 오류로 거부한다. 읽기 도구로는 쓸 수 없다.
+#[test]
+fn server_tools_refuse_outside_server_mode_and_keep_reads_apart_from_writes() {
+    let h = tempfile::tempdir().unwrap();
+    let mut m = Mcp::start(&h);
+    let (err, e) = m.call(
+        "server_read",
+        json!({"profile": "dinner", "op": "device.list"}),
+    );
+    assert!(err);
+    assert_eq!(e["error"]["code"], "SERVER_UNAVAILABLE");
+    assert_eq!(e["error"]["retryable"], true);
+    let (err, e) = m.call(
+        "server_write",
+        json!({"profile": "dinner", "op": "schedule.add", "requestId": "r1", "title": "T"}),
+    );
+    assert!(err);
+    assert_eq!(e["error"]["code"], "INVALID_INPUT", "{e}");
+    let r = m.request(
+        "tools/call",
+        json!({"name": "server_read", "arguments": {"profile": "dinner", "op": "schedule.rm", "id": "a"}}),
+    );
+    assert!(
+        r["error"].is_object() || r["result"]["isError"] == true,
+        "{r}"
+    );
+    assert_eq!(std::fs::read_dir(h.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn status_and_managed_tools_match_cli() {
+    let h = tempfile::tempdir().unwrap();
+    let mut m = Mcp::start(&h);
+    assert_eq!(m.call("managed_list", json!({})), (false, Value::Null));
+    let (err, s) = m.call("app_status", json!({}));
+    assert!(!err);
+    assert_eq!(s["mode"], "local");
+    assert_eq!(s["managed"], Value::Null);
+    let o = Command::new(env!("CARGO_BIN_EXE_kanseito"))
+        .args(["status", "--json"])
+        .env("KANSEITO_HOME", h.path())
+        .output()
+        .unwrap();
+    assert_eq!(s, serde_json::from_slice::<Value>(&o.stdout).unwrap());
+}

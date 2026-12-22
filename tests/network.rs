@@ -233,6 +233,23 @@ fn operator_pairing_scoped_bot_and_real_device_receipts() {
     }
     let devices = cli(home, &["device", "list"], 0);
     assert_eq!(devices["data"].as_array().unwrap().len(), 1);
+    // macOS 키체인은 실행 파일마다 승인을 요구하므로 별도 바이너리인 MCP는 다른 OS에서만 끝까지 확인한다.
+    if !CLI_IN_TEST_BINARY {
+        let list = json!({"profile":"dinner","op":"device.list"});
+        assert_eq!(
+            mcp(home, "server_read", list),
+            (false, devices["data"].clone())
+        );
+        let mut add = json!({"profile":"dinner","op":"schedule.add","requestId":"mcp-1","device":a,
+            "title":"T","inSeconds":600,"ack":"normal","dryRun":true});
+        let (err, v) = mcp(home, "server_write", add.clone());
+        assert!(!err, "{v}");
+        add["device"] = json!(b);
+        let (err, v) = mcp(home, "server_write", add);
+        assert!(err && v["error"]["code"] == "FORBIDDEN", "{v}");
+        let none = cli(home, &["schedule", "list"], 0);
+        assert_eq!(none["data"], json!([]));
+    }
     assert_eq!(devices["data"][0]["id"], a);
     let add = [
         "schedule",

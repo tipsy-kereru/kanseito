@@ -491,6 +491,172 @@ fn autostart(cmd: AutostartCmd) -> Res {
 
 // ───── 공용 동작(CLI·MCP가 같이 쓴다: 입력 검증·상태 거부·exit 의미는 여기서만 정한다) ─────
 
+/// 서버에서 받은 알람 한 건. 제목과 메시지는 서버가 보낸 글이다.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedAlarm {
+    pub id: String,
+    pub assignment_id: String,
+    pub title: String,
+    pub message: String,
+    pub at: Timestamp,
+    /// 확인 방식: `normal` · `pin` · `server`.
+    pub ack: crate::network::Ack,
+    /// `unconfirmed`(울렸고 아직 확인하지 않음) · `scheduled`.
+    pub state: &'static str,
+}
+
+/// 서버 연결과 받은 알람. 앱이 저장한 캐시이며 `online`은 마지막 동기화가 1분 안이고 오류가 없다는 뜻이다.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Managed {
+    pub device: String,
+    pub device_name: String,
+    pub server: String,
+    pub online: bool,
+    pub last_sync: Option<Timestamp>,
+    pub error: Option<String>,
+    pub alarms: Vec<ManagedAlarm>,
+}
+
+/// 앱과 작동 모드 상태.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppStatus {
+    pub version: &'static str,
+    pub app_running: bool,
+    /// 저장된 작동 모드.
+    pub mode: Mode,
+    /// 앱을 시작하면 켜지는 모드. 확인하지 않은 서버 알람이 남아 있으면 저장된 모드와 달리 `client`다.
+    pub start_mode: Mode,
+    /// 연결된 서버가 없으면 `null`.
+    pub managed: Option<ManagedSummary>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedSummary {
+    pub server: String,
+    pub online: bool,
+    pub last_sync: Option<Timestamp>,
+    pub error: Option<String>,
+    pub unconfirmed: usize,
+    pub scheduled: usize,
+}
+
+/// 서버에서 받은 알람. 읽기만 한다. 연결된 서버가 없으면 `None`.
+pub fn svc_managed(home: &Path) -> Res<Option<Managed>> {
+    let cached = crate::network::client::cached(home).map_err(CliError::Internal)?;
+    Ok(cached.map(|s| {
+        let row = |x: crate::network::Slot, state| ManagedAlarm {
+            id: x.id,
+            assignment_id: x.assignment_id,
+            title: x.title,
+            message: x.message,
+            at: x.at,
+            ack: x.ack,
+            state,
+        };
+        let pending = s.pending.into_iter().map(|a| row(a.slot, "unconfirmed"));
+        let next = s.next.into_iter().map(|x| row(x, "scheduled"));
+        Managed {
+            device: s.device,
+            device_name: s.name,
+            server: s.source.split("   /").next().unwrap_or_default().into(),
+            online: s.online,
+            last_sync: s.last,
+            error: s.error,
+            alarms: pending.chain(next).collect(),
+        }
+    }))
+}
+
+pub fn svc_status(home: &Path) -> Res<AppStatus> {
+    let start = crate::mode::startup(home);
+    Ok(AppStatus {
+        version: env!("CARGO_PKG_VERSION"),
+        app_running: crate::instance::is_running(),
+        mode: start.configured,
+        start_mode: start.active,
+        managed: svc_managed(home)?.map(|m| {
+            let unconfirmed = m.alarms.iter().filter(|a| a.state == "unconfirmed").count();
+            ManagedSummary {
+                scheduled: m.alarms.len() - unconfirmed,
+                unconfirmed,
+                server: m.server,
+                online: m.online,
+                last_sync: m.last_sync,
+                error: m.error,
+            }
+        }),
+    })
+}
+
+fn mode_ko(m: Mode) -> &'static str {
+    match m {
+        Mode::Local => "로컬",
+        Mode::Client => "클라이언트",
+        Mode::Server => "서버",
+    }
+}
+
+fn print_status(s: &AppStatus) {
+    println!("kanseito {}", s.version);
+    println!(
+        "앱       {}",
+        if s.app_running {
+            "실행 중"
+        } else {
+            "꺼짐"
+        }
+    );
+    println!("모드     {}", mode_ko(s.mode));
+    if s.start_mode != s.mode {
+        println!(
+            "         다음 시작은 {} 모드(확인하지 않은 서버 알람이 있음)",
+            mode_ko(s.start_mode)
+        );
+    }
+    if let Some(m) = &s.managed {
+        println!(
+            "서버     {}  {}  미확인 {} · 예정 {}",
+            m.server,
+            if m.online {
+                "연결됨"
+            } else {
+                "연결 안 됨"
+            },
+            m.unconfirmed,
+            m.scheduled
+        );
+        if let Some(e) = &m.error {
+            println!("         오류 {e}");
+        }
+    }
+}
+
+fn print_managed(m: &Managed) {
+    let now = Zoned::now();
+    println!(
+        "서버에서 받은 알람 ({}{})",
+        m.server,
+        if m.online { "" } else { ", 연결 안 됨" }
+    );
+    for a in &m.alarms {
+        let state = if a.state == "unconfirmed" {
+            "미확인"
+        } else {
+            "예정"
+        };
+        println!(
+            "  {state}  {}  \"{}\"  {}",
+            local(a.at, &now),
+            a.title,
+            a.message
+        );
+    }
+}
+
 /// `svc_fire` 성공 결과.
 pub enum Fired {
     Ran(HistoryEntry),
