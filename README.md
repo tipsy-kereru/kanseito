@@ -151,19 +151,19 @@ macOS에서 버튼과 숫자 등 글자가 보이지 않으면 v0.2.5 이상으�
 
 ## 압축 파일로 설치
 
-압축 파일과 SHA-256 검증 파일을 같은 빈 폴더에 두세요. [v0.2.0 공개 릴리스](https://github.com/tipsy-kereru/kanseito/releases/tag/v0.2.0)의 Windows 파일과 로컬에서 빌드한 macOS 수정본은 버전이 다릅니다.
+[최신 릴리스](https://github.com/tipsy-kereru/kanseito/releases/latest)에서 압축 파일과 SHA-256 검증 파일을 받아 같은 빈 폴더에 두세요.
 
 | 플랫폼 | 압축 파일 | SHA-256 검증 파일 |
 |---|---|---|
-| Windows x86_64 (v0.2.0) | `kanseito-windows-x86_64.zip` | `kanseito-windows-x86_64.zip.sha256` |
-| macOS arm64 (Apple Silicon, 로컬 v0.2.6) | `kanseito-macos-arm64.zip` | `kanseito-macos-arm64.zip.sha256` |
+| Windows x86_64 | `kanseito-windows-x86_64.zip` | `kanseito-windows-x86_64.zip.sha256` |
+| macOS arm64 (Apple Silicon) | `kanseito-macos-arm64.zip` | `kanseito-macos-arm64.zip.sha256` |
 
 ### Windows (PowerShell)
 
 브라우저에서 두 파일을 받았다면 첫 줄은 건너뛰세요.
 
 ```powershell
-gh release download v0.2.0 -R tipsy-kereru/kanseito -p 'kanseito-windows-x86_64.zip*'
+gh release download -R tipsy-kereru/kanseito -p 'kanseito-windows-x86_64.zip*'
 $zip = 'kanseito-windows-x86_64.zip'
 $expected = (Get-Content "$zip.sha256" -Raw -ErrorAction Stop).Split(' ')[0]
 if ((Get-FileHash $zip -Algorithm SHA256 -ErrorAction Stop).Hash -eq $expected) {
@@ -178,9 +178,10 @@ if ((Get-FileHash $zip -Algorithm SHA256 -ErrorAction Stop).Hash -eq $expected) 
 
 ### macOS (터미널)
 
-v0.2.0의 macOS 빌드에는 글자 표시 오류가 있습니다. 아래 명령은 v0.2.6로 만든 ZIP에 사용하세요.
+브라우저에서 두 파일을 받았다면 첫 줄은 건너뛰세요.
 
 ```bash
+gh release download -R tipsy-kereru/kanseito -p 'kanseito-macos-arm64.zip*'
 shasum -a 256 -c kanseito-macos-arm64.zip.sha256 &&
   ditto -x -k kanseito-macos-arm64.zip .
 ```
